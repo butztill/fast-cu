@@ -1,0 +1,1132 @@
+"""Persistent /dev/uinput absolute pointer & keyboard controller (sub-ms kernel events)."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+from typing import Optional
+
+from .timing import PROFILES, Timing
+
+UINPUT_MAX = 65535
+
+BUTTON_MAP = {
+    "left": "BTN_LEFT",
+    "right": "BTN_RIGHT",
+    "middle": "BTN_MIDDLE",
+}
+
+KEY_ALIASES = {
+    "ctrl": "KEY_LEFTCTRL",
+    "control": "KEY_LEFTCTRL",
+    "alt": "KEY_LEFTALT",
+    "shift": "KEY_LEFTSHIFT",
+    "super": "KEY_LEFTMETA",
+    "meta": "KEY_LEFTMETA",
+    "win": "KEY_LEFTMETA",
+    "enter": "KEY_ENTER",
+    "return": "KEY_ENTER",
+    "esc": "KEY_ESC",
+    "escape": "KEY_ESC",
+    "tab": "KEY_TAB",
+    "space": "KEY_SPACE",
+    "backspace": "KEY_BACKSPACE",
+    "delete": "KEY_DELETE",
+    "up": "KEY_UP",
+    "down": "KEY_DOWN",
+    "left": "KEY_LEFT",
+    "right": "KEY_RIGHT",
+    "home": "KEY_HOME",
+    "end": "KEY_END",
+    "pageup": "KEY_PAGEUP",
+    "pagedown": "KEY_PAGEDOWN",
+    "dot": "KEY_DOT",
+    "period": "KEY_DOT",
+    "comma": "KEY_COMMA",
+    "minus": "KEY_MINUS",
+    "plus": "KEY_EQUAL",
+    "kpdot": "KEY_KPDOT",
+    "kpminus": "KEY_KPMINUS",
+    "kpplus": "KEY_KPPLUS",
+    "kpenter": "KEY_KPENTER",
+    "kpslash": "KEY_KPSLASH",
+    "kpasterisk": "KEY_KPASTERISK",
+    "kp0": "KEY_KP0",
+    "kp1": "KEY_KP1",
+    "kp2": "KEY_KP2",
+    "kp3": "KEY_KP3",
+    "kp4": "KEY_KP4",
+    "kp5": "KEY_KP5",
+    "kp6": "KEY_KP6",
+    "kp7": "KEY_KP7",
+    "kp8": "KEY_KP8",
+    "kp9": "KEY_KP9",
+}
+
+NUMPAD_CHAR_MAP = {
+    "0": "KEY_0",
+    "1": "KEY_1",
+    "2": "KEY_2",
+    "3": "KEY_3",
+    "4": "KEY_4",
+    "5": "KEY_5",
+    "6": "KEY_6",
+    "7": "KEY_7",
+    "8": "KEY_8",
+    "9": "KEY_9",
+    ".": "KEY_DOT",
+    "-": "KEY_KPMINUS",
+    "+": "KEY_KPPLUS",
+    "/": "KEY_KPSLASH",
+    "*": "KEY_KPASTERISK",
+}
+
+
+def _interpolate_polyline(
+    points: list[tuple[int, int]],
+    interpolate_px: float = 0.0,
+) -> list[tuple[int, int, bool]]:
+    """Expand a polyline into (x, y, is_corner) samples, subdividing segments longer than interpolate_px."""
+    if not points:
+        return []
+    step = max(0.0, float(interpolate_px))
+    out: list[tuple[int, int, bool]] = [(int(points[0][0]), int(points[0][1]), True)]
+    for i in range(1, len(points)):
+        x0, y0 = out[-1][0], out[-1][1]
+        x1, y1 = int(points[i][0]), int(points[i][1])
+        if step > 0.0:
+            dx = x1 - x0
+            dy = y1 - y0
+            dist = (dx * dx + dy * dy) ** 0.5
+            n = int(dist // step)
+            for k in range(1, n):
+                t = k / float(n)
+                out.append((int(round(x0 + dx * t)), int(round(y0 + dy * t)), False))
+        out.append((x1, y1, True))
+    return out
+
+
+def _locked(fn):
+    """Serialize device opening: the server warms devices in a thread while a first batch may open them too."""
+    def wrapper(self, *a, **k):
+        with self._open_lock:
+            return fn(self, *a, **k)
+    return wrapper
+
+
+class _EisKbd:
+    """Thin evdev-like adapter over an active EIS keyboard device."""
+
+    __slots__ = ("_eis",)
+
+    def __init__(self, eis) -> None:
+        self._eis = eis
+
+    def write(self, _ev_type: int, code: int, value: int) -> None:
+        self._eis.key(code, value != 0)
+
+    def syn(self) -> None:
+        pass
+
+
+class UInputController:
+    """Keeps a single virtual absolute pointer + keyboard open for zero-overhead input."""
+
+    def __init__(self, screen_width: int = 1920, screen_height: int = 1080) -> None:
+        self._open_lock = threading.RLock()
+        self._screen_w = max(1, screen_width)
+        self._screen_h = max(1, screen_height)
+        self._offset_x = 0
+        self._offset_y = 0
+        self._logical_w = self._screen_w
+        self._logical_h = self._screen_h
+        self._capture_w = self._screen_w
+        self._capture_h = self._screen_h
+        self._layout_detected = False
+        self._ui = None
+        self._rel_ui = None
+        self._pen_ui = None
+        self._ecodes = None
+        self._error: Optional[str] = None
+        self._held_ui_keys: set[int] = set()
+        self._held_rel_btns: set[int] = set()
+        self.last_click_ts: float = 0.0  # monotonic time of last mouse-button release
+        self.timing: Timing = PROFILES["balanced"]  # set per batch from the profile; see timing.py
+        self._get_cursor_pos = None
+        self._wait_cursor_pos = None
+        self._get_cursor_seq = None
+        self._eis = None
+
+    def set_cursor_provider(self, get_fn, wait_fn=None) -> None:
+        """Register a live desktop cursorPos reader so dual-monitor moves use closed-loop EV_REL."""
+        self._get_cursor_pos = get_fn
+        self._wait_cursor_pos = wait_fn
+
+    def set_screen_size(self, width: int, height: int) -> None:
+        if width > 0 and height > 0 and not self._layout_detected:
+            self._screen_w = width
+            self._screen_h = height
+            self._logical_w = width
+            self._logical_h = height
+            self._capture_w = width
+            self._capture_h = height
+
+    def set_monitor_mapping(
+        self,
+        desktop_w: int,
+        desktop_h: int,
+        offset_x: int = 0,
+        offset_y: int = 0,
+        logical_w: Optional[int] = None,
+        logical_h: Optional[int] = None,
+        capture_w: Optional[int] = None,
+        capture_h: Optional[int] = None,
+    ) -> None:
+        """Map captured monitor pixels into the combined multi-monitor desktop space."""
+        self._screen_w = max(1, int(desktop_w))
+        self._screen_h = max(1, int(desktop_h))
+        self._offset_x = int(offset_x)
+        self._offset_y = int(offset_y)
+        self._logical_w = max(1, int(logical_w if logical_w is not None else desktop_w))
+        self._logical_h = max(1, int(logical_h if logical_h is not None else desktop_h))
+        self._capture_w = max(1, int(capture_w if capture_w is not None else self._logical_w))
+        self._capture_h = max(1, int(capture_h if capture_h is not None else self._logical_h))
+        self._layout_detected = True
+
+    def detect_kde_layout(self, capture_w: int, capture_h: int) -> bool:
+        """Detect total virtual desktop bounds and matching output offset via kscreen-doctor."""
+        bin_path = shutil.which("kscreen-doctor")
+        if not bin_path or capture_w <= 0 or capture_h <= 0:
+            return False
+        try:
+            proc = subprocess.run([bin_path, "-j"], capture_output=True, text=True, timeout=2.0, check=False)
+            if proc.returncode != 0 or not proc.stdout.strip():
+                return False
+            data = json.loads(proc.stdout)
+        except Exception:
+            return False
+
+        outputs = [o for o in data.get("outputs", []) if o.get("connected") and o.get("enabled")]
+        if not outputs:
+            return False
+
+        max_x = 0
+        max_y = 0
+        matched = None
+        for o in outputs:
+            pos = o.get("pos") or {}
+            ox = int(pos.get("x", 0))
+            oy = int(pos.get("y", 0))
+            scale = float(o.get("scale", 1.0) or 1.0)
+            size = o.get("size") or {}
+            cur_mode_id = o.get("currentModeId")
+            phys_w = int(size.get("width", 0))
+            phys_h = int(size.get("height", 0))
+            for m in o.get("modes", []):
+                if m.get("id") == cur_mode_id and m.get("size"):
+                    phys_w = int(m["size"].get("width", phys_w))
+                    phys_h = int(m["size"].get("height", phys_h))
+                    break
+            lw = max(1, int(round(phys_w / scale))) if phys_w else int(size.get("width", 0))
+            lh = max(1, int(round(phys_h / scale))) if phys_h else int(size.get("height", 0))
+            max_x = max(max_x, ox + lw)
+            max_y = max(max_y, oy + lh)
+            if phys_w == capture_w and phys_h == capture_h and matched is None:
+                matched = (ox, oy, lw, lh, phys_w, phys_h)
+            elif lw == capture_w and lh == capture_h and matched is None:
+                matched = (ox, oy, lw, lh, capture_w, capture_h)
+
+        if matched is None and len(outputs) > 1 and max_x > 0 and max_y > 0:
+            if abs(capture_w - max_x) <= 2 and abs(capture_h - max_y) <= 2:
+                matched = (0, 0, max_x, max_y, capture_w, capture_h)
+            elif capture_h > 0 and max_y > 0 and abs((capture_w / capture_h) - (max_x / max_y)) <= 0.02:
+                matched = (0, 0, max_x, max_y, capture_w, capture_h)
+
+        if matched is None or max_x <= 0 or max_y <= 0:
+            return False
+        ox, oy, lw, lh, cw, ch = matched
+        self.set_monitor_mapping(
+            desktop_w=max_x,
+            desktop_h=max_y,
+            offset_x=ox,
+            offset_y=oy,
+            logical_w=lw,
+            logical_h=lh,
+            capture_w=cw,
+            capture_h=ch,
+        )
+        return True
+
+    @property
+    def available(self) -> bool:
+        return os.access("/dev/uinput", os.W_OK)
+
+    def status(self) -> dict:
+        return {
+            "uinput_writable": self.available,
+            "open": self._ui is not None,
+            "relmouse_open": self._rel_ui is not None,
+            "pen_open": self._pen_ui is not None,
+            "screen_width": self._screen_w,
+            "screen_height": self._screen_h,
+            "layout_detected": self._layout_detected,
+            "output_offset": [self._offset_x, self._offset_y],
+            "output_logical_size": [self._logical_w, self._logical_h],
+            "capture_size": [self._capture_w, self._capture_h],
+            "error": self._error,
+        }
+
+    @_locked
+    def _ensure_open(self) -> bool:
+        if self._ui is not None:
+            return True
+        if not self.available:
+            self._error = "/dev/uinput is not writable"
+            return False
+        try:
+            from evdev import AbsInfo, UInput, ecodes
+
+            keys = [ecodes.BTN_LEFT, ecodes.BTN_RIGHT, ecodes.BTN_MIDDLE]
+            for name in dir(ecodes):
+                if name.startswith("KEY_"):
+                    val = getattr(ecodes, name)
+                    if isinstance(val, int) and val < 256:
+                        keys.append(val)
+            caps = {
+                ecodes.EV_KEY: sorted(set(keys)),
+                ecodes.EV_ABS: [
+                    (ecodes.ABS_X, AbsInfo(0, 0, UINPUT_MAX, 0, 0, 0)),
+                    (ecodes.ABS_Y, AbsInfo(0, 0, UINPUT_MAX, 0, 0, 0)),
+                ],
+                ecodes.EV_REL: [ecodes.REL_WHEEL, ecodes.REL_HWHEEL],
+            }
+            self._ui = UInput(caps, name="fast-cu-virtual-input")
+            self._ecodes = ecodes
+            self._error = None
+            time.sleep(0.05)  # brief settle for compositor registration
+            self._ensure_rel_open()  # best-effort: route keys through the click device
+            return True
+        except Exception as exc:
+            self._error = str(exc)
+            return False
+
+    def _kbd(self):
+        """Keyboard sink: prefer the active EIS keyboard (same FIFO as eis_xkb/clicks), else relmouse/abs uinput."""
+        if self._eis is not None and getattr(self._eis, "kbd_ready", None) and self._eis.kbd_ready():
+            return _EisKbd(self._eis)
+        return self._rel_ui if self._rel_ui is not None else self._ui
+
+    @_locked
+    def _ensure_rel_open(self) -> bool:
+        """Open a dedicated relative mouse device so Wayland/KWin honours pointer locks & scrubbing."""
+        if self._rel_ui is not None:
+            return True
+        if not self.available:
+            self._error = "/dev/uinput is not writable"
+            return False
+        try:
+            from evdev import UInput, ecodes
+
+            # Keyboard keys live on the SAME device as the relative mouse so click -> type is a
+            # single in-kernel FIFO (no cross-device ordering race in libinput/KWin).
+            keys = [ecodes.BTN_LEFT, ecodes.BTN_RIGHT, ecodes.BTN_MIDDLE]
+            for name in dir(ecodes):
+                if name.startswith("KEY_"):
+                    val = getattr(ecodes, name)
+                    if isinstance(val, int) and val < 256:
+                        keys.append(val)
+            caps = {
+                ecodes.EV_KEY: sorted(set(keys)),
+                ecodes.EV_REL: [ecodes.REL_X, ecodes.REL_Y, ecodes.REL_WHEEL, ecodes.REL_HWHEEL],
+            }
+            self._rel_ui = UInput(caps, name="fast-cu-virtual-relmouse")
+            self._ecodes = ecodes
+            self._error = None
+            time.sleep(0.05)
+            return True
+        except Exception as exc:
+            self._error = str(exc)
+            return False
+
+    @_locked
+    def _ensure_pen_open(self) -> bool:
+        """Open a dedicated virtual tablet pen device (leaves user's mouse cursor in place on KDE Wayland)."""
+        if self._pen_ui is not None:
+            return True
+        if not self.available:
+            self._error = "/dev/uinput is not writable"
+            return False
+        try:
+            from evdev import AbsInfo, UInput, ecodes
+
+            caps = {
+                ecodes.EV_KEY: [ecodes.BTN_TOOL_PEN, ecodes.BTN_TOUCH, ecodes.BTN_STYLUS, ecodes.BTN_STYLUS2],
+                ecodes.EV_ABS: [
+                    (ecodes.ABS_X, AbsInfo(0, 0, UINPUT_MAX, 0, 0, 0)),
+                    (ecodes.ABS_Y, AbsInfo(0, 0, UINPUT_MAX, 0, 0, 0)),
+                    (ecodes.ABS_PRESSURE, AbsInfo(0, 0, 1024, 0, 0, 0)),
+                ],
+            }
+            self._pen_ui = UInput(
+                caps,
+                name="fast-cu-virtual-pen",
+                input_props=[ecodes.INPUT_PROP_DIRECT],
+            )
+            self._ecodes = ecodes
+            self._error = None
+            time.sleep(0.05)
+            return True
+        except Exception as exc:
+            self._error = str(exc)
+            return False
+
+    def pen_tap(self, x: int, y: int, count: int = 1) -> dict:
+        """Tap via virtual stylus without moving the user's mouse pointer (KDE Wayland)."""
+        if not self._ensure_pen_open():
+            return {"ok": False, "error": self._error}
+        e = self._ecodes
+        ax, ay = self._to_abs(x, y)
+        self._pen_ui.write(e.EV_KEY, e.BTN_TOOL_PEN, 1)
+        self._pen_ui.write(e.EV_ABS, e.ABS_X, ax)
+        self._pen_ui.write(e.EV_ABS, e.ABS_Y, ay)
+        self._pen_ui.write(e.EV_ABS, e.ABS_PRESSURE, 0)
+        self._pen_ui.syn()
+        try:
+            time.sleep(0.01)
+            for _ in range(max(1, min(10, int(count)))):
+                self._pen_ui.write(e.EV_ABS, e.ABS_PRESSURE, 512)
+                self._pen_ui.write(e.EV_KEY, e.BTN_TOUCH, 1)
+                self._pen_ui.syn()
+                time.sleep(0.015)
+                self._pen_ui.write(e.EV_ABS, e.ABS_PRESSURE, 0)
+                self._pen_ui.write(e.EV_KEY, e.BTN_TOUCH, 0)
+                self._pen_ui.syn()
+                time.sleep(0.01)
+        finally:
+            self._pen_ui.write(e.EV_KEY, e.BTN_TOOL_PEN, 0)
+            self._pen_ui.write(e.EV_KEY, e.BTN_TOUCH, 0)
+            self._pen_ui.write(e.EV_ABS, e.ABS_PRESSURE, 0)
+            self._pen_ui.syn()
+        self.last_click_ts = time.monotonic()
+        return {"ok": True, "x": x, "y": y, "count": count, "method": "uinput_pen"}
+
+    def pen_stroke(
+        self,
+        points: list[tuple[int, int]],
+        step_delay_ms: float = 2.0,
+        interpolate_px: float = 0.0,
+        corner_dwell_ms: float = 0.0,
+        end_dwell_ms: float = 15.0,
+        post_release_ms: float = 40.0,
+        cancel_check: Optional[object] = None,
+    ) -> dict:
+        """Draw a smooth stroke via virtual stylus without moving the user's mouse pointer."""
+        if not points or len(points) < 2:
+            return {"ok": False, "error": "need at least 2 points"}
+        if not self._ensure_pen_open():
+            return {"ok": False, "error": self._error}
+        e = self._ecodes
+        delay_s = max(0.0, float(step_delay_ms) / 1000.0)
+        corner_s = max(0.0, float(corner_dwell_ms) / 1000.0)
+        end_s = max(0.0, float(end_dwell_ms) / 1000.0)
+        post_s = max(0.0, float(post_release_ms) / 1000.0)
+        samples = _interpolate_polyline(points, interpolate_px)
+        x0, y0, _ = samples[0]
+        ax, ay = self._to_abs(x0, y0)
+        cancelled = False
+        try:
+            self._pen_ui.write(e.EV_KEY, e.BTN_TOOL_PEN, 1)
+            self._pen_ui.write(e.EV_ABS, e.ABS_X, ax)
+            self._pen_ui.write(e.EV_ABS, e.ABS_Y, ay)
+            self._pen_ui.write(e.EV_ABS, e.ABS_PRESSURE, 0)
+            self._pen_ui.syn()
+            time.sleep(0.01)
+            self._pen_ui.write(e.EV_ABS, e.ABS_PRESSURE, 640)
+            self._pen_ui.write(e.EV_KEY, e.BTN_TOUCH, 1)
+            self._pen_ui.syn()
+            if corner_s > 0:
+                time.sleep(corner_s)
+            for px, py, is_corner in samples[1:]:
+                if callable(cancel_check) and cancel_check():
+                    cancelled = True
+                    break
+                ax, ay = self._to_abs(px, py)
+                self._pen_ui.write(e.EV_ABS, e.ABS_X, ax)
+                self._pen_ui.write(e.EV_ABS, e.ABS_Y, ay)
+                self._pen_ui.syn()
+                if is_corner and corner_s > 0:
+                    time.sleep(corner_s)
+                elif delay_s > 0:
+                    time.sleep(delay_s)
+            if not cancelled and end_s > 0:
+                time.sleep(end_s)
+        finally:
+            try:
+                self._pen_ui.write(e.EV_ABS, e.ABS_PRESSURE, 0)
+                self._pen_ui.write(e.EV_KEY, e.BTN_TOUCH, 0)
+                self._pen_ui.write(e.EV_KEY, e.BTN_TOOL_PEN, 0)
+                self._pen_ui.syn()
+            except Exception:
+                pass
+        self.last_click_ts = time.monotonic()
+        if post_s > 0 and not cancelled:
+            time.sleep(post_s)
+        if cancelled:
+            return {"ok": False, "paused": True, "cancelled": True, "method": "uinput_pen"}
+        return {"ok": True, "points": len(samples), "method": "uinput_pen"}
+
+    def _to_abs(self, x: int, y: int) -> tuple[int, int]:
+        lx = self._offset_x + (x / max(1, self._capture_w)) * self._logical_w
+        ly = self._offset_y + (y / max(1, self._capture_h)) * self._logical_h
+        ax = int(round(max(0.0, min(float(self._screen_w - 1), lx)) / max(1, self._screen_w - 1) * UINPUT_MAX))
+        ay = int(round(max(0.0, min(float(self._screen_h - 1), ly)) / max(1, self._screen_h - 1) * UINPUT_MAX))
+        return ax, ay
+
+    def _to_logical(self, x: int, y: int) -> tuple[int, int]:
+        lx = self._offset_x + (x / max(1, self._capture_w)) * self._logical_w
+        ly = self._offset_y + (y / max(1, self._capture_h)) * self._logical_h
+        return (
+            int(round(max(0.0, min(float(self._screen_w - 1), lx)))),
+            int(round(max(0.0, min(float(self._screen_h - 1), ly)))),
+        )
+
+    def _move_via_rel_closed_loop(self, tx: int, ty: int, tol: int = 2, max_iters: int = 18) -> bool:
+        """Move pointer to exact logical desktop (tx, ty) via EV_REL + KWin cursorPos feedback."""
+        if not callable(self._get_cursor_pos) or not self._ensure_rel_open():
+            return False
+        cur = self._get_cursor_pos()
+        if cur is None:
+            return False
+        e = self._ecodes
+        for _ in range(max_iters):
+            cx, cy = cur
+            err_x = tx - cx
+            err_y = ty - cy
+            if abs(err_x) <= tol and abs(err_y) <= tol:
+                return True
+            # Adaptive step gain: cover long distances in 1-3 iterations while keeping final approach gentle
+            dist = max(abs(err_x), abs(err_y))
+            if dist > 80:
+                gain = 0.85
+                cap = 600.0
+            else:
+                gain = 0.65
+                cap = 140.0
+            step_x = int(round(max(-cap, min(cap, err_x * gain))))
+            step_y = int(round(max(-cap, min(cap, err_y * gain))))
+            if step_x == 0 and err_x != 0:
+                step_x = 1 if err_x > 0 else -1
+            if step_y == 0 and err_y != 0:
+                step_y = 1 if err_y > 0 else -1
+            cseq = self._get_cursor_seq() if callable(self._get_cursor_seq) else None
+            self._rel_ui.write(e.EV_REL, e.REL_X, step_x)
+            self._rel_ui.write(e.EV_REL, e.REL_Y, step_y)
+            self._rel_ui.syn()
+            if callable(self._wait_cursor_pos):
+                nxt = self._wait_cursor_pos(0.012, cseq) if cseq is not None else self._wait_cursor_pos(0.012)
+            else:
+                time.sleep(0.004)
+                nxt = self._get_cursor_pos()
+            if nxt is None:
+                return False
+            cur = nxt
+        # Final capped +/-1 micro-steps for sub-2px precision without oscillation
+        for _ in range(6):
+            err_x = tx - cur[0]
+            err_y = ty - cur[1]
+            if abs(err_x) <= tol and abs(err_y) <= tol:
+                return True
+            sx = (1 if err_x > 0 else -1) if abs(err_x) > tol else 0
+            sy = (1 if err_y > 0 else -1) if abs(err_y) > tol else 0
+            if sx == 0 and sy == 0:
+                return True
+            cseq = self._get_cursor_seq() if callable(self._get_cursor_seq) else None
+            self._rel_ui.write(e.EV_REL, e.REL_X, sx)
+            self._rel_ui.write(e.EV_REL, e.REL_Y, sy)
+            self._rel_ui.syn()
+            if callable(self._wait_cursor_pos):
+                nxt = self._wait_cursor_pos(0.015, cseq) if cseq is not None else self._wait_cursor_pos(0.015)
+            else:
+                time.sleep(0.005)
+                nxt = self._get_cursor_pos()
+            if nxt is None:
+                return False
+            cur = nxt
+        return abs(tx - cur[0]) <= tol and abs(ty - cur[1]) <= tol
+
+    def set_eis_backend(self, eis_backend) -> None:
+        self._eis = eis_backend
+
+    def move_to(self, x: int, y: int) -> dict:
+        """Move pointer without clicking (prefers Wayland EIS <0.1ms when active, else EV_REL/EV_ABS)."""
+        if self._eis is not None and self._eis.ready():
+            tx, ty = self._to_logical(x, y) if self._layout_detected else (int(x), int(y))
+            if self._eis.move_abs(tx, ty):
+                return {"ok": True, "x": x, "y": y, "logical": [tx, ty], "method": "eis_abs"}
+        if self._layout_detected and callable(self._get_cursor_pos):
+            tx, ty = self._to_logical(x, y)
+            if self._move_via_rel_closed_loop(tx, ty):
+                return {"ok": True, "x": x, "y": y, "logical": [tx, ty], "method": "uinput_rel_closed_loop"}
+        if not self._ensure_open():
+            return {"ok": False, "error": self._error}
+        e = self._ecodes
+        ax, ay = self._to_abs(x, y)
+        self._ui.write(e.EV_ABS, e.ABS_X, ax)
+        self._ui.write(e.EV_ABS, e.ABS_Y, ay)
+        self._ui.syn()
+        return {"ok": True, "x": x, "y": y, "method": "uinput_move"}
+
+    def scroll(self, dy: int = 0, dx: int = 0, x: Optional[int] = None, y: Optional[int] = None) -> dict:
+        """Send wheel scroll events (prefers Wayland EIS when active, else dedicated relmouse uinput)."""
+        if x is not None and y is not None:
+            self.move_to(x, y)
+        if self._eis is not None and self._eis.ready():
+            if self._eis.scroll(dx=int(dx), dy=int(dy)):
+                return {"ok": True, "dx": int(dx), "dy": int(dy), "method": "eis_scroll"}
+        if not self._ensure_rel_open():
+            return {"ok": False, "error": self._error}
+        e = self._ecodes
+        if dy:
+            self._rel_ui.write(e.EV_REL, e.REL_WHEEL, int(dy))
+        if dx:
+            self._rel_ui.write(e.EV_REL, e.REL_HWHEEL, int(dx))
+        self._rel_ui.syn()
+        return {"ok": True, "dx": int(dx), "dy": int(dy), "method": "uinput_relscroll"}
+
+    def _emit_rel_deltas(
+        self,
+        dx: int,
+        dy: int,
+        steps: int = 12,
+        step_delay_ms: float = 4.0,
+        cancel_check: Optional[object] = None,
+    ) -> tuple[int, int, bool]:
+        """Emit smooth cumulative-rounded REL_X/REL_Y deltas on _rel_ui."""
+        e = self._ecodes
+        n = max(1, int(steps))
+        delay_s = max(0.0, float(step_delay_ms) / 1000.0)
+        sent_x = 0
+        sent_y = 0
+        cancelled = False
+        for i in range(1, n + 1):
+            if callable(cancel_check) and cancel_check():
+                cancelled = True
+                break
+            tx = int(round(dx * i / n))
+            ty = int(round(dy * i / n))
+            rx = tx - sent_x
+            ry = ty - sent_y
+            sent_x = tx
+            sent_y = ty
+            if rx:
+                self._rel_ui.write(e.EV_REL, e.REL_X, rx)
+            if ry:
+                self._rel_ui.write(e.EV_REL, e.REL_Y, ry)
+            self._rel_ui.syn()
+            if delay_s > 0:
+                time.sleep(delay_s)
+        return sent_x, sent_y, cancelled
+
+    def move_relative(
+        self,
+        dx: int,
+        dy: int,
+        steps: int = 12,
+        step_delay_ms: float = 4.0,
+        cancel_check: Optional[object] = None,
+    ) -> dict:
+        """Emit bare REL_X/REL_Y deltas on _rel_ui (3D camera look, pointer-locked games)."""
+        if not self._ensure_rel_open():
+            return {"ok": False, "error": self._error}
+        sent_x, sent_y, cancelled = self._emit_rel_deltas(
+            int(dx), int(dy), steps=steps, step_delay_ms=step_delay_ms, cancel_check=cancel_check
+        )
+        if cancelled:
+            return {"ok": False, "paused": True, "cancelled": True, "dx": sent_x, "dy": sent_y, "method": "uinput_relmouse"}
+        return {"ok": True, "dx": sent_x, "dy": sent_y, "steps": max(1, int(steps)), "method": "uinput_relmouse"}
+
+    def rel_button(
+        self,
+        button: str = "right",
+        count: int = 1,
+        hold_ms: int = 0,
+        cancel_check: Optional[object] = None,
+    ) -> dict:
+        """Click or hold a mouse button directly on _rel_ui with zero EV_ABS warping."""
+        if not self._ensure_rel_open():
+            return {"ok": False, "error": self._error}
+        e = self._ecodes
+        btn_code = getattr(e, BUTTON_MAP.get(button.lower(), "BTN_RIGHT"))
+        n = max(1, min(20, int(count)))
+        hold_s = max(0.0, min(10000.0, float(hold_ms)) / 1000.0)
+        cancelled = False
+        try:
+            for idx in range(n):
+                if callable(cancel_check) and cancel_check():
+                    cancelled = True
+                    break
+                self._rel_ui.write(e.EV_KEY, btn_code, 1)
+                self._rel_ui.syn()
+                self._held_rel_btns.add(btn_code)
+                if hold_s > 0:
+                    deadline = time.monotonic() + hold_s
+                    while True:
+                        if callable(cancel_check) and cancel_check():
+                            cancelled = True
+                            break
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        time.sleep(min(0.025, rem))
+                self._rel_ui.write(e.EV_KEY, btn_code, 0)
+                self._rel_ui.syn()
+                self._held_rel_btns.discard(btn_code)
+                if cancelled:
+                    break
+                if idx + 1 < n:
+                    gap_s = max(0.004, min(0.02, self.timing.key_dwell * 2.5))
+                    time.sleep(gap_s)
+        finally:
+            if btn_code in self._held_rel_btns:
+                try:
+                    self._rel_ui.write(e.EV_KEY, btn_code, 0)
+                    self._rel_ui.syn()
+                except Exception:
+                    pass
+                self._held_rel_btns.discard(btn_code)
+        self.last_click_ts = time.monotonic()
+        if cancelled:
+            return {"ok": False, "paused": True, "cancelled": True, "button": button, "method": "uinput_relmouse"}
+        return {"ok": True, "button": button, "count": n, "hold_ms": int(hold_ms), "method": "uinput_relmouse"}
+
+    def drag_relative(
+        self,
+        dx: int,
+        dy: int,
+        button: str = "left",
+        steps: int = 12,
+        start_x: Optional[int] = None,
+        start_y: Optional[int] = None,
+        step_delay_ms: float = 4.0,
+        cancel_check: Optional[object] = None,
+    ) -> dict:
+        """Press button and emit incremental REL_X/REL_Y deltas (works with Wayland pointer locks)."""
+        if start_x is not None and start_y is not None:
+            mv = self.move_to(start_x, start_y)
+            if not mv.get("ok"):
+                return mv
+            time.sleep(0.015)
+        if not self._ensure_rel_open():
+            return {"ok": False, "error": self._error}
+        e = self._ecodes
+        btn_code = getattr(e, BUTTON_MAP.get(button.lower(), "BTN_LEFT"))
+        n = max(1, int(steps))
+
+        self._rel_ui.write(e.EV_KEY, btn_code, 1)
+        self._rel_ui.syn()
+        self._held_rel_btns.add(btn_code)
+        time.sleep(0.015)
+
+        try:
+            sent_x, sent_y, cancelled = self._emit_rel_deltas(
+                int(dx), int(dy), steps=n, step_delay_ms=step_delay_ms, cancel_check=cancel_check
+            )
+        finally:
+            try:
+                self._rel_ui.write(e.EV_KEY, btn_code, 0)
+                self._rel_ui.syn()
+            except Exception:
+                pass
+            self._held_rel_btns.discard(btn_code)
+
+        if cancelled:
+            return {"ok": False, "paused": True, "cancelled": True, "dx": sent_x, "dy": sent_y, "method": "uinput_relmouse"}
+        return {"ok": True, "dx": sent_x, "dy": sent_y, "steps": n, "button": button, "method": "uinput_relmouse"}
+
+    def type_numpad(
+        self,
+        text: str,
+        submit: bool = False,
+        key_dwell_ms: Optional[float] = None,
+        inter_key_ms: Optional[float] = None,
+        pre_submit_ms: Optional[float] = None,
+        post_submit_ms: Optional[float] = None,
+    ) -> dict:
+        """Type numeric expressions via NumLock-independent scancodes (DE & US identical)."""
+        if not self._ensure_open():
+            return {"ok": False, "error": self._error}
+        e = self._ecodes
+        codes: list[int] = []
+        for ch in text:
+            key_name = NUMPAD_CHAR_MAP.get(ch)
+            if key_name is None:
+                return {"ok": False, "error": f"character '{ch}' not supported by numpad mode"}
+            codes.append(getattr(e, key_name))
+        t = self.timing
+        key_dwell_ms = t.key_dwell * 1000.0 if key_dwell_ms is None else key_dwell_ms
+        inter_key_ms = t.inter_key * 1000.0 if inter_key_ms is None else inter_key_ms
+        pre_submit_ms = t.pre_submit * 1000.0 if pre_submit_ms is None else pre_submit_ms
+        post_submit_ms = t.post_submit * 1000.0 if post_submit_ms is None else post_submit_ms
+        dwell_s = max(0.0, float(key_dwell_ms)) / 1000.0
+        gap_s = max(0.0, float(inter_key_ms)) / 1000.0
+        enter_dwell_s = max(0.012 * min(1.0, t.key_dwell / 0.008), dwell_s)
+        pre_submit_s = max(0.0, float(pre_submit_ms)) / 1000.0
+        post_submit_s = max(0.0, float(post_submit_ms)) / 1000.0
+
+        def _tap(code: int, key_dwell: float) -> None:
+            kbd = self._kbd()
+            kbd.write(e.EV_KEY, code, 1)
+            self._held_ui_keys.add(code)
+            kbd.syn()
+            try:
+                if key_dwell > 0:
+                    time.sleep(key_dwell)
+            finally:
+                try:
+                    kbd.write(e.EV_KEY, code, 0)
+                    kbd.syn()
+                finally:
+                    self._held_ui_keys.discard(code)
+
+        for idx, c in enumerate(codes):
+            _tap(c, dwell_s)
+            if gap_s > 0 and idx + 1 < len(codes):
+                time.sleep(gap_s)
+        if submit:
+            if pre_submit_s > 0:
+                time.sleep(pre_submit_s)
+            _tap(e.KEY_ENTER, enter_dwell_s)
+            if post_submit_s > 0:
+                time.sleep(post_submit_s)
+        method = "eis" if isinstance(self._kbd(), _EisKbd) else "uinput_numpad"
+        return {"ok": True, "text": text, "submit": submit, "method": method}
+
+    def move_and_click(
+        self,
+        x: int,
+        y: int,
+        button: str = "left",
+        count: int = 1,
+        hover_settle_ms: Optional[float] = None,
+    ) -> dict:
+        if hover_settle_ms is None:
+            hover_settle_ms = self.timing.hover_settle * 1000.0
+        if self._eis is not None and self._eis.ready():
+            tx, ty = self._to_logical(x, y) if self._layout_detected else (int(x), int(y))
+            btn_hold_ms = max(2, int(round(self.timing.key_dwell * 1000.0)))
+            gap_ms = max(4, min(20, int(round(self.timing.key_dwell * 2500.0))))
+            if self._eis.move_and_click(tx, ty, button=button, count=count, hold_ms=btn_hold_ms, gap_ms=gap_ms):
+                self.last_click_ts = time.monotonic()
+                return {"ok": True, "x": x, "y": y, "logical": [tx, ty], "button": button, "count": count, "method": "eis_abs"}
+        if self._layout_detected and callable(self._get_cursor_pos):
+            tx, ty = self._to_logical(x, y)
+            if self._move_via_rel_closed_loop(tx, ty):
+                if hover_settle_ms > 0:
+                    time.sleep(min(200.0, float(hover_settle_ms)) / 1000.0)
+                btn_hold_ms = max(2, int(round(self.timing.key_dwell * 1000.0)))
+                btn_res = self.rel_button(button=button, count=count, hold_ms=btn_hold_ms)
+                if btn_res.get("ok"):
+                    return {"ok": True, "x": x, "y": y, "logical": [tx, ty], "button": button, "count": count, "method": "uinput_rel_closed_loop"}
+                return btn_res
+        if not self._ensure_open():
+            return {"ok": False, "error": self._error}
+        e = self._ecodes
+        btn_name = BUTTON_MAP.get(button.lower(), "BTN_LEFT")
+        btn_code = getattr(e, btn_name)
+        ax, ay = self._to_abs(x, y)
+        self._ui.write(e.EV_ABS, e.ABS_X, ax)
+        self._ui.write(e.EV_ABS, e.ABS_Y, ay)
+        self._ui.syn()
+        settle_s = max(0.0, min(0.2, float(hover_settle_ms) / 1000.0))
+        if settle_s > 0:
+            time.sleep(settle_s)  # hover settle for Wayland/toolkit hit-testing
+        for _ in range(max(1, min(10, int(count)))):
+            self._ui.write(e.EV_KEY, btn_code, 1)
+            self._ui.syn()
+            time.sleep(0.010)
+            self._ui.write(e.EV_KEY, btn_code, 0)
+            self._ui.syn()
+        self.last_click_ts = time.monotonic()
+        return {"ok": True, "x": x, "y": y, "button": button, "count": count, "method": "uinput"}
+
+    def stroke(
+        self,
+        points: list[tuple[int, int]],
+        button: str = "left",
+        step_delay_ms: float = 2.0,
+        interpolate_px: float = 0.0,
+        corner_dwell_ms: float = 0.0,
+        end_dwell_ms: float = 15.0,
+        post_release_ms: float = 40.0,
+        cancel_check: Optional[object] = None,
+    ) -> dict:
+        """Draw a smooth continuous polyline stroke via persistent /dev/uinput."""
+        if not points or len(points) < 2:
+            return {"ok": False, "error": "need at least 2 points"}
+        if not self._ensure_open():
+            return {"ok": False, "error": self._error}
+        e = self._ecodes
+        btn_name = BUTTON_MAP.get(button.lower(), "BTN_LEFT")
+        btn_code = getattr(e, btn_name)
+        delay_s = max(0.0, float(step_delay_ms) / 1000.0)
+        corner_s = max(0.0, float(corner_dwell_ms) / 1000.0)
+        end_s = max(0.0, float(end_dwell_ms) / 1000.0)
+        post_s = max(0.0, float(post_release_ms) / 1000.0)
+        samples = _interpolate_polyline(points, interpolate_px)
+
+        x0, y0, _ = samples[0]
+        ax, ay = self._to_abs(x0, y0)
+        cancelled = False
+        try:
+            self._ui.write(e.EV_ABS, e.ABS_X, ax)
+            self._ui.write(e.EV_ABS, e.ABS_Y, ay)
+            self._ui.syn()
+            time.sleep(0.01)
+            self._ui.write(e.EV_KEY, btn_code, 1)
+            self._ui.syn()
+            time.sleep(0.01 + corner_s)
+
+            for px, py, is_corner in samples[1:]:
+                if callable(cancel_check) and cancel_check():
+                    cancelled = True
+                    break
+                ax, ay = self._to_abs(px, py)
+                self._ui.write(e.EV_ABS, e.ABS_X, ax)
+                self._ui.write(e.EV_ABS, e.ABS_Y, ay)
+                self._ui.syn()
+                if is_corner and corner_s > 0:
+                    time.sleep(corner_s)
+                elif delay_s > 0:
+                    time.sleep(delay_s)
+
+            if not cancelled and end_s > 0:
+                time.sleep(end_s)
+        finally:
+            try:
+                self._ui.write(e.EV_KEY, btn_code, 0)
+                self._ui.syn()
+            except Exception:
+                pass
+        self.last_click_ts = time.monotonic()
+        if post_s > 0 and not cancelled:
+            time.sleep(post_s)
+        if cancelled:
+            return {"ok": False, "paused": True, "cancelled": True, "button": button, "method": "uinput"}
+        return {"ok": True, "points": len(samples), "button": button, "method": "uinput"}
+
+    def _resolve_combo_codes(self, combo: str) -> tuple[Optional[list[int]], Optional[str]]:
+        e = self._ecodes
+        parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
+        if not parts:
+            return None, "empty key combo"
+        codes: list[int] = []
+        for p in parts:
+            if p in KEY_ALIASES:
+                key_name = KEY_ALIASES[p]
+            elif len(p) == 1 and p.isalnum():
+                key_name = f"KEY_{p.upper()}"
+            elif p.startswith("f") and p[1:].isdigit():
+                key_name = f"KEY_{p.upper()}"
+            else:
+                key_name = f"KEY_{p.upper()}"
+            code = getattr(e, key_name, None)
+            if code is None:
+                return None, f"unknown key: {p} ({key_name})"
+            codes.append(code)
+        return codes, None
+
+    def key_down(self, combo: str) -> dict:
+        """Hold a key chord down (for cu_batch simultaneous actions; always released via release_all)."""
+        kbd = self._kbd()
+        is_eis = isinstance(kbd, _EisKbd)
+        if not is_eis:
+            if not self._ensure_open():
+                return {"ok": False, "error": self._error}
+            kbd = self._kbd()
+        if self._ecodes is None:
+            from evdev import ecodes
+
+            self._ecodes = ecodes
+        e = self._ecodes
+        codes, err = self._resolve_combo_codes(combo)
+        if err or not codes:
+            return {"ok": False, "error": err or "empty key combo"}
+        for c in codes:
+            kbd.write(e.EV_KEY, c, 1)
+            self._held_ui_keys.add(c)
+        kbd.syn()
+        return {"ok": True, "combo": combo, "state": "down", "method": "eis" if is_eis else "uinput"}
+
+    def key_up(self, combo: str) -> dict:
+        """Release a previously held key chord."""
+        kbd = self._kbd()
+        is_eis = isinstance(kbd, _EisKbd)
+        if not is_eis:
+            if not self._ensure_open():
+                return {"ok": False, "error": self._error}
+            kbd = self._kbd()
+        if self._ecodes is None:
+            from evdev import ecodes
+
+            self._ecodes = ecodes
+        e = self._ecodes
+        codes, err = self._resolve_combo_codes(combo)
+        if err or not codes:
+            return {"ok": False, "error": err or "empty key combo"}
+        for c in reversed(codes):
+            kbd.write(e.EV_KEY, c, 0)
+            self._held_ui_keys.discard(c)
+        kbd.syn()
+        return {"ok": True, "combo": combo, "state": "up", "method": "eis" if is_eis else "uinput"}
+
+    def hold_keys(
+        self,
+        combo: str,
+        duration_ms: int = 0,
+        cancel_check: Optional[object] = None,
+    ) -> dict:
+        """Press a key chord, optionally holding for duration_ms (slice-polled for safety cancel)."""
+        kbd = self._kbd()
+        is_eis = isinstance(kbd, _EisKbd)
+        if not is_eis:
+            if not self._ensure_open():
+                return {"ok": False, "error": self._error}
+            kbd = self._kbd()
+        if self._ecodes is None:
+            from evdev import ecodes
+
+            self._ecodes = ecodes
+        e = self._ecodes
+        codes, err = self._resolve_combo_codes(combo)
+        if err or not codes:
+            return {"ok": False, "error": err or "empty key combo"}
+        hold_s = max(0.0, min(10000.0, float(duration_ms)) / 1000.0)
+        method = "eis" if is_eis else "uinput"
+        cancelled = False
+        try:
+            if len(codes) > 1:
+                for c in codes[:-1]:
+                    kbd.write(e.EV_KEY, c, 1)
+                    self._held_ui_keys.add(c)
+                kbd.syn()
+                time.sleep(self.timing.chord_gap)
+                kbd.write(e.EV_KEY, codes[-1], 1)
+                self._held_ui_keys.add(codes[-1])
+                kbd.syn()
+                if hold_s <= 0:
+                    time.sleep(self.timing.chord_hold)
+            else:
+                c = codes[0]
+                kbd.write(e.EV_KEY, c, 1)
+                self._held_ui_keys.add(c)
+                kbd.syn()
+                if hold_s <= 0:
+                    time.sleep(self.timing.key_hold)
+            if hold_s > 0:
+                deadline = time.monotonic() + hold_s
+                while True:
+                    if callable(cancel_check) and cancel_check():
+                        cancelled = True
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    time.sleep(min(0.025, rem))
+        finally:
+            if len(codes) > 1:
+                try:
+                    kbd.write(e.EV_KEY, codes[-1], 0)
+                    kbd.syn()
+                except Exception:
+                    pass
+                self._held_ui_keys.discard(codes[-1])
+                time.sleep(self.timing.chord_release_gap)
+                for c in reversed(codes[:-1]):
+                    try:
+                        kbd.write(e.EV_KEY, c, 0)
+                    except Exception:
+                        pass
+                    self._held_ui_keys.discard(c)
+                try:
+                    kbd.syn()
+                except Exception:
+                    pass
+                time.sleep(self.timing.chord_post)
+            else:
+                for c in reversed(codes):
+                    try:
+                        kbd.write(e.EV_KEY, c, 0)
+                    except Exception:
+                        pass
+                    self._held_ui_keys.discard(c)
+                try:
+                    kbd.syn()
+                except Exception:
+                    pass
+        if cancelled:
+            return {"ok": False, "paused": True, "cancelled": True, "combo": combo, "method": method}
+        out = {"ok": True, "combo": combo, "method": method}
+        if duration_ms:
+            out["hold_ms"] = int(duration_ms)
+        return out
+
+    def press_combo(self, combo: str) -> dict:
+        """Press a key chord such as 'ctrl+alt+i' or 'alt+space'."""
+        return self.hold_keys(combo, duration_ms=0)
+
+    def release_all(self) -> None:
+        """Safety release for every currently held key (EIS + uinput) and button on _rel_ui."""
+        held = list(self._held_ui_keys)
+        if held and self._eis is not None and getattr(self._eis, "kbd_ready", None) and self._eis.kbd_ready():
+            for c in held:
+                try:
+                    self._eis.key(c, False)
+                except Exception:
+                    pass
+        e = self._ecodes
+        if e is None:
+            self._held_ui_keys.clear()
+            self._held_rel_btns.clear()
+            return
+        if held:
+            for dev in {id(d): d for d in (self._ui, self._rel_ui) if d is not None}.values():
+                try:
+                    for c in held:
+                        dev.write(e.EV_KEY, c, 0)
+                    dev.syn()
+                except Exception:
+                    pass
+            self._held_ui_keys.clear()
+        if self._rel_ui is not None and self._held_rel_btns:
+            try:
+                for b in list(self._held_rel_btns):
+                    self._rel_ui.write(e.EV_KEY, b, 0)
+                self._rel_ui.syn()
+            except Exception:
+                pass
+            self._held_rel_btns.clear()
+
+    def close(self) -> None:
+        self.release_all()
+        if self._ui is not None:
+            try:
+                self._ui.close()
+            except Exception:
+                pass
+            self._ui = None
+        if self._rel_ui is not None:
+            try:
+                self._rel_ui.close()
+            except Exception:
+                pass
+            self._rel_ui = None
+        if self._pen_ui is not None:
+            try:
+                self._pen_ui.close()
+            except Exception:
+                pass
+            self._pen_ui = None

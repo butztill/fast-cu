@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""True Wayland OVERLAY status pill for fast-cu (GTK3 + GtkLayerShell).
+
+Fixes all three Wayland/KWin normal-window limitations:
+1. Anchored cleanly at the top of the screen (never stuck in the center).
+2. Stays permanently above every window via zwlr_layer_shell_v1 (Layer.OVERLAY)
+   with KeyboardMode.NONE (never steals focus).
+3. Smoothly draggable on Wayland by updating layer-shell TOP/LEFT margins
+   (position is saved to ~/.cache/fast-cu/overlay_pos.json).
+"""
+
+from __future__ import annotations
+
+import json
+import time
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, GLib, Gtk, GtkLayerShell
+
+from .capture import CACHE_DIR
+from .safety import SafetyGuard
+
+POS_FILE = CACHE_DIR / "overlay_pos.json"
+
+CSS = b"""
+window {
+    background-color: transparent;
+}
+#pill {
+    background-color: rgba(24, 24, 30, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.20);
+    border-radius: 18px;
+    padding: 5px 10px 5px 12px;
+}
+#dot {
+    font-size: 13px;
+}
+#dot.idle { color: #4cd964; }
+#dot.busy { color: #5ea1ff; }
+#dot.paused { color: #ff5555; }
+#label {
+    color: #f2f4f8;
+    font-weight: 600;
+    font-size: 12px;
+}
+#toggle-btn {
+    background: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 11px;
+    padding: 2px 10px;
+    font-weight: 600;
+    font-size: 11px;
+}
+#toggle-btn:hover {
+    background: rgba(255, 255, 255, 0.26);
+}
+#close-btn {
+    background: transparent;
+    color: rgba(255, 255, 255, 0.65);
+    border: none;
+    padding: 0 3px;
+    font-size: 14px;
+    font-weight: bold;
+}
+#close-btn:hover {
+    color: #ff6b6b;
+}
+"""
+
+
+def _load_pos() -> tuple[int, int] | None:
+    try:
+        if POS_FILE.exists():
+            data = json.loads(POS_FILE.read_text(encoding="utf-8"))
+            return max(0, int(data["left"])), max(0, int(data["top"]))
+    except Exception:
+        pass
+    return None
+
+
+def _save_pos(left: int, top: int) -> None:
+    try:
+        POS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        POS_FILE.write_text(json.dumps({"left": int(left), "top": int(top)}), encoding="utf-8")
+    except Exception:
+        pass
+
+
+class FastCuLayerOverlay(Gtk.Window):
+    """Floating Layer.OVERLAY pill with live status, drag via margins, and pause button."""
+
+    def __init__(self) -> None:
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self._guard = SafetyGuard()
+        self._use_layer = GtkLayerShell.is_supported()
+        self._dragging = False
+        self._drag_start_root = (0.0, 0.0)
+        self._drag_start_margin = (0, 0)
+        self._margin_left = 0
+        self._margin_top = 14
+
+        self.set_title("fast-cu")
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_accept_focus(False)
+        self.set_focus_on_map(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        # Build pill content inside EventBox for smooth dragging
+        self._event_box = Gtk.EventBox()
+        self._event_box.set_visible_window(False)
+        self._event_box.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+        )
+        self._event_box.connect("button-press-event", self._on_press)
+        self._event_box.connect("motion-notify-event", self._on_motion)
+        self._event_box.connect("button-release-event", self._on_release)
+
+        pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pill.set_name("pill")
+
+        self._dot = Gtk.Label(label="●")
+        self._dot.set_name("dot")
+        self._dot.get_style_context().add_class("idle")
+        pill.pack_start(self._dot, False, False, 0)
+
+        self._label = Gtk.Label(label="fast-cu · bereit")
+        self._label.set_name("label")
+        pill.pack_start(self._label, False, False, 0)
+
+        self._toggle_btn = Gtk.Button(label="Pause")
+        self._toggle_btn.set_name("toggle-btn")
+        self._toggle_btn.set_can_focus(False)
+        self._toggle_btn.connect("clicked", self._on_toggle)
+        pill.pack_start(self._toggle_btn, False, False, 0)
+
+        close_btn = Gtk.Button(label="×")
+        close_btn.set_name("close-btn")
+        close_btn.set_can_focus(False)
+        close_btn.connect("clicked", lambda _w: Gtk.main_quit())
+        pill.pack_start(close_btn, False, False, 0)
+
+        self._event_box.add(pill)
+        self.add(self._event_box)
+
+        if self._use_layer:
+            GtkLayerShell.init_for_window(self)
+            GtkLayerShell.set_namespace(self, "fast-cu-overlay")
+            GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
+            GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
+            GtkLayerShell.set_exclusive_zone(self, 0)
+            GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, True)
+            GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.LEFT, True)
+
+            saved = _load_pos()
+            if saved is not None:
+                self._margin_left, self._margin_top = saved
+            else:
+                display = Gdk.Display.get_default()
+                mon = display.get_primary_monitor() if display else None
+                geo = mon.get_geometry() if mon else None
+                if geo is None and display and display.get_n_monitors() > 0:
+                    geo = display.get_monitor(0).get_geometry()
+                if geo is not None:
+                    self._margin_left = max(12, geo.width // 2 - 120)
+                    self._margin_top = 14
+                else:
+                    self._margin_left, self._margin_top = 24, 14
+
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.LEFT, self._margin_left)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, self._margin_top)
+        else:
+            self.set_keep_above(True)
+
+        self.connect("destroy", Gtk.main_quit)
+        GLib.timeout_add(120, self._refresh)
+        self._refresh()
+
+    def _on_toggle(self, _btn) -> None:
+        if self._guard.is_paused():
+            self._guard.resume()
+        else:
+            self._guard.pause("paused via overlay")
+        self._refresh()
+
+    def _on_press(self, _widget, event) -> bool:
+        if event.button == 1 and self._use_layer:
+            self._dragging = True
+            self._drag_start_root = (event.x_root, event.y_root)
+            self._drag_start_margin = (self._margin_left, self._margin_top)
+            return True
+        return False
+
+    def _on_motion(self, _widget, event) -> bool:
+        if self._dragging and self._use_layer:
+            dx = int(round(event.x_root - self._drag_start_root[0]))
+            dy = int(round(event.y_root - self._drag_start_root[1]))
+            self._margin_left = max(0, self._drag_start_margin[0] + dx)
+            self._margin_top = max(0, self._drag_start_margin[1] + dy)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.LEFT, self._margin_left)
+            GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, self._margin_top)
+            return True
+        return False
+
+    def _on_release(self, _widget, _event) -> bool:
+        if self._dragging:
+            self._dragging = False
+            _save_pos(self._margin_left, self._margin_top)
+            return True
+        return False
+
+    def _refresh(self) -> bool:
+        st = self._guard.read_status()
+        paused = bool(st.get("paused"))
+        busy = bool(st.get("busy"))
+        action = str(st.get("action") or "idle")
+        ts = float(st.get("ts") or 0)
+        recent = (time.time() - ts) < 1.8
+
+        ctx = self._dot.get_style_context()
+        for cls in ("idle", "busy", "paused"):
+            ctx.remove_class(cls)
+
+        if paused:
+            ctx.add_class("paused")
+            self._label.set_text("fast-cu · PAUSIERT")
+            self._toggle_btn.set_label("Weiter")
+        elif busy or (recent and action not in {"idle", "paused"}):
+            ctx.add_class("busy")
+            self._label.set_text(f"fast-cu · {action}")
+            self._toggle_btn.set_label("Pause")
+        else:
+            ctx.add_class("idle")
+            self._label.set_text("fast-cu · bereit")
+            self._toggle_btn.set_label("Pause")
+        return True
+
+
+def _read_cursor_event() -> dict | None:
+    try:
+        p = CACHE_DIR / "cursor_state.json"
+        if p.exists():
+            return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return None
+
+
+class FastCuGhostCursor(Gtk.Window):
+    """Click-through Layer.OVERLAY virtual AI pointer + click ripple (follows cursor_state.json)."""
+
+    def __init__(self, size: int = 84) -> None:
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self._size = int(size)
+        self._half = self._size // 2
+        self._last_ts = 0.0
+        self._kind = "move"
+        self._alpha = 0.0
+        self._ripple = 0.0
+        self.set_decorated(False)
+        self.set_app_paintable(True)
+        self.set_accept_focus(False)
+        self.set_focus_on_map(False)
+        self.set_default_size(self._size, self._size)
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual() if screen else None
+        if visual is not None:
+            self.set_visual(visual)
+
+        self._use_layer = False
+        try:
+            GtkLayerShell.init_for_window(self)
+            GtkLayerShell.set_namespace(self, "fast-cu-cursor")
+            GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
+            GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
+            GtkLayerShell.set_exclusive_zone(self, -1)
+            GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, True)
+            GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.LEFT, True)
+            self._use_layer = True
+        except Exception:
+            pass
+
+        area = Gtk.DrawingArea()
+        area.set_size_request(self._size, self._size)
+        area.connect("draw", self._on_draw)
+        self.add(area)
+        self._area = area
+
+        self.connect("realize", self._make_click_through)
+        GLib.timeout_add(33, self._tick)
+
+    def _make_click_through(self, _w) -> None:
+        try:
+            import cairo
+
+            empty = cairo.Region()
+            self.input_shape_combine_region(empty)
+        except Exception:
+            pass
+
+    def _on_draw(self, _widget, cr) -> bool:
+        import cairo
+
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        if self._alpha <= 0.02:
+            return False
+        cr.set_operator(cairo.OPERATOR_OVER)
+        cx, cy = float(self._half), float(self._half)
+
+        # Expanding ripple ring on click
+        if self._kind == "click" and self._ripple < 1.0:
+            r = 8.0 + 26.0 * self._ripple
+            ra = (1.0 - self._ripple) * 0.85 * self._alpha
+            cr.set_source_rgba(0.0, 0.90, 1.0, ra)
+            cr.set_line_width(3.0)
+            cr.arc(cx, cy, r, 0, 6.2831853)
+            cr.stroke()
+
+        # Glowing cyan AI pointer arrow + dot
+        cr.set_source_rgba(0.0, 0.88, 1.0, 0.92 * self._alpha)
+        cr.move_to(cx, cy)
+        cr.line_to(cx + 16.0, cy + 12.0)
+        cr.line_to(cx + 7.5, cy + 13.5)
+        cr.line_to(cx + 4.5, cy + 21.0)
+        cr.close_path()
+        cr.fill_preserve()
+        cr.set_source_rgba(0.05, 0.08, 0.14, 0.95 * self._alpha)
+        cr.set_line_width(1.6)
+        cr.stroke()
+        return False
+
+    def _tick(self) -> bool:
+        ev = _read_cursor_event()
+        now = time.time()
+        if ev:
+            ts = float(ev.get("ts") or 0.0)
+            age = now - ts
+            if age < 0.9:
+                if ts > self._last_ts:
+                    self._last_ts = ts
+                    self._kind = str(ev.get("kind") or "move")
+                    self._ripple = 0.0
+                    if self._use_layer:
+                        GtkLayerShell.set_margin(self, GtkLayerShell.Edge.LEFT, max(0, int(ev["x"]) - self._half))
+                        GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, max(0, int(ev["y"]) - self._half))
+                self._alpha = max(0.0, 1.0 - max(0.0, age - 0.35) / 0.55)
+                if self._kind == "click":
+                    self._ripple = min(1.0, age / 0.38)
+            else:
+                was_vis = self._alpha > 0.0
+                self._alpha = 0.0
+                if not was_vis:
+                    return True
+        else:
+            if self._alpha <= 0.0:
+                return True
+            self._alpha = 0.0
+        self._area.queue_draw()
+        return True
+
+
+def main() -> None:
+    import os
+
+    win = FastCuLayerOverlay()
+    win.show_all()
+    if os.environ.get("FAST_CU_GHOST_CURSOR", "").strip() in ("1", "true", "yes"):
+        ghost = FastCuGhostCursor()
+        ghost.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

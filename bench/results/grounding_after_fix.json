@@ -1,0 +1,148 @@
+{
+  "total_ms": 408.4,
+  "tracks": [
+    {
+      "track": "A_grounding_precision",
+      "overall_hit_rate": 1.0,
+      "hits": 35,
+      "total": 35,
+      "avg_ms_per_query": 6.3,
+      "variants": [
+        {
+          "variant": "dark_14px_normal",
+          "hit_rate": 1.0,
+          "hits": 5,
+          "total": 5,
+          "avg_err_px": 0.48,
+          "avg_ms": 15.8,
+          "misses": []
+        },
+        {
+          "variant": "light_13px_normal",
+          "hit_rate": 1.0,
+          "hits": 5,
+          "total": 5,
+          "avg_err_px": 0.54,
+          "avg_ms": 4.3,
+          "misses": []
+        },
+        {
+          "variant": "dark_11px_low_contrast",
+          "hit_rate": 1.0,
+          "hits": 5,
+          "total": 5,
+          "avg_err_px": 1.24,
+          "avg_ms": 6.8,
+          "misses": []
+        },
+        {
+          "variant": "dark_9px_tiny",
+          "hit_rate": 1.0,
+          "hits": 5,
+          "total": 5,
+          "avg_err_px": 0.64,
+          "avg_ms": 5.5,
+          "misses": []
+        },
+        {
+          "variant": "crowded_toolbar_mixed",
+          "hit_rate": 1.0,
+          "hits": 10,
+          "total": 10,
+          "avg_err_px": 0.34,
+          "avg_ms": 3.5,
+          "misses": []
+        },
+        {
+          "variant": "pixel_like_hud_en",
+          "hit_rate": 1.0,
+          "hits": 5,
+          "total": 5,
+          "avg_err_px": 0.77,
+          "avg_ms": 4.9,
+          "misses": []
+        }
+      ]
+    },
+    {
+      "track": "B_universal_kv_reading",
+      "elapsed_ms": 35.0,
+      "key_recall": 1.0,
+      "exact_value_rate": 1.0,
+      "expected": {
+        "position": "-19.25 / 64.0 / 12.5",
+        "facing": "west 98.4",
+        "location_x": "3.50",
+        "cpu": "42%",
+        "status": "Bereit"
+      },
+      "got": {
+        "position": "-19.25 / 64.0 / 12.5",
+        "facing": "west 98.4",
+        "location_x": "3.50",
+        "cpu": "42%",
+        "status": "Bereit"
+      },
+      "lines": [
+        "Position: -19.25 / 64.0 / 12.5",
+        "Facing: west 98.4",
+        "Location X: 3.50",
+        "CPU: 42%",
+        "Status: Bereit"
+      ]
+    },
+    {
+      "track": "C_icon_multiscale",
+      "hit_rate": 1.0,
+      "hits": 5,
+      "total": 5,
+      "avg_ms": 9.3,
+      "cases": [
+        {
+          "case": "scale_0.75",
+          "ok": true,
+          "score": 0.992,
+          "err_px": 0.0,
+          "ms": 9.3
+        },
+        {
+          "case": "scale_1.00",
+          "ok": true,
+          "score": 1.0,
+          "err_px": 0.0,
+          "ms": 9.3
+        },
+        {
+          "case": "scale_1.25_kde",
+          "ok": true,
+          "score": 1.0,
+          "err_px": 0.0,
+          "ms": 9.3
+        },
+        {
+          "case": "scale_1.50",
+          "ok": true,
+          "score": 1.0,
+          "err_px": 0.0,
+          "ms": 9.2
+        },
+        {
+          "case": "scale_1.00_dark",
+          "ok": true,
+          "score": 1.0,
+          "err_px": 0.0,
+          "ms": 9.2
+        }
+      ]
+    },
+    {
+      "track": "D_2560x1440_throughput",
+      "diff_ratio_ms": 4.36,
+      "diff_ratio_val": 0.00716,
+      "dirty_rect_ms": 2.71,
+      "dirty_rect_ok": true,
+      "jpeg_1280_ms": 3.42,
+      "jpeg_1280_bytes": 10341
+    }
+  ]
+}

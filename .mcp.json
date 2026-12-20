@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "fast-cu": {
+      "command": "python3",
+      "args": ["-m", "fast_cu.server"],
+      "env": {
+        "PYTHONPATH": "/path/to/fast-cu",
+        "FAST_CU_INPUT": "eis",
+        "FAST_CU_VLM_BACKEND": "llama",
+        "FAST_CU_VLM_URL": "http://127.0.0.1:11435/v1",
+        "FAST_CU_VLM_MODEL": "GUI-Owl-1.5-4B-Instruct"
+      }
+    }
+  }
+}

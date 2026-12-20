@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log
+*.blend
+.env
+blender_fox_showcase*.mp4
+fast_cu/*.so

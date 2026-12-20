@@ -1,0 +1,196 @@
+{
+  "total_ms": 522.4,
+  "tracks": [
+    {
+      "track": "A_grounding_precision",
+      "overall_hit_rate": 0.818,
+      "hits": 45,
+      "total": 55,
+      "avg_ms_per_query": 5.9,
+      "variants": [
+        {
+          "variant": "dark_14px_normal",
+          "hit_rate": 1.0,
+          "hits": 5,
+          "total": 5,
+          "avg_err_px": 0.48,
+          "avg_ms": 16.0,
+          "misses": []
+        },
+        {
+          "variant": "light_13px_normal",
+          "hit_rate": 1.0,
+          "hits": 5,
+          "total": 5,
+          "avg_err_px": 0.54,
+          "avg_ms": 4.4,
+          "misses": []
+        },
+        {
+          "variant": "dark_11px_low_contrast",
+          "hit_rate": 1.0,
+          "hits": 5,
+          "total": 5,
+          "avg_err_px": 1.24,
+          "avg_ms": 6.8,
+          "misses": []
+        },
+        {
+          "variant": "dark_9px_tiny",
+          "hit_rate": 1.0,
+          "hits": 5,
+          "total": 5,
+          "avg_err_px": 0.64,
+          "avg_ms": 5.5,
+          "misses": []
+        },
+        {
+          "variant": "crowded_toolbar_mixed",
+          "hit_rate": 1.0,
+          "hits": 10,
+          "total": 10,
+          "avg_err_px": 0.34,
+          "avg_ms": 3.6,
+          "misses": []
+        },
+        {
+          "variant": "pixel_like_hud_en",
+          "hit_rate": 1.0,
+          "hits": 5,
+          "total": 5,
+          "avg_err_px": 0.77,
+          "avg_ms": 4.8,
+          "misses": []
+        },
+        {
+          "variant": "dark_gradient_blur_12px",
+          "hit_rate": 0.0,
+          "hits": 0,
+          "total": 5,
+          "avg_err_px": null,
+          "avg_ms": 6.4,
+          "misses": [
+            "Overview(miss)",
+            "Pipeline(miss)",
+            "Console(miss)",
+            "Metrics(miss)",
+            "Deploy(miss)"
+          ]
+        },
+        {
+          "variant": "noisy_3d_hud_12px",
+          "hit_rate": 1.0,
+          "hits": 5,
+          "total": 5,
+          "avg_err_px": 0.58,
+          "avg_ms": 6.0,
+          "misses": []
+        },
+        {
+          "variant": "light_low_contrast_11px",
+          "hit_rate": 1.0,
+          "hits": 5,
+          "total": 5,
+          "avg_err_px": 0.58,
+          "avg_ms": 4.1,
+          "misses": []
+        },
+        {
+          "variant": "colored_pills_12px",
+          "hit_rate": 0.0,
+          "hits": 0,
+          "total": 5,
+          "avg_err_px": null,
+          "avg_ms": 3.5,
+          "misses": [
+            "Primary(miss)",
+            "Confirm(miss)",
+            "Delete(miss)",
+            "Warning(miss)",
+            "Upgrade(miss)"
+          ]
+        }
+      ]
+    },
+    {
+      "track": "B_universal_kv_reading",
+      "elapsed_ms": 34.9,
+      "key_recall": 1.0,
+      "exact_value_rate": 1.0,
+      "expected": {
+        "position": "-19.25 / 64.0 / 12.5",
+        "facing": "west 98.4",
+        "location_x": "3.50",
+        "cpu": "42%",
+        "status": "Bereit"
+      },
+      "got": {
+        "position": "-19.25 / 64.0 / 12.5",
+        "facing": "west 98.4",
+        "location_x": "3.50",
+        "cpu": "42%",
+        "status": "Bereit"
+      },
+      "lines": [
+        "Position: -19.25 / 64.0 / 12.5",
+        "Facing: west 98.4",
+        "Location X: 3.50",
+        "CPU: 42%",
+        "Status: Bereit"
+      ]
+    },
+    {
+      "track": "C_icon_multiscale",
+      "hit_rate": 1.0,
+      "hits": 5,
+      "total": 5,
+      "avg_ms": 9.3,
+      "cases": [
+        {
+          "case": "scale_0.75",
+          "ok": true,
+          "score": 0.992,
+          "err_px": 0.0,
+          "ms": 9.9
+        },
+        {
+          "case": "scale_1.00",
+          "ok": true,
+          "score": 1.0,
+          "err_px": 0.0,
+          "ms": 9.3
+        },
+        {
+          "case": "scale_1.25_kde",
+          "ok": true,
+          "score": 1.0,
+          "err_px": 0.0,
+          "ms": 9.0
+        },
+        {
+          "case": "scale_1.50",
+          "ok": true,
+          "score": 1.0,
+          "err_px": 0.0,
+          "ms": 9.6
+        },
+        {
+          "case": "scale_1.00_dark",
+          "ok": true,
+          "score": 1.0,
+          "err_px": 0.0,
+          "ms": 8.7
+        }
+      ]
+    },
+    {
+      "track": "D_2560x1440_throughput",
+      "diff_ratio_ms": 4.23,
+      "diff_ratio_val": 0.00716,
+      "dirty_rect_ms": 2.69,
+      "dirty_rect_ok": true,
+      "jpeg_1280_ms": 3.93,
+      "jpeg_1280_bytes": 10341
+    }
+  ]
+}

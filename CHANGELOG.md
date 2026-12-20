@@ -1,0 +1,65 @@
+# Changelog
+
+## 1.4.7 — Closed-loop servo, `GUI-Owl-1.5-4B`, watchdog, audit polish (`9.3/10`)
+
+- **Closed-loop System-0 (`fast_cu/servo.py`)**: `CausalCorrelator`, thread-local `DISOpticalFlow` with `proxy_gray` + dynamic `max_dim=320` stride, dead-time-aware `servo_drag` (`mask_hud`, sign check, `t_frame` latency measurement), `servo_scroll_to` (error abort, `seq_before` advance, `cancel_check`), and `servo_hold_until(mode="flow")` (0.4 px/frame deadband, keyframe preservation).
+- **Standalone safety watchdog (`fast_cu/safety_watchdog.py`)**: GIL-free `evdev` selector process with 2 s hotplug rescan, 20 ms status throttling, atomic `PAUSE` writes, and async-signal-safe `SIGUSR1` release via helper thread.
+- **Local VLM & agent loop (`fast_cu/local_vlm.py`, `fast_cu/agent_loop.py`)**: `GUI-Owl-1.5-4B-Instruct` default (`fast-cu-llama` with `-fa on -c 4096 -ctk q8_0 -ctv q8_0`), 2-pass zoom-in grounding, per-endpoint HTTP keep-alive locks, `reasoning_effort: "none"` guard, SentencePiece logprob normalization, `cu_goal` (fail-closed `verify_done`, `<think>` stripping, anti-repeat auto-`stuck`), `cu_plan` (recursive `repeat` validation, `each` bounds, `expand_repeat` depth/length caps), and dual-model `FAST_CU_VLM_FAST_URL` routing.
+- **Capture & EIS hardening (`fast_cu/capture.py`, `fast_cu/eis_input.py`, `fast_cu/eis_shim.c`)**: Isolated per-thread `GLib.MainContext`, `_starting` guard in `try/finally`, `fd_lock` timeout FD-leak protection, hoisted `GstVideo` stride lookup, frame snapshots in `crop_rgb`/`proxy_gray`/`pixel_rgb`/`image`, and removed double-close in `eis_shim.c`.
+- **OCR, pacing & token savings (`fast_cu/grounding.py`, `fast_cu/server.py`, `fast_cu/steps.py`)**: `lang="auto"` defaulting to `deu+eng`, `set_fields` OCR label anchor cache (TTL + `win_rect` + `no_visible_change` invalidation), dynamic event-driven `click_wait` in `set_fields`, focus-aware `wait_for_dirty` threshold (`0.04` for 0.8 s after `focus_window`), and omitting successful `wait_for_dirty`/`wait_settled`/`wait_for_text` entries from non-verbose `cu_batch` responses.
+- **Tests & bench (`tests/test_core.py`, `bench/vlm_eval.py`)**: `80 passed, 1 skipped` (isolated `PAUSE_FILE` + `STATUS_FILE`, behavior tests for `servo_drag`, `servo_scroll_to`, `grounding`, `safety_watchdog`, `cu_batch` `expand_repeat` limit, `cu_goal` thinking env). Portable `FAST_CU_EVAL_DIR` / `bench/eval_cases` default in `bench/vlm_eval.py`.
+
+## 0.9.0 — Wayland EIS (`libei-1.0`), `mode: "window"`, modular core, Neon reviews
+
+Measured live on KDE Plasma 6 Wayland (dual-monitor `3968×1152`, Blender 5.3.1, 15-part 3D fox):
+- **`move` (`1000 px`)**: `150–163 ms` (`EV_REL` closed-loop) → **`46.9–73.0 ms`** (adaptive `EV_REL`) → **`0.01–0.06 ms`** (**Wayland EIS `eis_abs`**)
+- **`set_fields` (9 values)**: `380–388 ms` → **`221–223 ms`**
+- **15-part 3D fox build**: `22.24 s` (`v0.7.1`, `116` steps) → `9.05 s` (`v0.8.0`, `89` steps) → **`7.02 s`** (`100` steps incl. reset, `70 ms/step`, `0` errors)
+- **`focus_window` (already active)**: `353 ms` → **`0.9–1.2 ms`**
+
+### New
+- **Wayland EIS (`libei-1.0`) absolute pointer & scroll backend** (`fast_cu/eis_shim.c`, `fast_cu/eis_input.py`): enable with `FAST_CU_INPUT=eis` (one-time KDE RemoteDesktop consent persisted via `0600` `restore_token`). Falls back transparently to `/dev/uinput`.
+- **`cu_observe` / `observe_end` `mode: "window"`**: automatically crops the active window for sharp multi-monitor observations at the same token cost; `mode: "full"` now also honors `roi` and `grid`.
+- **Modularized `server.py`**: `2764 → ~1700` lines (`-40%`), split cleanly into `schema.py`, `batch_helpers.py`, and `steps.py` (`STEP_HANDLERS` dispatch table).
+- **Speed & token cuts**: `orjson` JSON-RPC output, `CachedFrame.pixel_rgb()`/`crop_rgb()` directly on raw `BGRx`, RAM icon template cache, `600 ms` guard TTL, `cursor_seq` race fix, adaptive `EV_REL` fallback gain (`600 px`, `0.85`), `set_fields` `select_all_on_tab: false`, `vlm_end` yes/no fast-path (`max_side=392`), optional `allow_tophat=false` for OCR polling, and 10 lean tools in `tools/list` (`cu_move_rel`, `cu_drag_relative`, `cu_command_palette` moved to `_BATCH_COVERED`).
+
+### Safety & Reliability (2× Neon whole-project review)
+- Recursive `is_step_read_only()` blocks unguarded mutations hidden inside `if_text`, `vlm_check`, `vlm_compare`, `repeat_until`, and `repeat`; `focus_window` and `dbus clipboard_set` respect `PAUSE`.
+- `cu_resume` hidden from agents by default (`FAST_CU_ALLOW_AGENT_RESUME=1` opts in).
+- `cu_skill_run` calls `release_all()` in `finally` and triggers stream autostart.
+- `expect` ROI clamping (`vision.clamp_roi()`), strict `wroi` errors, `_resolve_vlm_roi`, `expect.color` bounds/shorthand hex, and `vlm_end` frame settle wait.
+- `no_visible_change` warnings preserved in compact `cu_batch` output with a tighter field band and `min_diff_ratio = 0.0005`.
+- `evdev` unplug guard (drops dead fds instead of 100% CPU spin); `grounding._INCR_STATE` keyed by `roi_key` with LRU cap and reading-order sorting; `capture` frees `_raw` after RGB conversion and uses `threading.Condition` + unique portal tokens; `kwin_bridge` `force=True` refocus and `json.dumps` escaping.
+
+## 0.8.0 (since 0.7.2) — status and handoff
+
+State: 68 tests green (`python3 -m pytest -q tests`; the process segfaults at interpreter exit, harmless and old).
+`server.py`, `input_ctrl.py`, `skills.py`, `timing.py`, `safety.py` need an MCP reload; the other modules hot-reload.
+
+### New
+- **Step checks:** `expect:{text|gone|vlm|changed|color:{x,y,hex,tol}|window, roi|wroi, within_ms}` on any step; `effect`/`effects` report what changed; `repeat` step (`{"op":"repeat","steps":[template with "$name"],"each":[{...}]}`); `set_fields check_values:true` (OCR read-back, report only).
+- **Local VLM first:** batch `vlm_end:"question"` returns the answer as text; `expect.vlm`; server `instructions` (sent once at connect, VLM sentence only if a VLM is configured); a one-time tip on the first image. Rule: ask one narrow yes/no question per check, a 4B model hallucinates and misses proportions; use one small image per design round for shape/looks and for exact numbers.
+- **Default profile of `cu_batch` is `fast`** (set_fields, 9 fields: 1120 ms -> 353 ms in Blender; 10 runs correct). Pass `balanced`/`safe` for apps that drop input, drawing apps, games. Single calls outside a batch stay balanced.
+- **Tokens:** tool list ~4200 -> ~2300 tokens (7 single-action tools hidden, `FAST_CU_ALL_TOOLS=1` lists them); tree defaults to the focused app (`app_filter:"*"` = all); a successful `sleep_ms` is not listed in the batch result.
+- **Cold start:** uinput devices are opened in a background thread at startup (4.2 s -> 39 ms).
+
+### Safety / privacy
+- `require_window` is mandatory (0.7.2); the guard asks KWin for the live active window, retries the raise up to 3x.
+- `cu_dbus clipboard_get` returns only the length (`FAST_CU_ALLOW_CLIPBOARD_READ=1` opts in). The saved clipboard stays in process memory.
+- Focus restore after a batch is off (opt in with `FAST_CU_RESTORE_FOCUS=1`).
+- Mouse-takeover pause watches only mice with a physical path; virtual mice are ignored (`FAST_CU_MONITOR_ALL=1` watches all). Never resume (`cu_resume`) without the user saying so.
+- Tests must never touch the real desktop: `tests/test_core.py` `setUpModule` fakes uinput and focus. Keep it.
+
+### Fixed
+- KWin watcher script name is per process (a shared name made every other fast-cu process unload the server's watcher: stale active window, 545 ms pointer fallback).
+
+### Known weak spots / ideas
+- Pointer jump to a screen corner (old, ignored on purpose).
+- `check_values` OCR reads small Blender text only 7/9; better: ask the VLM for one field, or read the edit-mode text.
+- `server.py` is 2.7k lines; `_execute_step_core` is a 764-line `if op ==` chain. No dead code found. A split is risky (no hot reload) and brings no new behavior.
+- Never click list rows (outliner) by remembered coordinates; see RULES.md 12.
+- Not measured: A/B benchmark 0.7.1 vs now on the same task; `fast` outside Blender; how other agents react to the server instructions.
+- Live-unverified: `expect.color/window/vlm`, `vlm_end`, the takeover change with the real mouse.
+
+### Blender GUI facts (5.3.1, right monitor 1920,0, absolute coords)
+Add menu (2187,66) -> Mesh (2218,89) -> Plane (2384,90), Cube (2384,110), UV Sphere (2400,168), Cylinder (2392,209), Cone (2386,229). Object menu (2229,66) -> Shade Auto Smooth (2290,541). Object tab, Transform expanded: Location X at (3841,363) takes 9 values (loc, rot, scale). Viewport Display colour swatch (3855,831) -> hex field (3860,808): ctrl+a, type hex, Return, then click empty viewport (3000,850) to close the popup. Home over the viewport frames all.

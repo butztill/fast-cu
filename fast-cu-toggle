@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Toggle fast-cu emergency pause kill-switch.
+# Bind this script to a KDE Global Shortcut (e.g. Pause or Ctrl+Alt+P)
+# to immediately stop/resume fast-cu automation at any time.
+
+set -euo pipefail
+PAUSE_FILE="$HOME/.cache/fast-cu/PAUSE"
+mkdir -p "$HOME/.cache/fast-cu"
+
+if [[ -f "$PAUSE_FILE" ]]; then
+  rm -f "$PAUSE_FILE"
+  command -v notify-send >/dev/null 2>&1 && notify-send -t 1500 "fast-cu" "Fortgesetzt (aktiv)"
+  echo "fast-cu: RESUMED"
+else
+  printf "paused via shortcut/CLI\n" > "$PAUSE_FILE"
+  command -v notify-send >/dev/null 2>&1 && notify-send -u critical -t 2500 "fast-cu" "PAUSIERT – Eingriffe gestoppt"
+  echo "fast-cu: PAUSED"
+fi

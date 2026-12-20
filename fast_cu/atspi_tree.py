@@ -1,0 +1,360 @@
+"""Scoped AT-SPI2 reader, element cache, native actions, and compact tree diffs."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+from .vision import Mark
+
+INTERACTIVE_ROLES = {
+    "push button",
+    "toggle button",
+    "check box",
+    "radio button",
+    "menu item",
+    "check menu item",
+    "radio menu item",
+    "menu",
+    "combo box",
+    "text",
+    "entry",
+    "password text",
+    "link",
+    "page tab",
+    "list item",
+    "tree item",
+    "slider",
+    "spin button",
+    "icon",
+    "heading",
+    "dialog",
+    "frame",
+    "window",
+}
+
+
+@dataclass
+class TreeNode:
+    """Compact representation of an AT-SPI2 accessible node."""
+
+    key: str
+    index: int
+    role: str
+    name: str
+    text: str = ""
+    states: list[str] = field(default_factory=list)
+    actions: list[str] = field(default_factory=list)
+    bounds: Optional[tuple[int, int, int, int]] = None  # x, y, w, h
+    raw_obj: Any = field(default=None, repr=False, compare=False)
+
+    def sig(self) -> tuple:
+        return (self.role, self.name, self.text, tuple(sorted(self.states)), self.bounds)
+
+    def to_compact(self, detail: str = "minimal") -> dict:
+        d: dict[str, Any] = {"i": self.index, "r": self.role}
+        if self.name:
+            d["n"] = self.name[:80]
+        if self.text and self.text != self.name:
+            d["t"] = self.text[:80]
+        if self.states:
+            interesting = [
+                s
+                for s in self.states
+                if s in {"focused", "checked", "expanded", "selected", "pressed", "busy", "editable", "enabled"}
+            ]
+            if interesting:
+                d["s"] = interesting
+        if detail != "minimal":
+            if self.actions:
+                d["a"] = self.actions
+            if self.bounds:
+                d["b"] = list(self.bounds)
+        return d
+
+
+def compute_tree_diff(prev_nodes: list[TreeNode], curr_nodes: list[TreeNode]) -> dict:
+    """Compute compact + / - / ~ diff between two AT-SPI node lists.
+
+    Avoids resending hundreds of unchanged UI nodes on every turn.
+    """
+    prev_map = {n.key: n for n in prev_nodes}
+    curr_map = {n.key: n for n in curr_nodes}
+
+    added: list[dict] = []
+    changed: list[dict] = []
+    removed: list[str] = []
+
+    for key, node in curr_map.items():
+        if key not in prev_map:
+            added.append(node.to_compact("minimal"))
+        elif prev_map[key].sig() != node.sig():
+            changed.append(node.to_compact("minimal"))
+
+    for key, node in prev_map.items():
+        if key not in curr_map:
+            removed.append(f"{node.role}:{node.name[:40]}")
+
+    return {
+        "added": added,
+        "changed": changed,
+        "removed": removed[:50],
+        "unchanged_count": max(0, len(curr_map) - len(added) - len(changed)),
+        "total": len(curr_map),
+    }
+
+
+def nodes_to_marks(nodes: list[TreeNode], max_marks: int = 40) -> list[Mark]:
+    """Convert interactive AT-SPI nodes with valid bounds to Set-of-Mark badges."""
+    marks: list[Mark] = []
+    for n in nodes:
+        if not n.bounds:
+            continue
+        x, y, w, h = n.bounds
+        if w < 6 or h < 6 or x < -200 or y < -200:
+            continue
+        if n.role not in INTERACTIVE_ROLES and not n.actions:
+            continue
+        marks.append(Mark(id=len(marks) + 1, x=x, y=y, w=w, h=h, label=n.name, role=n.role))
+        if len(marks) >= max_marks:
+            break
+    return marks
+
+
+class AtSpiCache:
+    """Reads and caches scoped AT-SPI2 trees with diff & semantic action support."""
+
+    def __init__(self) -> None:
+        self._last_nodes: list[TreeNode] = []
+        self._last_by_index: dict[int, TreeNode] = {}
+        self._last_snapshot_id = 0
+        self._atspi = None
+        self._init_error: Optional[str] = None
+
+    def _ensure_atspi(self):
+        if self._atspi is not None:
+            return self._atspi
+        try:
+            import gi
+
+            gi.require_version("Atspi", "2.0")
+            from gi.repository import Atspi
+
+            self._atspi = Atspi
+            return Atspi
+        except Exception as exc:
+            self._init_error = str(exc)
+            return None
+
+    @property
+    def available(self) -> bool:
+        return self._ensure_atspi() is not None
+
+    @property
+    def snapshot_id(self) -> int:
+        return self._last_snapshot_id
+
+    @property
+    def last_nodes(self) -> list[TreeNode]:
+        return self._last_nodes
+
+    def get_by_index(self, index: int) -> Optional[TreeNode]:
+        return self._last_by_index.get(index)
+
+    def find_semantic(
+        self,
+        text: Optional[str] = None,
+        role: Optional[str] = None,
+        nodes: Optional[list[TreeNode]] = None,
+    ) -> list[TreeNode]:
+        """Find matching nodes by role/name/text substring (case-insensitive)."""
+        pool = nodes if nodes is not None else self._last_nodes
+        t = text.casefold().strip() if text else ""
+        r = role.casefold().strip() if role else ""
+        exact: list[TreeNode] = []
+        partial: list[TreeNode] = []
+        for n in pool:
+            if r and r not in n.role.casefold():
+                continue
+            hay_name = n.name.casefold()
+            hay_text = n.text.casefold()
+            if not t:
+                partial.append(n)
+            elif t == hay_name or t == hay_text:
+                exact.append(n)
+            elif t in hay_name or t in hay_text:
+                partial.append(n)
+        return exact + partial
+
+    def is_any_busy(self) -> bool:
+        for n in self._last_nodes:
+            if "busy" not in n.states:
+                continue
+            obj = n.raw_obj
+            if obj is not None:
+                try:
+                    st = obj.get_state_set()
+                    if st is not None:
+                        import gi
+
+                        gi.require_version("Atspi", "2.0")
+                        from gi.repository import Atspi
+
+                        if st.contains(Atspi.StateType.BUSY):
+                            return True
+                        continue
+                except Exception:
+                    continue
+            return True
+        return False
+
+    def invoke_action(self, node: TreeNode, preferred: tuple[str, ...] = ("click", "press", "toggle", "activate")) -> dict:
+        """Invoke a native AT-SPI action on a cached node."""
+        obj = node.raw_obj
+        if obj is None:
+            return {"ok": False, "error": "node has no live AT-SPI handle"}
+        try:
+            action_iface = obj.get_action_iface()
+            if action_iface is None:
+                return {"ok": False, "error": "element exposes no AT-SPI Action interface"}
+            count = action_iface.get_n_actions()
+            names = [(i, (action_iface.get_action_name(i) or "").lower()) for i in range(count)]
+            for target in preferred:
+                for idx, name in names:
+                    if name == target:
+                        ok = bool(action_iface.do_action(idx))
+                        return {"ok": ok, "action": name, "method": "atspi"}
+            if names:
+                idx, name = names[0]
+                ok = bool(action_iface.do_action(idx))
+                return {"ok": ok, "action": name, "method": "atspi"}
+            return {"ok": False, "error": "element has 0 AT-SPI actions"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def snapshot(
+        self,
+        app_filter: Optional[str] = None,
+        interactive_only: bool = True,
+        max_nodes: int = 400,
+        max_depth: int = 20,
+    ) -> list[TreeNode]:
+        """Traverse AT-SPI2 tree (scoped to app_filter if given) and update cache."""
+        Atspi = self._ensure_atspi()
+        if Atspi is None:
+            return []
+
+        desktop = Atspi.get_desktop(0)
+        if desktop is None:
+            return []
+
+        nodes: list[TreeNode] = []
+        filt = app_filter.casefold().strip() if app_filter else ""
+
+        def _visit(obj, path: str, depth: int) -> None:
+            if obj is None or len(nodes) >= max_nodes or depth > max_depth:
+                return
+            try:
+                role = (obj.get_role_name() or "").strip().lower()
+                name = (obj.get_name() or "").strip()
+            except Exception:
+                return
+
+            states: list[str] = []
+            try:
+                st = obj.get_state_set()
+                for st_enum, st_label in [
+                    (Atspi.StateType.FOCUSED, "focused"),
+                    (Atspi.StateType.CHECKED, "checked"),
+                    (Atspi.StateType.EXPANDED, "expanded"),
+                    (Atspi.StateType.SELECTED, "selected"),
+                    (Atspi.StateType.PRESSED, "pressed"),
+                    (Atspi.StateType.BUSY, "busy"),
+                    (Atspi.StateType.EDITABLE, "editable"),
+                    (Atspi.StateType.ENABLED, "enabled"),
+                    (Atspi.StateType.SHOWING, "showing"),
+                ]:
+                    if st.contains(st_enum):
+                        states.append(st_label)
+            except Exception:
+                pass
+
+            actions: list[str] = []
+            try:
+                ai = obj.get_action_iface()
+                if ai is not None:
+                    for i in range(min(ai.get_n_actions(), 8)):
+                        an = ai.get_action_name(i)
+                        if an:
+                            actions.append(an.lower())
+            except Exception:
+                pass
+
+            text_val = ""
+            try:
+                ti = obj.get_text_iface()
+                if ti is not None:
+                    nchars = min(ti.get_character_count(), 120)
+                    if nchars > 0:
+                        text_val = (ti.get_text(0, nchars) or "").strip()
+            except Exception:
+                pass
+
+            bounds: Optional[tuple[int, int, int, int]] = None
+            try:
+                ci = obj.get_component_iface()
+                if ci is not None:
+                    ext = ci.get_extents(Atspi.CoordType.SCREEN)
+                    if ext.width > 0 and ext.height > 0:
+                        bounds = (int(ext.x), int(ext.y), int(ext.width), int(ext.height))
+            except Exception:
+                pass
+
+            include = (not interactive_only) or (role in INTERACTIVE_ROLES) or bool(actions) or ("editable" in states)
+            if include and (name or text_val or actions or "editable" in states or role in {"frame", "dialog", "window"}):
+                key = f"{path}:{role}:{name[:40]}"
+                node = TreeNode(
+                    key=key,
+                    index=len(nodes),
+                    role=role,
+                    name=name,
+                    text=text_val,
+                    states=states,
+                    actions=actions,
+                    bounds=bounds,
+                    raw_obj=obj,
+                )
+                nodes.append(node)
+
+            try:
+                child_count = obj.get_child_count()
+            except Exception:
+                child_count = 0
+            for i in range(min(child_count, 80)):
+                if len(nodes) >= max_nodes:
+                    break
+                try:
+                    child = obj.get_child_at_index(i)
+                except Exception:
+                    continue
+                _visit(child, f"{path}.{i}", depth + 1)
+
+        try:
+            app_count = desktop.get_child_count()
+        except Exception:
+            app_count = 0
+
+        for idx in range(app_count):
+            try:
+                app = desktop.get_child_at_index(idx)
+                app_name = (app.get_name() or "").strip()
+            except Exception:
+                continue
+            if filt and filt not in app_name.casefold():
+                continue
+            _visit(app, f"{idx}", 0)
+
+        self._last_nodes = nodes
+        self._last_by_index = {n.index: n for n in nodes}
+        self._last_snapshot_id += 1
+        return nodes

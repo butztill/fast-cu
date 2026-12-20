@@ -1,0 +1,106 @@
+# fast-cu
+
+Fast, token-efficient, universal live computer-use MCP server for **KDE Plasma 6 (Wayland)** — zero desktop or KWin C++ plugin changes required (animations, scaling, and Plasma settings stay untouched).
+
+## Key Features
+
+- **Persistent PipeWire ScreenCast RAM cache** (`fast_cu/capture.py`): Keeps live frames in RAM via `xdg-desktop-portal` (`persist_mode=2`, saved `restore_token`) + GStreamer `appsink` with isolated `GLib.MainContext`, zero-copy `crop_rgb()` / `proxy_gray()` views, and **0 cloud tokens while idle**.
+- **Event-driven pacing & dirty-rect crops** (`fast_cu/vision.py`, `fast_cu/steps.py`, `fast_cu/server.py`): `wait_until_settled`, `wait_for_dirty` (focus-aware threshold after `focus_window`), dynamic event-driven `click_wait` in `set_fields`, and compact JPEG ROI crops (`mode="window"`, `mode="dirty"`, `mode="som"`).
+- **Wayland EIS (`libei-1.0`) + `/dev/uinput` backend** (`fast_cu/eis_input.py`, `fast_cu/eis_shim.c`, `fast_cu/input_ctrl.py`): Set `FAST_CU_INPUT=eis` for `<0.1 ms` absolute multi-monitor pointer moves and discrete scrolling via `org.freedesktop.portal.RemoteDesktop`, with transparent fallback to `/dev/uinput`.
+- **Closed-loop System-0 engine (0 VRAM)** (`fast_cu/servo.py`): `CausalCorrelator`, thread-local `DISOpticalFlow` (`servo_drag` with dead-time compensation and `mask_hud`, `servo_scroll_to` with end-of-scroll detection, `servo_hold_until` with `mode="flow"` particle/rain deadband).
+- **In-process OCR (`deu+eng` default) + AT-SPI2 grounding** (`fast_cu/grounding.py`, `fast_cu/tess_ffi.py`, `fast_cu/atspi_tree.py`): `cu_click_text` / `read_text` use AT-SPI first, then `libtesseract` with dark-UI preprocessing, LRU frame-hash caching, and dirty-rect patching. `set_fields` caches resolved label anchors with automatic TTL, `win_rect`, and `no_visible_change` invalidation.
+- **Optional local VLM System-1 reflex & agent loop** (`fast_cu/local_vlm.py`, `fast_cu/agent_loop.py`): OpenAI-compatible hook supporting `logprobs` `YES`/`NO` predicates (`vlm_check`, `vlm_end`), 2-pass zoom-in grounding, dual-model routing (`FAST_CU_VLM_FAST_URL`), `cu_goal` (with fail-closed `verify_done` and anti-repeat auto-`stuck`), and `cu_plan` (recursive `repeat` allowlist validation).
+- **Standalone GIL-free safety watchdog** (`fast_cu/safety_watchdog.py`, `fast_cu/safety.py`): Separate process monitoring physical `evdev` mice (with 2 s hotplug rescan). Movement while busy atomically writes `PAUSE` and triggers async-signal-safe `SIGUSR1` key/button release.
+- **Mandatory window & cursor guards** (`fast_cu/server.py`, `fast_cu/batch_helpers.py`): Mutating `cu_batch`, `cu_goal`, and `cu_plan` require `require_window` (matched strictly on KWin `app_id`, or `title:` prefix) plus pre-click cursor-in-window verification.
+- **Token-lean MCP server** (`fast_cu/server.py`, `fast_cu/schema.py`): Filters `23` internal tools down to `12` visible tools (`10.5 KiB` JSON) and omits successful `sleep_ms` / `wait_for_dirty` / `wait_settled` / `wait_for_text` entries from non-verbose `cu_batch` responses.
+
+## Requirements
+
+- Linux with **KDE Plasma 6 (Wayland)** and `xdg-desktop-portal-kde`
+- Python `3.11+` with system bindings: `PyGObject` (`gi`, `GLib`, `Gio`, `Gst`, optional `GstVideo`), `numpy`, `opencv-python` (`cv2`), `Pillow`, `evdev`
+- `tesseract` + `tessdata` (`deu`, `eng`)
+- Optional for `FAST_CU_INPUT=eis`: `gcc`, `pkg-config`, `libei-1.0` headers (to build `fast_cu/libfast_cu_eis.so`)
+- Optional for fast JSON serialization: `orjson`
+- Optional for local VLM: `llama-server` (`llama.cpp` with Vulkan/ROCm/CUDA) + a compact VLM such as `GUI-Owl-1.5-4B-Instruct` (`i1-Q4_K_M` + `mmproj-Q8_0`)
+
+## Optional: Build the Wayland EIS Shim
+
+```bash
+gcc -O2 -Wall -Wextra -shared -fPIC fast_cu/eis_shim.c \
+  $(pkg-config --cflags --libs libei-1.0) \
+  -o fast_cu/libfast_cu_eis.so
+```
+
+## Quick Start with an AI Agent
+
+Paste this into your AI coding agent (Antigravity, Claude Code, Codex, etc.):
+
+> Set up `fast-cu` from this repository as an MCP server on my KDE Plasma 6 Wayland system. Check the required Python/system dependencies, optionally compile `fast_cu/libfast_cu_eis.so` if `libei-1.0` is available, run `python3 -m pytest -q tests` and the `cu_status` stdio smoke test, and register `fast-cu` in my MCP config (preserving existing servers). Do not change any desktop/Plasma settings. Remind me to bind `./fast-cu-toggle` to a global shortcut and call `cu_start_stream` once after reloading.
+
+## Quick Start & MCP Configuration
+
+Add `fast-cu` to your MCP client config (see [`.mcp.json`](.mcp.json)):
+
+```json
+{
+  "mcpServers": {
+    "fast-cu": {
+      "command": "python3",
+      "args": ["-m", "fast_cu.server"],
+      "env": {
+        "PYTHONPATH": "/path/to/fast-cu",
+        "FAST_CU_INPUT": "eis",
+        "FAST_CU_VLM_BACKEND": "llama",
+        "FAST_CU_VLM_URL": "http://127.0.0.1:11435/v1",
+        "FAST_CU_VLM_MODEL": "GUI-Owl-1.5-4B-Instruct"
+      }
+    }
+  }
+}
+```
+
+On first run, call `cu_start_stream` once. KDE Plasma displays a single ScreenCast (and, with `FAST_CU_INPUT=eis`, RemoteDesktop) permission dialog. Tokens are persisted in `~/.cache/fast-cu/` with `0600` permissions so subsequent sessions connect silently.
+
+## Environment Variables
+
+| Variable | Purpose |
+|---|---|
+| `FAST_CU_INPUT` | `eis` for Wayland `libei` (falls back to `/dev/uinput`) |
+| `FAST_CU_VLM_URL` | OpenAI-compatible local VLM base URL (disabled when unset) |
+| `FAST_CU_VLM_MODEL` | Model name (e.g. `GUI-Owl-1.5-4B-Instruct`, or `auto`) |
+| `FAST_CU_VLM_BACKEND` | `llama` (auto-spawns `./fast-cu-llama`, enables `cache_prompt`) or `ollama` |
+| `FAST_CU_VLM_FAST_URL` / `FAST_CU_VLM_FAST_MODEL` | Optional dedicated fast model endpoint for `vlm_check` |
+| `FAST_CU_GOAL_THINKING` | Set `1` to enable thinking in `cu_goal` when `thinking` arg is omitted |
+| `FAST_CU_OCR_LANG` | Override default `deu+eng` OCR language |
+| `FAST_CU_ALL_TOOLS` | Set `1` to expose all 23 internal tools in `tools/list` |
+| `FAST_CU_ALLOW_AGENT_RESUME` | Set `1` to expose `cu_resume` to agents (hidden by default) |
+| `FAST_CU_ALLOW_CLIPBOARD_READ` | Set `1` to allow `clipboard_get` to return clipboard text (length-only by default) |
+| `FAST_CU_NO_OVERLAY` / `FAST_CU_NO_TAKEOVER` / `FAST_CU_NO_AUTO_LLAMA` | Disable overlay pill / evdev watchdog / automatic `llama-server` spawn |
+| `FAST_CU_MONITOR_ALL` | Set `1` to watch virtual mice in addition to physical `evdev` mice |
+| `FAST_CU_EVAL_DIR` | Screenshot directory for `bench/vlm_eval.py` |
+
+## Emergency Pause & Live Overlay
+
+- **Desktop overlay pill:** Starts automatically with the server (or run `./fast-cu-overlay` standalone). Click to toggle pause/resume.
+- **KDE global shortcut:** Bind `./fast-cu-toggle` in *System Settings → Shortcuts* (e.g. `Pause` or `Ctrl+Alt+P`).
+- **Physical takeover:** Moving a physical mouse while a mutating call runs automatically triggers `PAUSE` + `SIGUSR1` release via `fast_cu/safety_watchdog.py`.
+- **MCP tools:** `cu_pause` (and `cu_resume` when explicitly enabled).
+
+## Tests & Benchmarks
+
+```bash
+# Unit & behavior tests (fully isolated; never touches desktop, uinput, or real PAUSE file)
+python3 -m pytest -q tests
+
+# Smoke-test MCP stdio server
+printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cu_status","arguments":{}}}\n' \
+  | python3 -m fast_cu.server
+
+# Local VLM evaluation suite (honesty, grounding, latency, VRAM)
+FAST_CU_EVAL_DIR=/path/to/eval_cases python3 bench/vlm_eval.py \
+  --url http://127.0.0.1:11435/v1 --model GUI-Owl-1.5-4B-Instruct
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE). See [RULES.md](RULES.md) for agent usage guidelines and [CHANGELOG.md](CHANGELOG.md) for release history.

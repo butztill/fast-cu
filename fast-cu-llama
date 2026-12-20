@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Direct llama-server launcher: prefers GUI-Owl-1.5-4B-Instruct (benchmark winner, ~2.8 GB VRAM, 20.6 ms warm),
+# then Holo2-8B (~5.4 GB), then Ollama's qwen3-vl:4b-instruct blobs.
+MODELS_DIR="${FAST_CU_MODELS_DIR:-$HOME/.local/share/fast-cu/models}"
+OWL_MODEL="$MODELS_DIR/GUI-Owl-1.5-4B-Instruct.i1-Q4_K_M.gguf"
+OWL_MMPROJ="$MODELS_DIR/GUI-Owl-1.5-4B-Instruct.mmproj-Q8_0.gguf"
+HOLO_MODEL="$MODELS_DIR/Holo2-8B.i1-Q4_K_M.gguf"
+HOLO_MMPROJ="$MODELS_DIR/Holo2-8B.mmproj-Q8_0.gguf"
+BLOBS="${OLLAMA_MODELS:-$HOME/.ollama/models}/blobs"
+QWEN_MODEL="$BLOBS/sha256-3a859c4dca6883593e389a08987f04762f2a374d475cabc1538360473a72b1da"
+QWEN_MMPROJ="$BLOBS/sha256-70ac570fd36b65a64fbb99883c34d5196368c1cf8f63d8402802a34a0ed2b363"
+PORT="${FAST_CU_LLAMA_PORT:-11435}"
+HOST="${FAST_CU_LLAMA_HOST:-127.0.0.1}"
+
+if [[ -n "${FAST_CU_MODEL_FILE:-}" && -n "${FAST_CU_MMPROJ_FILE:-}" ]]; then
+  if [[ ! -f "$FAST_CU_MODEL_FILE" || ! -f "$FAST_CU_MMPROJ_FILE" ]]; then
+    echo "Missing FAST_CU_MODEL_FILE ($FAST_CU_MODEL_FILE) or FAST_CU_MMPROJ_FILE ($FAST_CU_MMPROJ_FILE)" >&2
+    exit 1
+  fi
+  MODEL="$FAST_CU_MODEL_FILE"
+  MMPROJ="$FAST_CU_MMPROJ_FILE"
+elif [[ -f "$OWL_MODEL" && -f "$OWL_MMPROJ" && "${FAST_CU_USE_QWEN3:-0}" != "1" ]]; then
+  MODEL="$OWL_MODEL"
+  MMPROJ="$OWL_MMPROJ"
+elif [[ -f "$HOLO_MODEL" && -f "$HOLO_MMPROJ" && "${FAST_CU_USE_QWEN3:-0}" != "1" ]]; then
+  MODEL="$HOLO_MODEL"
+  MMPROJ="$HOLO_MMPROJ"
+elif [[ -f "$QWEN_MODEL" && -f "$QWEN_MMPROJ" ]]; then
+  MODEL="$QWEN_MODEL"
+  MMPROJ="$QWEN_MMPROJ"
+else
+  echo "Missing GUI-Owl-1.5-4B / Holo2-8B in $MODELS_DIR and qwen3-vl blobs in $BLOBS" >&2
+  exit 1
+fi
+
+CTX="${FAST_CU_LLAMA_CTX:-4096}"
+CTK="${FAST_CU_LLAMA_CTK:-q8_0}"
+CTV="${FAST_CU_LLAMA_CTV:-q8_0}"
+
+exec llama-server \
+  -m "$MODEL" \
+  --mmproj "$MMPROJ" \
+  -ngl 99 \
+  -fa on \
+  -c "$CTX" \
+  -ctk "$CTK" \
+  -ctv "$CTV" \
+  --host "$HOST" \
+  --port "$PORT"

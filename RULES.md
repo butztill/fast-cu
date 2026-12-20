@@ -1,0 +1,21 @@
+# fast-cu Agent Rules (Fast, Live, Token-Efficient, Zero Desktop Changes)
+
+1. **Keep the desktop untouched.** Never disable animations, change scaling, or alter user settings. Rely on `wait_settled: true` in `cu_observe` / `cu_click`.
+2. **Start with the cheapest route:**
+   - D-Bus / CLI (`cu_dbus`, terminal) before GUI clicks.
+   - `cu_command_palette` (`kde` → `Ctrl+Alt+I`, `krunner` → `Alt+Space`, `vscode` → `Ctrl+Shift+P`, `browser` → `Ctrl+L`) before walking menus.
+   - `cu_click_text` (AT-SPI first, then local Tesseract OCR) before asking for a full cloud screenshot.
+3. **Fuse Act + Observe.** Use `observe_after: "dirty"` or `tree_after: "diff"` inside `cu_click`, and bundle safe micro-sequences with `cu_batch` (observe only at the end).
+4. **Minimize observation tokens:**
+   - Prefer `mode: "dirty"` (sends nothing if unchanged, cropped ROI if changed), `mode: "window"` (sharp active-window crop on multi-monitor), `mode: "roi"` (explicit crop; `mode: "full"` also honors `roi`), or `mode: "som"` (numbered `#id` boxes) over an uncropped `mode: "full"`.
+   - Prefer `tree: "diff"` after the first read; always pass `app_filter` when targeting a known app.
+   - Keep JPEG `quality: 65–75` and `max_width: 1280`.
+5. **Context hygiene.** Do not keep piling old screenshots into context; summarize old visual states in one line and rely on the latest 1–2 observations.
+6. **Use closed-loop checkpoints after menus/dropdowns/tabs/focus switches.** After opening a submenu, dropdown, or tab — or switching windows — in `cu_batch`, attach `expect: {text|changed}` (or insert `wait_for_text` / `wait_for_dirty`) before continuing so a missed click aborts cleanly with context instead of running blind steps. Prefer command palette / search (`F3`, `Ctrl+Shift+P`, `Ctrl+Alt+I`) over timed hover submenus.
+7. **Delivery modes on KDE Wayland.** Default to `delivery="pointer"` for universal compatibility (including Firefox, Blender, IDEs); use `delivery="pen"` only for tablet-aware drawing apps.
+8. **Compile recurring flows into skills.** After solving a repeatable multi-step workflow, save it with `cu_skill_save` using semantic selectors and `{param}` placeholders; replay with `cu_skill_run` and only adapt live if a step fails.
+9. **Always name the target window.** Every tool that sends input (`cu_click`, `cu_key`, `cu_type`, `cu_batch` with mutating steps, `cu_skill_run`, ...) needs `require_window` (substring of the target app_id/caption, e.g. `"blender"`); input is refused when another window is active, because uinput goes to whatever has focus. Check with `active_window` first and `focus_window` if needed. Skip the guard only with `require_window: false` plus a non-empty `unguarded_reason`.
+10. **Verify instead of sleeping.** Put `expect` on a step (`text`, `gone`, `changed`, `color`, `window`, plus `roi`/`wroi`, `within_ms`) so it waits for the real result and fails with the reason. `changed` is cheap (~40-70 ms); `text` runs OCR (~250-380 ms on a menu-sized roi) and is the real check. Fixed x,y for fields drift when the layout changes: use `set_fields` with `label`, or add `expect` on the value. `effect: true` reports what changed on screen.
+11. **Look with the local VLM, not with images.** When `cu_status` shows `local_vlm.configured`, check the result with `vlm_end` ("Is the head orange?"), `expect: {vlm: ...}` or a `vlm_check` step: the answer is text, costs no vision tokens and takes 0.1-1 s. Request an image (`observe_end`) only when the VLM is unavailable, answers unclearly, or you need to see fine detail. It is a 4B model: ask one concrete yes/no question per check, and verify exact numbers with `expect.text` instead.
+12. **Never click list rows by remembered coordinates.** Outliner/file lists scroll and resize; after any scroll, add or delete, re-read the rows (VLM list question) or select by name. A stale row click edits the wrong object.
+13. **`profile: fast` is the default for `cu_batch`.** Measured live in Blender (9-field `set_fields`): balanced 1120 ms, fast 353 ms; 10 consecutive runs with changing values (negatives, decimals) landed correctly. Pass `profile: "balanced"` or `"safe"` when an app drops typed values, for drawing apps that need stroke dwell, or for games; verify the final state once (small image or `expect`).
