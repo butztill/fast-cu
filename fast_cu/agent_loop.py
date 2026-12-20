@@ -181,6 +181,7 @@ def run_local_goal(
     verify_done: bool = True,
     settle_timeout_ms: int = 250,
     timeout_s: float = 20.0,
+    epoch: Optional[int] = None,
     post_chat_fn: Optional[Callable[..., tuple[dict, float]]] = None,
 ) -> dict[str, Any]:
     """Execute a universal goal locally using the configured OpenAI-compatible VLM."""
@@ -194,6 +195,11 @@ def run_local_goal(
     model = os.environ.get("FAST_CU_VLM_MODEL", "auto")
     chat_fn = post_chat_fn or local_vlm._post_chat
     use_thinking = (os.environ.get("FAST_CU_GOAL_THINKING") == "1") if thinking is None else bool(thinking)
+
+    epoch_ctrl = getattr(rt, "epoch", None)
+    active_epoch = epoch_ctrl.ensure_epoch(epoch) if epoch_ctrl is not None else 0
+    prev_epoch = getattr(rt, "_active_epoch", None)
+    rt._active_epoch = active_epoch
 
     t0 = time.monotonic()
     history: list[str] = []
@@ -224,6 +230,13 @@ def run_local_goal(
 
     try:
         for i in range(max_n):
+            if epoch_ctrl is not None and epoch_ctrl.is_stale(active_epoch):
+                return {
+                    **epoch_ctrl.abort_dict(active_epoch, kind="batch", detail=f"cu_goal step {i}"),
+                    "steps_run": i,
+                    "trace": trace,
+                    "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                }
             if (perr := rt.safety.check()) is not None:
                 return {
                     **perr,
@@ -289,6 +302,14 @@ def run_local_goal(
                 return {
                     "ok": False,
                     "error": f"local VLM call failed: {exc}",
+                    "steps_run": i,
+                    "trace": trace,
+                    "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                }
+
+            if epoch_ctrl is not None and epoch_ctrl.is_stale(active_epoch):
+                return {
+                    **epoch_ctrl.abort_dict(active_epoch, kind="batch", detail=f"cu_goal post-vlm step {i}"),
                     "steps_run": i,
                     "trace": trace,
                     "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
@@ -449,6 +470,7 @@ def run_local_goal(
             "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
         }
     finally:
+        rt._active_epoch = prev_epoch
         rt._batch_require_window = prev_require
         rt.uinput.release_all()
 
@@ -560,6 +582,7 @@ def run_local_plan(
     thinking: Optional[bool] = None,
     profile: str = "fast",
     timeout_s: float = 30.0,
+    epoch: Optional[int] = None,
     post_chat_fn: Optional[Callable[..., tuple[dict, float]]] = None,
 ) -> dict[str, Any]:
     """Plan-once executor: ask the local VLM once for a cu_batch JSON plan, then execute locally."""
@@ -571,6 +594,11 @@ def run_local_plan(
         return {"ok": False, "error": "FAST_CU_VLM_URL is not set"}
     model = os.environ.get("FAST_CU_VLM_MODEL", "auto")
     chat_fn = post_chat_fn or local_vlm._post_chat
+
+    epoch_ctrl = getattr(rt, "epoch", None)
+    active_epoch = epoch_ctrl.ensure_epoch(epoch) if epoch_ctrl is not None else 0
+    if epoch_ctrl is not None and epoch_ctrl.is_stale(active_epoch):
+        return epoch_ctrl.abort_dict(active_epoch, kind="batch", detail="cu_plan start")
 
     if (perr := rt.safety.check()) is not None:
         return perr
@@ -621,6 +649,13 @@ def run_local_plan(
     except Exception as exc:
         return {"ok": False, "error": f"local planner failed: {exc}", "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1)}
 
+    if epoch_ctrl is not None and epoch_ctrl.is_stale(active_epoch):
+        return {
+            **epoch_ctrl.abort_dict(active_epoch, kind="batch", detail="cu_plan post-vlm"),
+            "plan_ms": plan_ms,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        }
+
     steps = parse_plan_steps(raw)
     if not steps:
         return {
@@ -643,6 +678,7 @@ def run_local_plan(
             "profile": profile,
             "timing": True,
             "wait_settled": False,
+            "epoch": active_epoch,
         }
         if require_window:
             batch_args["require_window"] = require_window

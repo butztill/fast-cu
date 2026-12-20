@@ -49,14 +49,23 @@ class SkillStore:
     def _path_for(self, name: str) -> Path:
         return self._dir / f"{_safe_name(name)}.json"
 
-    def save(self, name: str, steps: list[dict], description: str = "", keep: bool = False) -> dict:
+    def save(
+        self,
+        name: str,
+        steps: list[dict],
+        description: str = "",
+        keep: bool = False,
+        triggers: Optional[list[str]] = None,
+    ) -> dict:
         if not isinstance(steps, list) or not steps:
             return {"ok": False, "error": "steps must be a non-empty list"}
         safe = _safe_name(name)
         self._dir.mkdir(parents=True, exist_ok=True)
+        clean_triggers = [str(t).strip().lower() for t in (triggers or []) if str(t).strip()]
         payload = {
             "name": safe,
             "description": description.strip(),
+            "triggers": clean_triggers,
             "steps": steps,
             "keep": bool(keep),
             "last_used": time.time(),  # saving counts as use, so a fresh skill gets the full TTL
@@ -64,7 +73,37 @@ class SkillStore:
         }
         path = self._dir / f"{safe}.json"
         path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        return {"ok": True, "name": safe, "step_count": len(steps), "path": str(path)}
+        return {"ok": True, "name": safe, "step_count": len(steps), "triggers": clean_triggers, "path": str(path)}
+
+    def match_trigger(self, text: str, app_id: str = "") -> Optional[dict]:
+        """Return the best matching saved skill for an incoming input/context trigger (0 LLM tokens)."""
+        needle = str(text or "").strip().lower()
+        app_low = str(app_id or "").strip().lower()
+        if not needle or not self._dir.exists():
+            return None
+        best_score = 0
+        best_skill: Optional[dict] = None
+        for path in sorted(self._dir.glob("*.json")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            score = 0
+            for trig in data.get("triggers") or []:
+                tl = str(trig).strip().lower()
+                if tl and tl in needle:
+                    score = max(score, 100 + len(tl))
+            sname = str(data.get("name", path.stem)).replace("_", " ").lower()
+            if sname and len(sname) >= 3 and sname in needle:
+                score = max(score, 60 + len(sname))
+            if score > 0 and app_low:
+                desc_low = str(data.get("description", "")).lower()
+                if app_low in desc_low or app_low in sname:
+                    score += 20
+            if score > best_score:
+                best_score = score
+                best_skill = data
+        return best_skill
 
     def load(self, name: str) -> Optional[dict]:
         path = self._path_for(name)

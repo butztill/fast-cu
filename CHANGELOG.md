@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.0 — Immediate start (`epoch`/cancel, read-only prefetch, two-speed `cu_start`, optimistic guard)
+
+- **Epoch & cancel discipline (`fast_cu/fast_start.py`, `fast_cu/server.py`, `fast_cu/agent_loop.py`, `fast_cu/steps.py`)**: Thread-safe monotone `epoch` IDs with per-epoch `threading.Event`. `cu_cancel` (and `cu_pause`) immediately cancels in-flight `cu_batch`, `cu_goal`, `cu_plan`, `repeat_until`, `wait_for_*`, `sleep_ms`, and `servo_*` loops and releases held keys/buttons. `cu_goal`/`cu_plan` verify `epoch` both before starting and immediately after the VLM response so stale plans never click.
+- **Speculative read-only pre-grounding (`cu_prefetch`)**: Warms active window (`_sync_screen_size()` + single-window ROI), AT-SPI snapshot, and OCR cache in the background with zero mutating input. Tagged by `epoch` with a `15 s` TTL; invalidated on epoch change (`prefetch_discarded_stale`).
+- **Two-speed start & hot-path skills (`cu_start`, `fast_cu/skills.py`)**: `cu_skill_save` accepts optional `triggers: [...]`; `cu_start` runs matching reversible skills or `highlight` locally in Stage 0 (0 LLM tokens) and optionally invokes `cu_plan` in Stage 1 after an `epoch` check.
+- **Strict optimistic guard (`optimistic: true`)**: Allowlists read-only ops, `highlight`, `scroll`, `servo_scroll_to`, `move`, `focus_window`, safe navigation keys, and explicitly `reversible: true` clicks without danger keywords; hard-blocks `type`, `set_fields`, `stroke`, `servo_drag`, `delete`/`enter`/`ctrl+s`/`ctrl+w`, `dbus clipboard_set`, and DE/EN danger keywords (`löschen`/`delete`, `senden`/`send`, `bestätigen`/`confirm`, `bezahlen`/`pay`, `überschreiben`/`overwrite`, etc.). `require_window` and fail-closed `verify_done` remain mandatory.
+- **Telemetry & tests (`tests/test_core.py`)**: `cu_status` exposes `fast_start` telemetry (`prefetch_hits`, `epoch_aborted_batches`, `epoch_aborted_servos`, `interruption_misclicks`, `optimistic_blocked`, `stage0_skill_hits`, `stage0_highlights`). Added tests for stale-epoch races, `servo_*` abort, optimistic guard blocks, and prefetch hit/invalidation (`83 passed, 1 skipped`).
+- **Docs (`README.md`)**: Added Security Disclaimer (use at own risk, AI-written, no liability) and Hobby Project / attribution note.
+
 ## 1.4.7 — Closed-loop servo, `GUI-Owl-1.5-4B`, watchdog, audit polish (`9.3/10`)
 
 - **Closed-loop System-0 (`fast_cu/servo.py`)**: `CausalCorrelator`, thread-local `DISOpticalFlow` with `proxy_gray` + dynamic `max_dim=320` stride, dead-time-aware `servo_drag` (`mask_hud`, sign check, `t_frame` latency measurement), `servo_scroll_to` (error abort, `seq_before` advance, `cancel_check`), and `servo_hold_until(mode="flow")` (0.4 px/frame deadband, keyframe preservation).

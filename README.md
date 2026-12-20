@@ -11,7 +11,8 @@ Fast, token-efficient, universal live computer-use MCP server for **KDE Plasma 6
 - **In-process OCR (`deu+eng` default) + AT-SPI2 grounding** (`fast_cu/grounding.py`, `fast_cu/tess_ffi.py`, `fast_cu/atspi_tree.py`): `cu_click_text` / `read_text` use AT-SPI first, then `libtesseract` with dark-UI preprocessing, LRU frame-hash caching, and dirty-rect patching. `set_fields` caches resolved label anchors with automatic TTL, `win_rect`, and `no_visible_change` invalidation.
 - **Optional local VLM System-1 reflex & agent loop** (`fast_cu/local_vlm.py`, `fast_cu/agent_loop.py`): OpenAI-compatible hook supporting `logprobs` `YES`/`NO` predicates (`vlm_check`, `vlm_end`), 2-pass zoom-in grounding, dual-model routing (`FAST_CU_VLM_FAST_URL`), `cu_goal` (with fail-closed `verify_done` and anti-repeat auto-`stuck`), and `cu_plan` (recursive `repeat` allowlist validation).
 - **Standalone GIL-free safety watchdog** (`fast_cu/safety_watchdog.py`, `fast_cu/safety.py`): Separate process monitoring physical `evdev` mice (with 2 s hotplug rescan). Movement while busy atomically writes `PAUSE` and triggers async-signal-safe `SIGUSR1` key/button release.
-- **Mandatory window & cursor guards** (`fast_cu/server.py`, `fast_cu/batch_helpers.py`): Mutating `cu_batch`, `cu_goal`, and `cu_plan` require `require_window` (matched strictly on KWin `app_id`, or `title:` prefix) plus pre-click cursor-in-window verification.
+- **Mandatory window & cursor guards** (`fast_cu/server.py`, `fast_cu/batch_helpers.py`): Mutating `cu_batch`, `cu_goal`, `cu_plan`, and `cu_start` require `require_window` (matched strictly on KWin `app_id`, or `title:` prefix) plus pre-click cursor-in-window verification.
+- **Immediate-start orchestration (`v1.5.0`)** (`fast_cu/fast_start.py`, `fast_cu/skills.py`): Monotone `epoch` IDs with instant `cu_cancel` abort across `cu_batch`, `cu_goal`, `cu_plan`, `repeat_until`, and `servo_*` loops; strictly read-only speculative `cu_prefetch` (window + AT-SPI + OCR cache, 15 s TTL); two-speed `cu_start` (local hot-path skill triggers + `highlight`); and an `optimistic` guard that allowlists reversible actions and hard-blocks destructive ops and DE/EN danger keywords.
 - **Token-lean MCP server** (`fast_cu/server.py`, `fast_cu/schema.py`): Filters `23` internal tools down to `12` visible tools (`10.5 KiB` JSON) and omits successful `sleep_ms` / `wait_for_dirty` / `wait_settled` / `wait_for_text` entries from non-verbose `cu_batch` responses.
 
 ## Requirements
@@ -100,6 +101,20 @@ printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"
 FAST_CU_EVAL_DIR=/path/to/eval_cases python3 bench/vlm_eval.py \
   --url http://127.0.0.1:11435/v1 --model GUI-Owl-1.5-4B-Instruct
 ```
+
+## Security Disclaimer
+
+> **Use at your own risk.**
+>
+> This project controls your real mouse, keyboard, clipboard, and desktop applications. I tried to make it as safe as possible (window/cursor guards, optimistic reversible-only mode, epoch cancellation, physical-mouse takeover watchdog, emergency `PAUSE` kill-switch), **but there is a high likelihood that bugs, edge cases, or security issues exist that I did not catch.**
+>
+> - **Use with caution** — supervise it while running, keep `./fast-cu-toggle` bound to a global shortcut, and consider running untrusted workflows in a separate user session or VM.
+> - **No warranty / no liability** — I take no responsibility for any unintended clicks, data loss, actions taken in apps/websites, or other damage resulting from using this software.
+> - **Written with AI** — This codebase was largely written and iterated with AI assistance. Review the code yourself before relying on it in sensitive environments.
+
+## Hobby Project & Contributions
+
+This is a **hobby project** — you are very welcome to fork it, experiment with it, and keep building on it! If you publish something based on `fast-cu` or reuse parts of it, I would genuinely appreciate a brief mention/credit back to this repo.
 
 ## License
 

@@ -39,6 +39,7 @@ from .atspi_tree import AtSpiCache, compute_tree_diff, nodes_to_marks
 from .batch_helpers import _digits, _subst, compare_read_values, expand_repeat, is_step_read_only, window_hit
 from .capture import PipeWireFrameCache
 from .eis_input import EisPointer
+from .fast_start import EpochController, PrefetchManager, check_batch_optimistic, is_optimistic_safe, write_highlight
 from .grounding import find_text_in_image, ocr_extract_marks, tesseract_available
 from .hybrid import clipboard_get, clipboard_set, dbus_action, resolve_palette
 from .icons import IconStore
@@ -149,6 +150,9 @@ class FastCuRuntime:
         self.icons = IconStore()
         self.ui_map = UiMapStore()
         self.safety = SafetyGuard()
+        self.epoch = EpochController(self.safety.is_paused)
+        self.prefetch = PrefetchManager(self.epoch)
+        self._active_epoch: Optional[int] = None
         self.correlator = CausalCorrelator()
         self._busy = False
         self._last_sent_frame: Optional[np.ndarray] = None
@@ -258,6 +262,20 @@ class FastCuRuntime:
         if not self.uinput.detect_kde_layout(f.width, f.height):
             self.uinput.set_screen_size(f.width, f.height)
 
+    def _cancel_check(self, epoch: Optional[int] = None):
+        """Return a fast cancel predicate True on PAUSE or stale/cancelled epoch."""
+        eff_epoch = self._active_epoch if epoch is None else epoch
+        return self.epoch.cancel_checker(eff_epoch)
+
+    def _check_active_epoch(self, kind: str = "step", detail: str = "") -> Optional[dict]:
+        """Return an abort dict if the currently bound epoch was superseded/cancelled."""
+        eff = self._active_epoch
+        if eff is None:
+            return None
+        if self.epoch.is_stale(eff):
+            return self.epoch.abort_dict(eff, kind=kind, detail=detail)
+        return None
+
     def status(self) -> dict:
         return {
             "version": __version__,
@@ -274,6 +292,7 @@ class FastCuRuntime:
             "saved_ui_entries": sum(len(v) for v in self.ui_map._data.values()),
             "local_vlm": vlm_status(),
             "app_latencies_ema_ms": self.correlator.snapshot(),
+            "fast_start": self.epoch.snapshot(),
         }
 
     def observe(self, args: dict) -> tuple[dict, Optional[dict]]:
@@ -791,37 +810,49 @@ class FastCuRuntime:
 
     def servo_drag(self, **kwargs: Any) -> dict:
         app_id, _ = self._active_app_and_rect({})
-        return servo_drag(
+        eff_epoch = self._active_epoch
+        res = servo_drag(
             self.capture,
             self.uinput,
-            cancel_check=self.safety.is_paused,
+            cancel_check=self._cancel_check(eff_epoch),
             correlator=self.correlator,
             app_id=app_id,
             **kwargs,
         )
+        if res.get("cancelled") and eff_epoch is not None and self.epoch.is_stale(eff_epoch):
+            return {**res, **self.epoch.abort_dict(eff_epoch, kind="servo", detail="servo_drag")}
+        return res
 
     def servo_scroll_to(self, **kwargs: Any) -> dict:
         app_id, _ = self._active_app_and_rect({})
-        return servo_scroll_to(
+        eff_epoch = self._active_epoch
+        res = servo_scroll_to(
             self.capture,
             self.uinput,
             find_text_fn=find_text_in_image,
-            cancel_check=self.safety.is_paused,
+            cancel_check=self._cancel_check(eff_epoch),
             correlator=self.correlator,
             app_id=app_id,
             **kwargs,
         )
+        if res.get("cancelled") and eff_epoch is not None and self.epoch.is_stale(eff_epoch):
+            return {**res, **self.epoch.abort_dict(eff_epoch, kind="servo", detail="servo_scroll_to")}
+        return res
 
     def servo_hold_until(self, **kwargs: Any) -> dict:
         app_id, _ = self._active_app_and_rect({})
-        return servo_hold_until(
+        eff_epoch = self._active_epoch
+        res = servo_hold_until(
             self.capture,
             self.uinput,
-            cancel_check=self.safety.is_paused,
+            cancel_check=self._cancel_check(eff_epoch),
             correlator=self.correlator,
             app_id=app_id,
             **kwargs,
         )
+        if res.get("cancelled") and eff_epoch is not None and self.epoch.is_stale(eff_epoch):
+            return {**res, **self.epoch.abort_dict(eff_epoch, kind="servo", detail="servo_hold_until")}
+        return res
 
     def click(self, args: dict) -> tuple[dict, Optional[dict]]:
         button = str(args.get("button", "left"))
@@ -1386,6 +1417,9 @@ class FastCuRuntime:
             blocked = self.safety.check()
             if blocked is not None:
                 return blocked
+            epoch_err = self._check_active_epoch(kind="step", detail=op)
+            if epoch_err is not None:
+                return epoch_err
             req_win = str(getattr(self, "_batch_require_window", "") or "").strip()
             if req_win and op != "focus_window" and not bool(getattr(self, "_batch_guard_checked", False)):
                 ok_w, aw = self._active_matches(req_win)
@@ -1446,6 +1480,8 @@ class FastCuRuntime:
             is_step_read_only(st, _READ_ONLY_OPS) for st in expand_repeat(args.get("steps") or [])
         ):
             return None
+        if name == "cu_start" and not bool(args.get("run_skill", True)) and not bool(args.get("plan", False)):
+            return None
         rw = args.get("require_window")
         if rw is True:
             return {"ok": False, "error": 'require_window must be a window name (e.g. "blender") or false with unguarded_reason, not true'}
@@ -1478,8 +1514,31 @@ class FastCuRuntime:
             return guard_err, None
         if name == "cu_status":
             return self.status(), None
+        if name == "cu_cancel":
+            reason = str(args.get("reason", "cancelled by user/new input"))
+            new_ep = self.epoch.cancel(reason)
+            self.prefetch.clear()
+            self.uinput.release_all()
+            return {"ok": True, "cancelled": True, "epoch": new_ep, "reason": reason, "telemetry": self.epoch.snapshot()}, None
+        if name == "cu_prefetch":
+            if bool(args.get("new_input", False)):
+                ep = self.epoch.advance(f"prefetch: {str(args.get('hint', ''))[:40]}")
+            else:
+                ep = self.epoch.ensure_epoch(args.get("epoch"))
+            res = self.prefetch.start(
+                self,
+                hint=str(args.get("hint", "")),
+                app_hint=str(args.get("app_hint", "")),
+                epoch=ep,
+                warm_ocr=bool(args.get("warm_ocr", True)),
+                warm_atspi=bool(args.get("warm_atspi", True)),
+                sync=bool(args.get("sync", False)),
+            )
+            return res, None
         if name == "cu_pause":
-            return self.safety.pause(str(args.get("reason", "paused by user"))), None
+            reason = str(args.get("reason", "paused by user"))
+            self.epoch.cancel(f"paused: {reason}")
+            return self.safety.pause(reason), None
         if name == "cu_resume":
             if os.environ.get("FAST_CU_ALLOW_AGENT_RESUME") != "1":
                 return {"ok": False, "error": "cu_resume is disabled for agents; ask the user to resume via the overlay or ./fast-cu-toggle (or set FAST_CU_ALLOW_AGENT_RESUME=1)"}, None
@@ -1589,16 +1648,38 @@ class FastCuRuntime:
             wait_settled_end = bool(args.get("wait_settled", True))
             require_window = str(args.get("require_window", "") or "").strip()
             timing = bool(args.get("timing", False))
+            optimistic = bool(args.get("optimistic", False))
+            batch_epoch = self.epoch.ensure_epoch(args.get("epoch"))
+            if self.epoch.is_stale(batch_epoch):
+                return self.epoch.abort_dict(batch_epoch, kind="batch", detail="cu_batch start"), None
+            if optimistic:
+                opt_ok, bad_idx, opt_why = check_batch_optimistic(steps)
+                if not opt_ok:
+                    self.epoch.record_optimistic(False)
+                    return {
+                        "ok": False,
+                        "optimistic_blocked": True,
+                        "blocked_step": bad_idx,
+                        "reason": opt_why,
+                        "epoch": batch_epoch,
+                        "error": f"optimistic guard blocked step {bad_idx}: {opt_why}",
+                    }, None
+                self.epoch.record_optimistic(True)
+            pf_entry = self.prefetch.peek(batch_epoch, app_id=require_window, count_hit=True)
+            prefetch_hit = pf_entry is not None
             t_batch = time.monotonic()
             latest_before = self.capture.get_latest()
             seq_before = latest_before.seq if latest_before is not None else -1
             prev_win = active_window_kwin() if require_window else None  # whoever had focus (usually the chat) gets it back at the end
             results = []
             all_ok = True
+            epoch_aborted = False
             self._in_batch_clip = True
             self._batch_saved_clip = None
             self._batch_require_window = require_window
             self._batch_guard_checked = False
+            prev_epoch = self._active_epoch
+            self._active_epoch = batch_epoch
             guard_ttl_s = max(0.0, float(os.environ.get("FAST_CU_GUARD_TTL_MS", "600")) / 1000.0)
             last_live_guard_ts = 0.0
             has_mutating = any(
@@ -1611,6 +1692,15 @@ class FastCuRuntime:
             self._vlm_batch_frame = None
             try:
                 for i, s in enumerate(steps):
+                    if self.epoch.is_stale(batch_epoch):
+                        r = self.epoch.abort_dict(batch_epoch, kind="batch", detail=f"step {i}")
+                        entry = {"step": i, "op": s.get("op"), "result": r}
+                        if timing:
+                            entry["ms"] = 0.0
+                        results.append(entry)
+                        all_ok = False
+                        epoch_aborted = True
+                        break
                     op_name = str(s.get("op", "")).strip().lower()
                     t_step = time.monotonic() if timing else 0.0
                     self._batch_guard_checked = False
@@ -1644,11 +1734,16 @@ class FastCuRuntime:
                     if timing:
                         entry["ms"] = round((time.monotonic() - t_step) * 1000.0, 2)
                     results.append(entry)
+                    if r.get("epoch_mismatch"):
+                        all_ok = False
+                        epoch_aborted = True
+                        break
                     if not r.get("ok", False):
                         all_ok = False
                         if stop_on_error:
                             break
             finally:
+                self._active_epoch = prev_epoch
                 self._batch_require_window = ""
                 self._batch_guard_checked = False
                 self._batch_profile = "balanced"
@@ -1685,6 +1780,15 @@ class FastCuRuntime:
                 ]
             if results and results[-1]["result"].get("paused"):
                 out["paused"] = True
+            if epoch_aborted:
+                out["aborted"] = True
+                out["cancelled"] = True
+                out["epoch_mismatch"] = True
+                out["epoch"] = batch_epoch
+                out["current_epoch"] = self.epoch.current_epoch
+            if prefetch_hit or args.get("epoch") is not None or optimistic:
+                out["prefetch_hit"] = prefetch_hit
+                out["epoch"] = batch_epoch
             obs_end = args.get("observe_end", "none")
             tree_end = args.get("tree_end", "none")
             settle_end = bool(args.get("settle_end", True))
@@ -1750,6 +1854,7 @@ class FastCuRuntime:
                     args.get("steps", []),
                     str(args.get("description", "")),
                     bool(args.get("keep", False)),
+                    triggers=args.get("triggers"),
                 ),
                 None,
             )
@@ -1757,12 +1862,106 @@ class FastCuRuntime:
             rw = args.get("require_window")
             self._batch_require_window = rw.strip() if isinstance(rw, str) else ""
             self._batch_guard_checked = False
+            prev_epoch = self._active_epoch
+            self._active_epoch = self.epoch.ensure_epoch(args.get("epoch"))
             try:
                 return self.skills.run(str(args.get("name", "")), args.get("params"), self.execute_step), None
             finally:
+                self._active_epoch = prev_epoch
                 self._batch_require_window = ""
                 self._batch_guard_checked = False
                 self.uinput.release_all()
+        if name == "cu_start":
+            input_text = str(args.get("input", "")).strip()
+            req_win = str(args.get("require_window", "") or "").strip()
+            my_epoch = self.epoch.ensure_epoch(args.get("epoch")) if args.get("epoch") is not None else self.epoch.advance(f"cu_start: {input_text[:40]}")
+            if self.epoch.is_stale(my_epoch):
+                return self.epoch.abort_dict(my_epoch, kind="batch", detail="cu_start"), None
+            pf = self.prefetch.peek(my_epoch, app_id=req_win, count_hit=True)
+            prefetch_hit = pf is not None
+            if not prefetch_hit:
+                self.prefetch.start(self, hint=input_text, app_hint=req_win, epoch=my_epoch, sync=False)
+            app_id, win_rect = self._active_app_and_rect({})
+            stage0: dict[str, Any] = {"kind": "focus_check", "app_id": app_id, "win_rect": win_rect}
+            out_s: dict[str, Any] = {
+                "ok": True,
+                "epoch": my_epoch,
+                "prefetch_hit": prefetch_hit,
+                "stage0": stage0,
+            }
+            matched_skill = self.skills.match_trigger(input_text, app_id=app_id) if bool(args.get("run_skill", True)) else None
+            if matched_skill is not None:
+                skill_steps = matched_skill.get("steps") or []
+                optimistic = bool(args.get("optimistic", True))
+                if optimistic:
+                    opt_ok, bad_idx, opt_why = check_batch_optimistic(skill_steps)
+                    if not opt_ok:
+                        self.epoch.record_optimistic(False)
+                        stage0 = {
+                            "kind": "skill_blocked",
+                            "skill": matched_skill.get("name"),
+                            "optimistic_blocked": True,
+                            "blocked_step": bad_idx,
+                            "reason": opt_why,
+                        }
+                        out_s["stage0"] = stage0
+                    else:
+                        self.epoch.record_optimistic(True)
+                        self.epoch.record_stage0("skill")
+                        bargs: dict[str, Any] = {
+                            "steps": skill_steps,
+                            "epoch": my_epoch,
+                            "optimistic": True,
+                            "profile": str(args.get("profile", "fast")),
+                            "wait_settled": False,
+                        }
+                        if req_win:
+                            bargs["require_window"] = req_win
+                        else:
+                            bargs["require_window"] = False
+                            bargs["unguarded_reason"] = str(args.get("unguarded_reason", "cu_start optimistic"))
+                        sres, _ = self.handle_tool("cu_batch", bargs)
+                        stage0 = {"kind": "skill", "skill": matched_skill.get("name"), "result": sres}
+                        out_s["stage0"] = stage0
+                        out_s["ok"] = bool(sres.get("ok"))
+                else:
+                    self.epoch.record_stage0("skill")
+                    bargs = {
+                        "steps": skill_steps,
+                        "epoch": my_epoch,
+                        "profile": str(args.get("profile", "fast")),
+                        "wait_settled": False,
+                    }
+                    if req_win:
+                        bargs["require_window"] = req_win
+                    else:
+                        bargs["require_window"] = False
+                        bargs["unguarded_reason"] = str(args.get("unguarded_reason", "cu_start skill"))
+                    sres, _ = self.handle_tool("cu_batch", bargs)
+                    stage0 = {"kind": "skill", "skill": matched_skill.get("name"), "result": sres}
+                    out_s["stage0"] = stage0
+                    out_s["ok"] = bool(sres.get("ok"))
+            elif args.get("highlight_roi"):
+                self.epoch.record_stage0("highlight")
+                stage0 = {"kind": "highlight", "result": write_highlight(args.get("highlight_roi"), label=input_text[:40])}
+                out_s["stage0"] = stage0
+            if bool(args.get("plan", False)) and str(args.get("goal", "")).strip():
+                if self.epoch.is_stale(my_epoch):
+                    out_s["stage1"] = self.epoch.abort_dict(my_epoch, kind="batch", detail="cu_start stage1")
+                    out_s["ok"] = False
+                else:
+                    pres = run_local_plan(
+                        self,
+                        goal=str(args["goal"]),
+                        require_window=req_win,
+                        execute=True,
+                        profile=str(args.get("profile", "fast")),
+                        epoch=my_epoch,
+                    )
+                    out_s["stage1"] = pres
+                    out_s["ok"] = bool(out_s["ok"] and pres.get("ok"))
+            out_s["telemetry"] = self.epoch.snapshot()
+            return out_s, None
         if name == "cu_goal":
             res = run_local_goal(
                 self,
@@ -1775,6 +1974,7 @@ class FastCuRuntime:
                 verify_done=bool(args.get("verify_done", True)),
                 settle_timeout_ms=int(args.get("settle_timeout_ms", 250)),
                 timeout_s=float(args.get("timeout_s", 20.0)),
+                epoch=args.get("epoch"),
             )
             return res, None
 
@@ -1791,6 +1991,7 @@ class FastCuRuntime:
                 thinking=None if args.get("thinking") is None else bool(args["thinking"]),
                 profile=str(args.get("profile", "fast")),
                 timeout_s=float(args.get("timeout_s", 30.0)),
+                epoch=args.get("epoch"),
             )
             return res, None
 
@@ -1877,7 +2078,7 @@ def handle_jsonrpc(req: dict, runtime: FastCuRuntime) -> Optional[dict]:
                     "cu_goal",
                     "cu_plan",
                 }
-            if name not in {"cu_status", "cu_pause", "cu_resume"}:
+            if name not in {"cu_status", "cu_pause", "cu_resume", "cu_cancel", "cu_prefetch"}:
                 runtime._busy = mutating_call
                 runtime.safety.write_status(name, busy=mutating_call)
             payload, img = runtime.handle_tool(name, args)

@@ -48,7 +48,7 @@ def _op_mouse_hold(rt: Any, step: dict, deps: Any) -> dict:
         button=str(step.get("button", "right")),
         count=int(step.get("count", 1)),
         hold_ms=int(step.get("hold_ms", 0)),
-        cancel_check=rt.safety.is_paused,
+        cancel_check=rt._cancel_check() if hasattr(rt, "_cancel_check") else rt.safety.is_paused,
     )
 
 
@@ -60,7 +60,7 @@ def _op_key_hold(rt: Any, step: dict, deps: Any) -> dict:
     return rt.uinput.hold_keys(
         rt._combo_of(step),
         duration_ms=int(step.get("hold_ms", step.get("ms", 0))),
-        cancel_check=rt.safety.is_paused,
+        cancel_check=rt._cancel_check() if hasattr(rt, "_cancel_check") else rt.safety.is_paused,
     )
 
 
@@ -79,7 +79,7 @@ def _op_move_rel(rt: Any, step: dict, deps: Any) -> dict:
         dy=int(step.get("dy", 0)),
         steps=int(step.get("steps", 12)),
         step_delay_ms=float(step.get("step_delay_ms", 4.0)),
-        cancel_check=rt.safety.is_paused,
+        cancel_check=rt._cancel_check() if hasattr(rt, "_cancel_check") else rt.safety.is_paused,
     )
 
 
@@ -546,6 +546,8 @@ def _op_sleep_ms(rt: Any, step: dict, deps: Any) -> dict:
             t0 = time.monotonic()
             deadline = t0 + ms / 1000.0
             while time.monotonic() < deadline:
+                if hasattr(rt, "_cancel_check") and rt._cancel_check()():
+                    return {"ok": False, "cancelled": True, "aborted": True, "error": "sleep_ms cancelled"}
                 rem = max(0.005, min(0.03, deadline - time.monotonic()))
                 curr = rt.capture.wait_for_next(after_seq=last_seq, timeout_s=rem)
                 if curr is not None and curr.seq != last_seq:
@@ -575,6 +577,8 @@ def _op_wait_for_text(rt: Any, step: dict, deps: Any) -> dict:
     poll_ms = max(25, int(step.get("poll_ms", 60)))
     deadline = time.monotonic() + max(0.05, timeout_ms / 1000.0)
     while time.monotonic() < deadline:
+        if hasattr(rt, "_cancel_check") and rt._cancel_check()():
+            return {"ok": False, "cancelled": True, "aborted": True, "error": f"wait_for_text cancelled for '{query}'"}
         cached = rt.capture.get_latest()
         if cached is not None:
             hits = deps.find_text_in_image(
@@ -614,6 +618,8 @@ def _op_wait_for_dirty(rt: Any, step: dict, deps: Any) -> dict:
     t0 = time.monotonic()
     deadline = t0 + max(0.05, timeout_ms / 1000.0)
     while time.monotonic() < deadline:
+        if hasattr(rt, "_cancel_check") and rt._cancel_check()():
+            return {"ok": False, "cancelled": True, "aborted": True, "error": "wait_for_dirty cancelled"}
         rem = max(0.01, min(0.05, deadline - time.monotonic()))
         curr = rt.capture.wait_for_next(after_seq=last_seq, timeout_s=rem)
         if curr is not None and curr.seq != last_seq:
@@ -665,7 +671,15 @@ def _op_repeat_until(rt: Any, step: dict, deps: Any) -> dict:
             blocked = rt.safety.check()
             if blocked is not None:
                 return {**blocked, "matched": False, "iterations": it - 1, "last_check": last_check}
+            if hasattr(rt, "_check_active_epoch"):
+                e_err = rt._check_active_epoch(kind="step", detail="repeat_until")
+                if e_err is not None:
+                    return {**e_err, "matched": False, "iterations": it - 1, "last_check": last_check}
             for sub in body:
+                if hasattr(rt, "_check_active_epoch"):
+                    e_err = rt._check_active_epoch(kind="step", detail="repeat_until.body")
+                    if e_err is not None:
+                        return {**e_err, "matched": False, "iterations": it, "last_check": last_check}
                 sr = rt.execute_step(sub)
                 if not sr.get("ok", False):
                     return {
@@ -881,6 +895,24 @@ def _op_assert_window(rt: Any, step: dict, deps: Any) -> dict:
     return {"ok": True, "window": w}
 
 
+def _op_highlight(rt: Any, step: dict, deps: Any) -> dict:
+    from .fast_start import write_highlight
+
+    rect = step.get("roi") or step.get("rect")
+    label = str(step.get("label") or step.get("text") or "")
+    ttl_ms = int(step.get("ttl_ms", 1200))
+    if rect is None and step.get("text"):
+        cached = rt.capture.get_latest()
+        if cached is not None:
+            hits = deps.find_text_in_image(cached.image, str(step["text"]), lang=str(step.get("lang", "auto")))
+            if hits:
+                b = hits[0].bbox
+                rect = [int(b.x), int(b.y), int(b.w), int(b.h)]
+    if hasattr(rt, "epoch"):
+        rt.epoch.record_stage0("highlight")
+    return write_highlight(rect, label=label, ttl_ms=ttl_ms)
+
+
 def _op_dbus(rt: Any, step: dict, deps: Any) -> dict:
     action = str(step.get("action", ""))
     if action.strip().lower() == "clipboard_set":
@@ -993,6 +1025,8 @@ STEP_HANDLERS: dict[str, StepHandler] = {
     "locate_text": _op_locate_text,
     "assert_text": _op_assert_text,
     "assert_changed": _op_assert_changed,
+    "highlight": _op_highlight,
+    "cu_highlight": _op_highlight,
     "dbus": _op_dbus,
 }
 

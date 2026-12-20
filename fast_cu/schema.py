@@ -33,6 +33,8 @@ _READ_ONLY_OPS: frozenset[str] = frozenset(
         "vlm_check",
         "vlm_compare",
         "repeat_until",
+        "highlight",
+        "cu_highlight",
     }
 )
 
@@ -248,6 +250,8 @@ TOOLS: list[dict[str, Any]] = [
                 "effects": {"type": "boolean", "default": False, "description": "Add an `effect` (changed, ratio, bbox) to every step: what changed on screen after it."},
                 "timing_scale": {"type": "number", "description": "Multiply every input pause of the profile (e.g. 0.5 = twice as fast); for measuring how low a target app tolerates."},
                 "stop_on_error": {"type": "boolean", "default": True},
+                "epoch": {"type": "integer", "description": "Optional monotone epoch ID; aborts immediately if superseded by newer input or cu_cancel."},
+                "optimistic": {"type": "boolean", "default": False, "description": "Allow only strictly reversible steps (scroll, nav keys, highlight, read-only); hard-blocks destructive/irreversible ops."},
                 "vlm_end": {"type": "string", "description": "PREFERRED way to see the result: a question about the screen (or roi) answered by the local VLM after the batch, returned as text (no image tokens, no paid vision). Use observe_end images only when this is unavailable or unclear."},
                 "observe_end": {"type": "string", "enum": ["none", "dirty", "full", "window", "roi", "som"], "default": "none", "description": "Returns an image (costs vision tokens): use only when vlm_end / expect.vlm / vlm_check cannot answer; prefer window or roi on multi-monitor."},
                 "tree_end": {"type": "string", "enum": ["none", "diff", "minimal"], "default": "none"},
@@ -282,6 +286,7 @@ TOOLS: list[dict[str, Any]] = [
                 "name": {"type": "string"},
                 "description": {"type": "string", "default": ""},
                 "steps": {"type": "array", "items": {"type": "object"}},
+                "triggers": {"type": "array", "items": {"type": "string"}, "description": "Optional lowercase trigger phrases for Stage-0 hot-path matching in cu_start."},
                 "keep": {"type": "boolean", "default": False, "description": "Pin the skill; otherwise it is deleted after 30 days without use (FAST_CU_SKILL_TTL_DAYS)."},
             },
             "required": ["name", "steps"],
@@ -323,6 +328,7 @@ TOOLS: list[dict[str, Any]] = [
                 "roi": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
                 "settle_timeout_ms": {"type": "integer", "default": 250},
                 "timeout_s": {"type": "number", "default": 20.0},
+                "epoch": {"type": "integer", "description": "Optional monotone epoch ID; aborts immediately if superseded."},
             },
             "required": ["goal"],
         },
@@ -342,8 +348,53 @@ TOOLS: list[dict[str, Any]] = [
                 "max_tokens": {"type": "integer", "default": 1024},
                 "roi": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
                 "timeout_s": {"type": "number", "default": 30.0},
+                "epoch": {"type": "integer", "description": "Optional monotone epoch ID; aborts immediately if superseded."},
             },
             "required": ["goal"],
+        },
+    },
+    {
+        "name": "cu_prefetch",
+        "description": "Speculative read-only pre-grounding: warm active window, AT-SPI snapshot, and OCR cache in the background for the current or new epoch. Never sends mutating input.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hint": {"type": "string", "default": "", "description": "Partial user input / interim STT text."},
+                "app_hint": {"type": "string", "default": ""},
+                "new_input": {"type": "boolean", "default": False, "description": "Advance epoch and cancel stale in-flight work before prefetching."},
+                "epoch": {"type": "integer"},
+                "warm_ocr": {"type": "boolean", "default": True},
+                "warm_atspi": {"type": "boolean", "default": True},
+                "sync": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "cu_cancel",
+        "description": "Advance the monotone epoch and immediately cancel all in-flight cu_batch, cu_goal, cu_plan, repeat_until, and servo_* loops (also releases held keys/buttons).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "default": "cancelled by user/new input"},
+            },
+        },
+    },
+    {
+        "name": "cu_start",
+        "description": "Two-speed immediate start (no TTS): advances epoch, consumes/starts read-only prefetch, Stage 0 runs a matching hot-path cu_skill or cu_highlight locally, Stage 1 optionally runs cu_plan after epoch check.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input": {"type": "string", "description": "User request or interim transcript."},
+                "goal": {"type": "string", "description": "Optional planner goal for Stage 1 (cu_plan)."},
+                "run_skill": {"type": "boolean", "default": True},
+                "plan": {"type": "boolean", "default": False},
+                "optimistic": {"type": "boolean", "default": True, "description": "Enforce reversible-only policy on Stage-0 execution."},
+                "highlight_roi": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
+                "epoch": {"type": "integer"},
+                "profile": {"type": "string", "enum": ["fast", "balanced", "safe"], "default": "fast"},
+            },
+            "required": ["input"],
         },
     },
     {
@@ -365,7 +416,7 @@ TOOLS: list[dict[str, Any]] = [
 _GUARDED_TOOLS: frozenset[str] = frozenset(
     {
         "cu_click", "cu_move", "cu_move_rel", "cu_scroll", "cu_drag_relative", "cu_type",
-        "cu_click_text", "cu_key", "cu_stroke", "cu_command_palette", "cu_batch", "cu_skill_run", "cu_goal", "cu_plan",
+        "cu_click_text", "cu_key", "cu_stroke", "cu_command_palette", "cu_batch", "cu_skill_run", "cu_goal", "cu_plan", "cu_start",
     }
 )
 # Single-action tools that cu_batch covers fully: still callable, but not listed (saves ~2.4k tokens per turn).
