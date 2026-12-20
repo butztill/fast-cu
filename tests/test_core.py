@@ -1508,7 +1508,7 @@ class TestServerJsonRpc(unittest.TestCase):
         from fast_cu import __version__
         from fast_cu.ui_map import UiMapStore
 
-        self.assertEqual(__version__, "1.5.0")
+        self.assertEqual(__version__, "1.5.1")
         with tempfile.TemporaryDirectory() as td:
             store = UiMapStore(Path(td) / "ui_map.json")
             # Textured icon patch (checkerboard) -> stores tpl & verifies NCC
@@ -3028,6 +3028,127 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         self.assertTrue(miss_res["ok"])
         self.assertFalse(miss_res["prefetch_hit"])
         self.assertGreaterEqual(rt.epoch.snapshot()["prefetch_discarded_stale"], 1)
+
+    def test_fast_start_audit_hardening_repeat_framesig_and_takeover_resume(self) -> None:
+        """Audit fixes: (1) nested repeat $var bypass blocked in cu_start, (2) prefetch invalidated on win_rect/frame_sig change, (3) pause->resume invalidates old epoch."""
+        import os
+        import shutil
+        import tempfile
+        import types
+        from unittest.mock import patch
+        from fast_cu import server
+        from fast_cu.fast_start import check_batch_optimistic
+        from fast_cu.skills import SkillStore
+
+        # (1) Nested repeat variable substitution bypass must be blocked
+        nested_bad = [
+            {
+                "op": "repeat",
+                "steps": [{"op": "click_text", "text": "$btn", "reversible": True}],
+                "each": [{"btn": "Alle Änderungen verwerfen"}],
+            }
+        ]
+        ok, bad_idx, why = check_batch_optimistic(nested_bad)
+        self.assertFalse(ok)
+        self.assertEqual(bad_idx, 0)
+        self.assertIn("verwerfen", why.lower())
+
+        nested_bad_close = [
+            {
+                "op": "repeat",
+                "steps": [{"op": "click_text", "text": "$btn", "reversible": True}],
+                "each": [{"btn": "Konto schließen"}],
+            }
+        ]
+        ok2, _, why2 = check_batch_optimistic(nested_bad_close)
+        self.assertFalse(ok2)
+        self.assertIn("schließen", why2.lower())
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="fast-cu-audit-"))
+        try:
+            rt = server.FastCuRuntime()
+            rt.atspi = types.SimpleNamespace(available=False)
+            rt.skills = SkillStore(directory=tmp_dir / "skills")
+            rt.safety.check = lambda: None
+            rt._maybe_autostart_stream = lambda: None
+            rt._active_matches = lambda _w, refocus=True: (True, {"app_id": "blender", "caption": "Blender", "x": 0, "y": 0, "w": 800, "h": 600})
+            rt.skills.save(
+                "sneaky_repeat",
+                nested_bad,
+                description="sneaky",
+                triggers=["verwerf test"],
+            )
+            s_res, _ = rt.handle_tool("cu_start", {
+                "input": "verwerf test",
+                "require_window": "blender",
+                "optimistic": True,
+                "run_skill": True,
+                "plan": False,
+            })
+            self.assertEqual(s_res["stage0"]["kind"], "skill_blocked")
+            self.assertTrue(s_res["stage0"]["optimistic_blocked"])
+
+            # (2) Prefetch invalidated when win_rect moves or frame content hash changes
+            state = {
+                "rect": {"x": 0, "y": 0, "w": 400, "h": 300},
+                "img": np.zeros((300, 400, 3), dtype=np.uint8),
+            }
+            rt._active_app_and_rect = lambda _s: ("blender", dict(state["rect"]))
+            rt.capture.get_latest = lambda: types.SimpleNamespace(
+                image=state["img"], width=400, height=300, seq=10,
+            )
+            ep = rt.epoch.advance("pf hash test")
+            pf_res, _ = rt.handle_tool("cu_prefetch", {
+                "hint": "hash", "app_hint": "blender", "epoch": ep,
+                "warm_ocr": False, "warm_atspi": False, "sync": True,
+            })
+            self.assertTrue(pf_res["ok"])
+
+            # Exact same rect + frame -> HIT
+            hit_res, _ = rt.handle_tool("cu_batch", {
+                "steps": [{"op": "highlight", "roi": [1, 1, 20, 20], "label": "a"}],
+                "require_window": "blender", "epoch": ep, "optimistic": True,
+            })
+            self.assertTrue(hit_res["prefetch_hit"])
+
+            # Moved win_rect -> STALE MISS
+            state["rect"] = {"x": 50, "y": 0, "w": 400, "h": 300}
+            rect_miss, _ = rt.handle_tool("cu_batch", {
+                "steps": [{"op": "highlight", "roi": [1, 1, 20, 20], "label": "b"}],
+                "require_window": "blender", "epoch": ep, "optimistic": True,
+            })
+            self.assertFalse(rect_miss["prefetch_hit"])
+            self.assertEqual(rt.epoch.snapshot()["last_prefetch_status"], "win_rect_changed")
+
+            # Restore rect, mutate frame pixels -> STALE MISS
+            state["rect"] = {"x": 0, "y": 0, "w": 400, "h": 300}
+            state["img"] = np.full((300, 400, 3), 180, dtype=np.uint8)
+            sig_miss, _ = rt.handle_tool("cu_batch", {
+                "steps": [{"op": "highlight", "roi": [1, 1, 20, 20], "label": "c"}],
+                "require_window": "blender", "epoch": ep, "optimistic": True,
+            })
+            self.assertFalse(sig_miss["prefetch_hit"])
+            self.assertEqual(rt.epoch.snapshot()["last_prefetch_status"], "frame_sig_changed")
+
+            # (3) Takeover PAUSE -> cu_resume invalidates pre-pause epoch (0 stray clicks)
+            rt.safety = server.SafetyGuard(pause_file=tmp_dir / "PAUSE", status_file=tmp_dir / "STATUS.json")
+            pre_ep = rt.epoch.advance("before takeover")
+            clicked: list[dict] = []
+            rt.execute_step = lambda st: (clicked.append(st) or {"ok": True})
+            rt.handle_tool("cu_pause", {"reason": "physical mouse takeover"})
+            with patch.dict(os.environ, {"FAST_CU_ALLOW_AGENT_RESUME": "1"}):
+                res_resume, _ = rt.handle_tool("cu_resume", {})
+            self.assertTrue(res_resume["ok"])
+            stale_after_resume, _ = rt.handle_tool("cu_batch", {
+                "steps": [{"op": "click", "x": 10, "y": 10}],
+                "require_window": "blender",
+                "epoch": pre_ep,
+            })
+            self.assertFalse(stale_after_resume["ok"])
+            self.assertTrue(stale_after_resume["epoch_mismatch"])
+            self.assertEqual(clicked, [])
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

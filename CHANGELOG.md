@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.1 — Hardening (`repeat` substitution, `frame_sig` prefetch, takeover `SIGUSR1` epoch cancel)
+
+- **Closed `repeat` `$var` bypass in `optimistic` mode (`fast_cu/fast_start.py`)**: `check_batch_optimistic()` now runs `expand_repeat(steps)` before validating steps and expanded `_DANGEROUS_TEXT_RE` with indirect DE/EN destructive terms (`verwerfen`/`discard`, `widerrufen`/`revoke`, `kündigen`, `deaktivieren`, `archivieren`, `sign out`, etc.).
+- **Content-verified `cu_prefetch` (`fast_cu/fast_start.py`, `fast_cu/server.py`)**: `PrefetchManager` stores a fast `blake2b` signature of the strided grayscale ROI (`compute_frame_sig()`) and invalidates cached entries on `win_rect` move or `frame_sig` change (reporting `last_prefetch_status`: `hit`, `no_entry`, `ttl_expired`, `epoch_mismatch`, `win_rect_changed`, `frame_sig_changed`). `cu_batch` only queries `win_rect`/`frame_sig` when a prefetch entry exists (`has_entry()`).
+- **Takeover & resume epoch discipline (`fast_cu/server.py`)**: `SIGUSR1` (`_release_worker`), in-process takeover `on_pause`, and `cu_resume` now all call `epoch.cancel()` and `prefetch.clear()`, preventing any pre-pause epoch/prefetch from firing after resume.
+- **Docs & tests (`README.md`, `tests/test_core.py`)**: Documented that `cu_start`'s `_window_guard` runs **before** skill matching whenever `run_skill=true` or `plan=true`. Added `test_fast_start_audit_hardening_repeat_framesig_and_takeover_resume` (`84 passed, 1 skipped`).
+
 ## 1.5.0 — Immediate start (`epoch`/cancel, read-only prefetch, two-speed `cu_start`, optimistic guard)
 
 - **Epoch & cancel discipline (`fast_cu/fast_start.py`, `fast_cu/server.py`, `fast_cu/agent_loop.py`, `fast_cu/steps.py`)**: Thread-safe monotone `epoch` IDs with per-epoch `threading.Event`. `cu_cancel` (and `cu_pause`) immediately cancels in-flight `cu_batch`, `cu_goal`, `cu_plan`, `repeat_until`, `wait_for_*`, `sleep_ms`, and `servo_*` loops and releases held keys/buttons. `cu_goal`/`cu_plan` verify `epoch` both before starting and immediately after the VLM response so stale plans never click.

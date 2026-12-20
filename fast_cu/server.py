@@ -39,7 +39,7 @@ from .atspi_tree import AtSpiCache, compute_tree_diff, nodes_to_marks
 from .batch_helpers import _digits, _subst, compare_read_values, expand_repeat, is_step_read_only, window_hit
 from .capture import PipeWireFrameCache
 from .eis_input import EisPointer
-from .fast_start import EpochController, PrefetchManager, check_batch_optimistic, is_optimistic_safe, write_highlight
+from .fast_start import EpochController, PrefetchManager, check_batch_optimistic, compute_frame_sig, is_optimistic_safe, write_highlight
 from .grounding import find_text_in_image, ocr_extract_marks, tesseract_available
 from .hybrid import clipboard_get, clipboard_set, dbus_action, resolve_palette
 from .icons import IconStore
@@ -1542,6 +1542,8 @@ class FastCuRuntime:
         if name == "cu_resume":
             if os.environ.get("FAST_CU_ALLOW_AGENT_RESUME") != "1":
                 return {"ok": False, "error": "cu_resume is disabled for agents; ask the user to resume via the overlay or ./fast-cu-toggle (or set FAST_CU_ALLOW_AGENT_RESUME=1)"}, None
+            self.epoch.cancel("resume")
+            self.prefetch.clear()
             return self.safety.resume(), None
         if name in {
             "cu_click",
@@ -1665,10 +1667,21 @@ class FastCuRuntime:
                         "error": f"optimistic guard blocked step {bad_idx}: {opt_why}",
                     }, None
                 self.epoch.record_optimistic(True)
-            pf_entry = self.prefetch.peek(batch_epoch, app_id=require_window, count_hit=True)
+            latest_before = self.capture.get_latest()
+            if self.prefetch.has_entry():
+                _, pf_win_rect = self._active_app_and_rect({})
+                pf_frame_sig = compute_frame_sig(latest_before, pf_win_rect)
+                pf_entry = self.prefetch.peek(
+                    batch_epoch,
+                    app_id=require_window,
+                    win_rect=pf_win_rect,
+                    frame_sig=pf_frame_sig,
+                    count_hit=True,
+                )
+            else:
+                pf_entry = self.prefetch.peek(batch_epoch, app_id=require_window, count_hit=True)
             prefetch_hit = pf_entry is not None
             t_batch = time.monotonic()
-            latest_before = self.capture.get_latest()
             seq_before = latest_before.seq if latest_before is not None else -1
             prev_win = active_window_kwin() if require_window else None  # whoever had focus (usually the chat) gets it back at the end
             results = []
@@ -1877,11 +1890,18 @@ class FastCuRuntime:
             my_epoch = self.epoch.ensure_epoch(args.get("epoch")) if args.get("epoch") is not None else self.epoch.advance(f"cu_start: {input_text[:40]}")
             if self.epoch.is_stale(my_epoch):
                 return self.epoch.abort_dict(my_epoch, kind="batch", detail="cu_start"), None
-            pf = self.prefetch.peek(my_epoch, app_id=req_win, count_hit=True)
+            app_id, win_rect = self._active_app_and_rect({})
+            pf_frame_sig = compute_frame_sig(self.capture.get_latest(), win_rect)
+            pf = self.prefetch.peek(
+                my_epoch,
+                app_id=req_win,
+                win_rect=win_rect,
+                frame_sig=pf_frame_sig,
+                count_hit=True,
+            )
             prefetch_hit = pf is not None
             if not prefetch_hit:
                 self.prefetch.start(self, hint=input_text, app_hint=req_win, epoch=my_epoch, sync=False)
-            app_id, win_rect = self._active_app_and_rect({})
             stage0: dict[str, Any] = {"kind": "focus_check", "app_id": app_id, "win_rect": win_rect}
             out_s: dict[str, Any] = {
                 "ok": True,
@@ -2197,7 +2217,12 @@ def main() -> None:
     runtime = FastCuRuntime()
     watchdog_proc = _maybe_spawn_watchdog()
     if os.environ.get("FAST_CU_NO_TAKEOVER") != "1" and watchdog_proc is None:
-        runtime.safety.start_takeover_monitor(runtime.is_busy, on_pause=runtime.uinput.release_all)
+        def _on_takeover() -> None:
+            runtime.epoch.cancel("takeover")
+            runtime.prefetch.clear()
+            runtime.uinput.release_all()
+
+        runtime.safety.start_takeover_monitor(runtime.is_busy, on_pause=_on_takeover)
     overlay_proc = _spawn_overlay()
     llama_proc = _maybe_spawn_llama()
     def _warm() -> None:  # each first use would otherwise pay ~2 s (watcher, two uinput devices)
@@ -2218,6 +2243,11 @@ def main() -> None:
         while not stop_release.is_set():
             if release_event.wait(timeout=0.25):
                 release_event.clear()
+                try:
+                    runtime.epoch.cancel("watchdog takeover")
+                    runtime.prefetch.clear()
+                except Exception:
+                    pass
                 try:
                     runtime.uinput.release_all()
                 except Exception:

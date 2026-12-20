@@ -13,6 +13,7 @@ Provides four building blocks while keeping all existing safety guards intact:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -124,8 +125,8 @@ _OPTIMISTIC_BLOCKED_OPS: frozenset[str] = frozenset(
 # DE + EN keywords that hard-block optimistic execution even if marked reversible.
 _DANGEROUS_TEXT_RE = re.compile(
     r"\b("
-    r"delete|del|remove|erase|clear|purge|trash|unlink|drop|truncate|wipe|format|rm|"
-    r"l[öo]sch(?:en|t)?|entfern(?:en|t)?|leeren|papierkorb|vernichten|"
+    r"delete|del|remove|erase|clear|purge|trash|unlink|drop|truncate|wipe|format|rm|discard|revoke|terminate|deactivate|archive|"
+    r"l[öo]sch(?:en|t)?|entfern(?:en|t)?|leeren|papierkorb|vernichten|verwerf(?:en|t)?|widerruf(?:en|t)?|k[üu]ndig(?:en|t)?|deaktivier(?:en|t)?|archivier(?:en|t)?|"
     r"overwrite|replace|save|save\s+as|[üu]berschreib(?:en|t)?|ersetz(?:en|t)?|speichern|"
     r"send|submit|post|publish|reply|forward|share|tweet|comment|"
     r"senden|abschicken|einreichen|ver[öo]ffentlichen|antworten|weiterleiten|teilen|"
@@ -133,7 +134,7 @@ _DANGEROUS_TEXT_RE = re.compile(
     r"best[äa]tig(?:en|t)?|akzeptier(?:en|t)?|genehmig(?:en|t)?|[üu]bernehmen|ausf[üu]hren|"
     r"pay|buy|purchase|checkout|order|subscribe|transfer|withdraw|donate|"
     r"zahl(?:en|ung)?|bezahl(?:en|t)?|kauf(?:en|t)?|bestell(?:en|t)?|abonniere?n?|[üu]berweis(?:en|ung)?|"
-    r"reset|factory|uninstall|close|quit|exit|kill|reboot|shutdown|poweroff|logout|"
+    r"reset|factory|uninstall|close|quit|exit|kill|reboot|shutdown|poweroff|logout|sign\s+out|"
     r"zur[üu]cksetzen|deinstallier(?:en|t)?|schlie[ßs](?:en|t)?|beenden|neustart|herunterfahren|abmelden"
     r")\b",
     re.IGNORECASE,
@@ -225,12 +226,53 @@ def is_optimistic_safe(step: Any) -> tuple[bool, str]:
 
 
 def check_batch_optimistic(steps: list[dict[str, Any]]) -> tuple[bool, Optional[int], str]:
-    """Validate an entire batch for optimistic execution. Returns (ok, bad_index, reason)."""
-    for idx, st in enumerate(steps):
+    """Expand nested repeats first, then validate every step for optimistic execution.
+
+    Expanding prevents variable-substitution bypasses (e.g. "$btn" -> "Alle Änderungen verwerfen").
+    Returns (ok, bad_index, reason).
+    """
+    from .batch_helpers import expand_repeat
+
+    try:
+        expanded = expand_repeat(steps)
+    except Exception as exc:
+        return False, 0, f"repeat expansion failed: {exc}"
+    for idx, st in enumerate(expanded):
         ok, why = is_optimistic_safe(st)
         if not ok:
             return False, idx, why
     return True, None, "all steps reversible"
+
+
+def compute_frame_sig(cached: Any, win_rect: Optional[dict[str, Any]] = None) -> Optional[str]:
+    """Compute a fast, allocation-light content signature for prefetch staleness detection."""
+    if cached is None:
+        return None
+    roi = None
+    if win_rect and all(k in win_rect for k in ("x", "y", "w", "h")):
+        roi = [int(win_rect["x"]), int(win_rect["y"]), int(win_rect["w"]), int(win_rect["h"])]
+    try:
+        if hasattr(cached, "proxy_gray"):
+            gray = cached.proxy_gray(roi=roi, stride=16)
+        else:
+            img = getattr(cached, "image", None)
+            if img is None:
+                return None
+            if roi is not None:
+                h, w = img.shape[:2]
+                x0 = max(0, min(w - 1, roi[0]))
+                y0 = max(0, min(h - 1, roi[1]))
+                x1 = max(x0 + 1, min(w, x0 + max(1, roi[2])))
+                y1 = max(y0 + 1, min(h, y0 + max(1, roi[3])))
+                sub = img[y0:y1:16, x0:x1:16]
+            else:
+                sub = img[::16, ::16]
+            gray = sub[:, :, 0] if sub.ndim == 3 else sub
+        if gray is None or gray.size == 0:
+            return None
+        return hashlib.blake2b(bytes(memoryview(gray)), digest_size=8).hexdigest()
+    except Exception:
+        return None
 
 
 class EpochController:
@@ -250,6 +292,7 @@ class EpochController:
         self.prefetch_hits: int = 0
         self.prefetch_misses: int = 0
         self.prefetch_discarded_stale: int = 0
+        self.last_prefetch_status: str = ""
         self.optimistic_allowed: int = 0
         self.optimistic_blocked: int = 0
         self.stage0_skill_hits: int = 0
@@ -339,16 +382,19 @@ class EpochController:
         with self._lock:
             self.interruption_misclicks += 1
 
-    def record_prefetch_hit(self) -> None:
+    def record_prefetch_hit(self, reason: str = "hit") -> None:
         with self._lock:
             self.prefetch_hits += 1
+            self.last_prefetch_status = reason
 
-    def record_prefetch_miss(self, stale: bool = False) -> None:
+    def record_prefetch_miss(self, stale: bool = False, reason: str = "") -> None:
         with self._lock:
             if stale:
                 self.prefetch_discarded_stale += 1
+                self.last_prefetch_status = reason or "stale"
             else:
                 self.prefetch_misses += 1
+                self.last_prefetch_status = reason or "miss"
 
     def record_optimistic(self, allowed: bool) -> None:
         with self._lock:
@@ -376,6 +422,7 @@ class EpochController:
                 "prefetch_hits": self.prefetch_hits,
                 "prefetch_misses": self.prefetch_misses,
                 "prefetch_discarded_stale": self.prefetch_discarded_stale,
+                "last_prefetch_status": self.last_prefetch_status,
                 "optimistic_allowed": self.optimistic_allowed,
                 "optimistic_blocked": self.optimistic_blocked,
                 "stage0_skill_hits": self.stage0_skill_hits,
@@ -422,6 +469,7 @@ class PrefetchManager:
                 return {"ok": False, "stale": True, "epoch": target_epoch}
 
             frame_seq = -1
+            frame_sig: Optional[str] = None
             ocr_labels = 0
             atspi_nodes = 0
             cached = None
@@ -429,6 +477,7 @@ class PrefetchManager:
                 cached = rt.capture.get_latest()
                 if cached is not None:
                     frame_seq = int(getattr(cached, "seq", -1))
+                    frame_sig = compute_frame_sig(cached, win_rect)
             except Exception:
                 cached = None
 
@@ -464,6 +513,7 @@ class PrefetchManager:
                 "app_id": app_id,
                 "win_rect": win_rect,
                 "frame_seq": frame_seq,
+                "frame_sig": frame_sig,
                 "ocr_labels": ocr_labels,
                 "atspi_nodes": atspi_nodes,
                 "hint": str(hint or "")[:120],
@@ -491,38 +541,54 @@ class PrefetchManager:
         epoch: int,
         *,
         app_id: str = "",
+        win_rect: Optional[dict[str, Any]] = None,
+        frame_sig: Optional[str] = None,
         max_age_s: float = 15.0,
         count_hit: bool = False,
     ) -> Optional[dict[str, Any]]:
-        """Return cached pre-grounding entry if it matches `epoch`, is fresh, and app matches."""
+        """Return cached pre-grounding entry only if epoch, app, win_rect, frame_sig, and TTL all match."""
         if self._epoch.is_stale(epoch):
             if count_hit:
-                self._epoch.record_prefetch_miss(stale=True)
+                self._epoch.record_prefetch_miss(stale=True, reason="epoch_stale")
             return None
         with self._lock:
             entry = self._entry
         if entry is None:
             if count_hit:
-                self._epoch.record_prefetch_miss(stale=False)
+                self._epoch.record_prefetch_miss(stale=False, reason="no_entry")
             return None
         if int(entry.get("epoch", -1)) != int(epoch):
             if count_hit:
-                self._epoch.record_prefetch_miss(stale=True)
+                self._epoch.record_prefetch_miss(stale=True, reason="epoch_mismatch")
             return None
         if (time.monotonic() - float(entry.get("ts", 0.0))) > max(0.05, float(max_age_s)):
             if count_hit:
-                self._epoch.record_prefetch_miss(stale=False)
+                self._epoch.record_prefetch_miss(stale=False, reason="ttl_expired")
             return None
         if app_id:
             want = app_id.strip().lower()
             got = str(entry.get("app_id", "")).strip().lower()
             if want and got and want not in got and got not in want:
                 if count_hit:
-                    self._epoch.record_prefetch_miss(stale=False)
+                    self._epoch.record_prefetch_miss(stale=False, reason="app_mismatch")
+                return None
+        if win_rect is not None and entry.get("win_rect") is not None:
+            if dict(entry["win_rect"]) != dict(win_rect):
+                if count_hit:
+                    self._epoch.record_prefetch_miss(stale=True, reason="win_rect_changed")
+                return None
+        if frame_sig is not None and entry.get("frame_sig") is not None:
+            if str(entry["frame_sig"]) != str(frame_sig):
+                if count_hit:
+                    self._epoch.record_prefetch_miss(stale=True, reason="frame_sig_changed")
                 return None
         if count_hit:
-            self._epoch.record_prefetch_hit()
+            self._epoch.record_prefetch_hit(reason="hit")
         return dict(entry)
+
+    def has_entry(self) -> bool:
+        with self._lock:
+            return self._entry is not None
 
     def clear(self) -> None:
         with self._lock:
