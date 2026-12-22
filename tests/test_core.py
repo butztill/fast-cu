@@ -1170,7 +1170,7 @@ class TestServerJsonRpc(unittest.TestCase):
 
         rt, _ = self._rt_with_fake_input()
         img = np.zeros((1152, 3968, 3), dtype=np.uint8)
-        rt.capture.get_latest = lambda: types.SimpleNamespace(image=img, seq=1)
+        rt.capture.get_latest = lambda: types.SimpleNamespace(image=img, seq=1, width=3968, height=1152)
         rt.uinput.set_monitor_mapping(3968, 1152, 0, 0, 3968, 1152, 3968, 1152)
 
         seen_roi = {}
@@ -1811,6 +1811,11 @@ class TestServerJsonRpc(unittest.TestCase):
         rt.capture.inject_frame(np.zeros((1152, 3968, 3), dtype=np.uint8))
         with patch("fast_cu.deps.active_window_kwin", return_value=stale):
             self.assertIn("outside the capture", rt._apply_window_relative({"op": "click", "wx": 1, "wy": 1})[1]["error"])
+        inside = {"app_id": "blender", "caption": "x", "x": 503, "y": 81, "w": 913, "h": 1018}
+        with patch("fast_cu.deps.active_window_kwin", return_value=inside):
+            out, err = rt._apply_window_relative({"op": "click", "wx": 10, "wy": 10})
+        self.assertIsNone(err)
+        self.assertEqual((out["x"], out["y"]), (513, 91))
 
     def test_v076_focus_window_allowed_first_in_guarded_batch(self):
         from unittest.mock import patch
@@ -3468,6 +3473,28 @@ class TestPolicy(unittest.TestCase):
         self.assertTrue(self._enter_asks(page, key("ctrl+l"), click("Coupon code")))
         self.assertTrue(self._enter_asks(page, key("ctrl+l"), key("tab")))
         self.assertTrue(self._enter_asks(page, key("ctrl+l"), key("enter")), "one Enter uses it up")
+
+    def test_first_enter_reads_only_the_browser_window_on_two_monitors(self):
+        rt = self._rt(app="firefox")
+        frame = np.zeros((1152, 3968, 3), dtype=np.uint8)
+        frame[81:1099, 503:1416] = 255  # the browser; everything else belongs to other windows
+        rt.capture.inject_frame(frame)
+        win = {"app_id": "firefox", "caption": "Page", "x": 503, "y": 81, "w": 913, "h": 1018}
+
+        def detect(w, h):
+            rt.uinput.set_monitor_mapping(3968, 1152, capture_w=w, capture_h=h)
+            return True
+
+        with patch.object(rt.uinput, "detect_kde_layout", side_effect=detect), \
+             patch("fast_cu.deps.active_window_kwin", return_value=win), \
+             patch("fast_cu.grounding.read_phrases", return_value=["Sign in"]) as read:
+            self.assertIsNone(rt._enter_risk("firefox"))
+            seen = read.call_args.args[0]
+            self.assertEqual(seen.shape, (1018, 913, 3))
+            self.assertTrue((seen == 255).all())
+            rt.uinput._layout_detected = False
+            rt.uinput.set_screen_size(1920, 1080)
+            self.assertEqual(rt._resolve_vlm_roi({}, frame), [503, 81, 913, 1018])
 
     @unittest.skipUnless(shutil.which("tesseract"), "needs tesseract")
     def test_read_phrases_sees_coloured_buttons(self):

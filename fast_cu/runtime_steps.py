@@ -26,6 +26,7 @@ class StepMixin:
         try:
             aw = deps.active_window_kwin()
             if isinstance(aw, dict) and aw.get("app_id"):
+                self._sync_screen_size()
                 wrect = deps.window_rect_in_capture(
                     aw,
                     img.shape[1],
@@ -94,11 +95,14 @@ class StepMixin:
         raw = deps.active_window_kwin() or {}
         raw = raw.get("window") if isinstance(raw.get("window"), dict) else raw
         cap = self.capture.get_latest()
+        ui = self.uinput
+        left, top = int(raw.get("x", 0)) - ui._offset_x, int(raw.get("y", 0)) - ui._offset_y
+        # judge the raw geometry: rect is already clamped to the capture
         if rect and cap is not None and (
-            rect["x"] < -8 or rect["y"] < -8 or rect["x"] + rect["w"] > cap.width + 8 or rect["y"] + rect["h"] > cap.height + 8
+            left < -8 or top < -8 or left + int(raw.get("w", 0)) > ui._logical_w + 8 or top + int(raw.get("h", 0)) > ui._logical_h + 8
         ):
             # KWin reports stale geometry for freshly started windows; clicking relative to it would miss.
-            return step, {"ok": False, "error": f"active window geometry {rect.get('x')},{rect.get('y')} {rect.get('w')}x{rect.get('h')} lies outside the capture; use absolute x/y or wait until the window settles"}
+            return step, {"ok": False, "error": f"active window geometry {raw.get('x')},{raw.get('y')} {raw.get('w')}x{raw.get('h')} lies outside the capture; use absolute x/y or wait until the window settles"}
         if not rect:
             return step, {"ok": False, "error": "window-relative coordinates (wx/wy/wroi) need an active window"}
 
