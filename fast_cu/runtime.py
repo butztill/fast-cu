@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -18,7 +19,7 @@ from .eis_input import EisPointer
 from .fast_start import EpochController, PrefetchManager
 from .icons import IconStore
 from .input_ctrl import UInputController
-from .policy import Denied, Policy
+from .policy import MODIFIERS, Denied, Policy, is_browser, is_enter, key_names
 from .runtime_batch import BatchMixin
 from .runtime_click import ClickMixin
 from .runtime_observe import ObserveMixin
@@ -30,6 +31,11 @@ from .servo import CausalCorrelator
 from .skills import SkillStore
 from .ui_map import UiMapStore
 from .watch import Watchers
+
+_SEARCH_LABEL = r"\W*(?:\w\s)?(?:search|such(?:e|en|begriff)|durchsuchen)\b"
+_FOCUS_SEARCH = [key_names(c) for c in ("ctrl+l", "alt+d", "ctrl+t", "ctrl+k", "ctrl+f")]
+_EDIT_KEYS = [key_names(c) for c in ("ctrl+a", "ctrl+v", "backspace", "delete", "home", "end")]
+_SEARCH_FIELD_TTL_S = 30.0
 
 
 class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, BatchMixin):
@@ -50,6 +56,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         self.policy = Policy.load()
         self.uinput.gate = self._gate
         self._approved = False
+        self._search_field: Optional[tuple[str, float]] = None  # browser app_id, when its address/search field got focus
         self.call_lock = threading.Lock()  # one source of input at a time: a tool call or a watcher
         self.watchers = Watchers(self, lambda: deps.active_window_kwin())
         self.skills = SkillStore()
@@ -119,14 +126,47 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
             return
         risk = None
         if kind == "key":
-            risk = self.policy.key_risk(combo, app)
+            held = {n for n in MODIFIERS if getattr(self.uinput._ecodes, n, None) in self.uinput._held_ui_keys}
+            risk = self.policy.key_risk(combo, app, held) or (self._enter_risk(app) if is_enter(combo) else None)
+            self._track_focus_key(combo, app)
         elif kind == "click" and button == "left":
             if not label and x is not None and y is not None and (cached := self.capture.get_latest()) is not None:
                 # read what is under the pointer ourselves; icon-only buttons stay unrecognised
                 label = str(grounding.ocr_read_text(cached.image, roi=[int(x) - 90, int(y) - 18, 180, 36]).get("text", ""))
             risk = self.policy.text_risk(label)
+        if kind == "click":
+            is_search = button == "left" and is_browser(app) and re.match(_SEARCH_LABEL, label, re.IGNORECASE)
+            self._search_field = (app, time.monotonic()) if is_search else None
         if risk:
             self._confirm(risk, app)
+
+    def _track_focus_key(self, combo: str, app: str) -> None:
+        keys = key_names(combo)
+        if keys in _FOCUS_SEARCH and is_browser(app):
+            self._search_field = (app, time.monotonic())
+        elif keys not in _EDIT_KEYS:
+            self._search_field = None
+
+    def _enter_risk(self, app: str) -> Optional[str]:
+        """Enter in a browser: opening an address or searching is fine, otherwise judge what the page offers."""
+        if not is_browser(app):
+            return None
+        field = self._search_field
+        if field and field[0] == app and time.monotonic() - field[1] < _SEARCH_FIELD_TTL_S:
+            return None
+        aw = deps.active_window_kwin() or {}
+        if isinstance(aw.get("window"), dict):
+            aw = aw["window"]
+        phrases: list[str] = []
+        if (cached := self.capture.get_latest()) is not None:
+            image = cached.image
+            _, r = self._active_app_and_rect({})
+            if r:
+                x, y = max(0, r["x"]), max(0, r["y"])
+                image = image[y:max(y, r["y"] + r["h"]), x:max(x, r["x"] + r["w"])]
+            if image.size:
+                phrases = grounding.read_phrases(np.ascontiguousarray(image))
+        return self.policy.page_risk(phrases, str(aw.get("caption") or ""))
 
     @staticmethod
     def _window_identity() -> Optional[tuple]:

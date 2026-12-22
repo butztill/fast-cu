@@ -577,6 +577,32 @@ def ocr_read_text(
     return {"ok": True, "text": "\n".join(lines), "lines": lines, "count": len(boxes)}
 
 
+def read_phrases(image: np.ndarray) -> list[str]:
+    """Texts that stand on their own (buttons, labels, whole text lines), including text on coloured buttons.
+
+    The normal pass misses text whose polarity is opposite to the page (white on a blue button, black on a
+    yellow one in a dark theme), so a second pass looks for exactly that.
+    """
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    if float(np.mean(gray)) < 115.0:
+        image = cv2.cvtColor(255 - gray, cv2.COLOR_GRAY2RGB)
+    # low min_conf: a dropped "a" would tear a sentence into pieces that look like buttons
+    boxes = list(_run_tesseract_cached(image, lang="auto", min_conf=10.0))
+    seen = [b[1:5] for b in boxes if b[5] >= 45.0 and any(ch.isalnum() for ch in b[0])]
+    boxes += [b for b in _run_tesseract_tophat_cached(image, lang="auto", min_conf=45.0) if not any(_overlaps(b[1:5], s) for s in seen)]
+    lines: list[list[tuple]] = []
+    for b in sorted(boxes, key=lambda b: b[1]):
+        for line in lines:
+            _, px, py, pw, ph, _ = line[-1]
+            size = max(ph, b[4])
+            if abs((py + ph / 2) - (b[2] + b[4] / 2)) < 0.6 * size and b[1] - (px + pw) < 1.1 * size:
+                line.append(b)
+                break
+        else:
+            lines.append([b])
+    return [" ".join(b[0] for b in line) for line in lines]
+
+
 def tesseract_available() -> bool:
     try:
         r = subprocess.run(["tesseract", "--version"], capture_output=True, text=True, timeout=2.0, check=False)

@@ -20,8 +20,9 @@ class TextMixin:
         self._gate("input")  # the EIS typing path does not go through UInputController
         if not self._approved and ("\n" in text or args.get("submit")) and self.policy.confirm:
             app = self._active_app_id()
-            if self.policy.confirm_app(app) and not self.policy.blocked(app):
-                self._confirm(f"type and submit: {text[:200]}", app)
+            risk = "submit" if self.policy.confirm_app(app) else self._enter_risk(app)
+            if risk and not self.policy.blocked(app):
+                self._confirm(f"type and {risk}: {text[:200]}", app)
                 self._approved = True
                 try:
                     return self.type_text(args)

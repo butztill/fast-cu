@@ -7,6 +7,8 @@
 - **Cancel and pause act during a running call**: stdin is read on its own thread, so `cu_cancel`, `cu_pause` and the client's `notifications/cancelled` (Esc) no longer wait for the current call to finish. Calls queued before a stop are not run. One-shot holds, drags and strokes stop on cancel too.
 - **User policy** (`fast_cu/policy.py`): `~/.config/fast-cu/policy.toml` with `allow_apps`, `block_apps` (password managers by default) and `allow_unguarded`. **Breaking:** `require_window: false` is refused unless `allow_unguarded = true`.
 - **Confirmation dialog** for risky input (Enter in terminals, mail and chat; `ctrl+enter`; `shift+delete`; clicks on delete/send/pay text). Needs `zenity`.
+- **Enter in a browser asks when the page looks risky** (order, pay, send, publish, transfer or delete button in view, chat sites, or an unreadable page). Address bar and search fields stay unasked.
+- **Closed confirmation bypass**: `control+enter`, `leftctrl+enter`, `rightctrl+enter`, `leftshift+delete`, and a modifier held with `key_down` are now judged like `ctrl+enter` and `shift+delete`.
 - **Install and self-test**: `pyproject.toml`, `fast-cu` and `fast-cu-doctor` commands.
 - **Breaking: `optimistic` mode no longer clicks**: `click` and `click_text` are blocked, `reversible: true` is ignored (an agent could vouch for itself, and the danger word list missed words such as "Löschung"; the list is gone). Hot-path skills that click need `optimistic: false`.
 - **Closed guard bypasses**: `key` is judged by the same `combo`/`keys`/`key` order that is pressed; `cu_start` applies the guard to the Stage-1 plan too; nested `if_text`/`repeat_until` input steps re-check `require_window` each time.

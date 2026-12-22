@@ -94,9 +94,11 @@ confirm_timeout_s = 60     # no answer means no
 
 A list you set replaces the default list. A file that cannot be parsed or has an unknown key refuses all input.
 
-A `zenity` dialog with "Deny" preselected appears for: Enter (or typing that submits) in a `confirm_apps` app, `ctrl+enter` and `shift+delete` anywhere, and left clicks where the text under the pointer matches the word list. Without `zenity` these actions are refused.
+A `zenity` dialog with "Deny" preselected appears for: Enter (or typing that submits) in a `confirm_apps` app, Enter in a browser when the page looks risky, `ctrl+enter` and `shift+delete` anywhere, and left clicks where the text under the pointer matches the word list. Without `zenity` these actions are refused.
 
-Limits: icon-only buttons are not recognised, nor is Enter in apps outside `confirm_apps` (for example a web form in the browser). Screenshots of blocked apps are not prevented. This governs fast-cu only: an agent that also has a shell can edit the file or send input by other means.
+**Enter in a browser** goes through unasked when the address bar or a search field has just been focused (`ctrl+l`, `ctrl+t`, `ctrl+k`, `ctrl+f`, or a click on a field that reads "Search"). Otherwise fast-cu reads the window and asks if it shows an order, pay, send, publish, transfer or delete button, if the title names a chat site (WhatsApp, Discord, ...), or if nothing can be read, for example because the screen stream is not running. To be asked on every Enter, add the browser to `confirm_apps`.
+
+Limits: icon-only buttons are not recognised, nor are risky buttons scrolled out of view, Space on a focused button, or Enter in other apps outside `confirm_apps`. Screenshots of blocked apps are not prevented. This governs fast-cu only: an agent that also has a shell can edit the file or send input by other means.
 
 ## Environment Variables
 

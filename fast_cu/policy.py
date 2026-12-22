@@ -13,24 +13,39 @@ import subprocess
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
 from .capture import CACHE_DIR
+from .input_ctrl import KEY_ALIASES
 
 # Set while a dialog is open, so a second fast-cu instance cannot click "Allow" for this one.
 CONFIRM_LOCK = CACHE_DIR / "CONFIRM"
 
-_ENTER = {"enter", "return", "kp_enter", "kpenter"}
+_ENTER = {"KEY_ENTER", "KEY_KPENTER"}
+_CTRL = {"KEY_LEFTCTRL", "KEY_RIGHTCTRL"}
+_SHIFT = {"KEY_LEFTSHIFT", "KEY_RIGHTSHIFT"}
+_DELETE = {"KEY_DELETE", "KEY_KPDOT"}  # shift turns the keypad dot into Delete
+MODIFIERS = _CTRL | _SHIFT
+_BROWSERS = [
+    "firefox", "librewolf", "waterfox", "floorp", "zen", "torbrowser", "chrom", "brave", "vivaldi", "opera",
+    "edge", "falkon", "konqueror", "epiphany",
+]
+# Chat sites send on Enter without showing a "Send" text; matched against the window title.
+_WEB_CHAT = r"whatsapp|telegram|discord|slack|messenger|microsoft\s+teams"
 _DEFAULT_BLOCK = ["keepassxc", "keepass", "bitwarden", "1password", "kwalletmanager", "ksshaskpass", "polkit"]
 _DEFAULT_CONFIRM = [
     "konsole", "yakuake", "kitty", "alacritty", "foot", "wezterm", "ghostty", "terminal",
     "thunderbird", "kmail", "discord", "equibop", "vesktop", "telegram", "signal", "slack", "element", "whatsapp",
 ]
-_RISKY_TEXT = (
-    r"delete|remove|erase|trash|send|submit|publish|post|pay|buy|purchase|place\s+order|checkout|transfer|uninstall|"
-    r"l[öo]sch\w*|entfern\w*|send(?:e|en|et)|abschick\w*|ver[öo]ffentlich\w*|bezahl\w*|zahlung\w*|kauf\w*|"
-    r"bestell\w*|[üu]berweis\w*|deinstallier\w*|formatier\w*"
+_RISKY_BUTTON = (
+    r"delete|erase|send|submit|publish|post|pay|buy|purchase(?!\s+order)|place\s+(?:your\s+|the\s+)?order|order\s+now|"
+    r"(?:complete|confirm)\s+(?:your\s+|the\s+)?(?:order|purchase|booking)|book\s+now|transfer|uninstall|"
+    r"l[öo]sch\w*|send(?:e|en|et)|absende\w*|abschick\w*|ver[öo]ffentlich\w*|bezahl\w*|zahlung\w*|kauf\w*|"
+    r"bestell(?:en|ung\s+\w+)|(?:jetzt|verbindlich)\s+buchen|[üu]berweis\w*|deinstallier\w*|formatier\w*"
 )
+# Risky to click, but as text elsewhere on a page (cart, mail folder list) it says nothing about Enter.
+_RISKY_TEXT = _RISKY_BUTTON + r"|remove|trash|checkout|entfern\w*|bestell\w*"
+_BUTTON_MAX_WORDS = 4
 
 
 class Denied(BaseException):
@@ -84,18 +99,44 @@ class Policy:
     def confirm_app(self, app_id: str) -> bool:
         return any(a.lower() in app_id.lower() for a in self.confirm_apps)
 
-    def key_risk(self, combo: str, app_id: str) -> Optional[str]:
-        parts = {p.strip().lower() for p in combo.split("+")}
-        if parts & _ENTER and ("ctrl" in parts or self.confirm_app(app_id)):
-            return f"press {combo}"
-        if "shift" in parts and parts & {"delete", "del"}:
-            return f"press {combo} (permanent delete)"
+    def key_risk(self, combo: str, app_id: str, held: Iterable[str] = ()) -> Optional[str]:
+        """Judge the keys that are really pressed: "control", "leftctrl" and a ctrl held by key_down are all ctrl."""
+        keys = key_names(combo) | set(held)
+        if is_enter(combo) and (keys & _CTRL or self.confirm_app(app_id)):
+            return f"press {combo}" + (" with ctrl held" if keys & _CTRL and not key_names(combo) & _CTRL else "")
+        if keys & _SHIFT and key_names(combo) & _DELETE:
+            return f"press shift+{combo.split('+')[-1].strip()} (permanent delete)"
         return None
 
+    def _search(self, words: str, text: str) -> Optional[re.Match]:
+        words = "|".join([words, *(re.escape(w) for w in self.confirm_words)])
+        return re.search(rf"\b({words})\b", text, re.IGNORECASE)
+
     def text_risk(self, text: str) -> Optional[str]:
-        words = "|".join([_RISKY_TEXT, *(re.escape(w) for w in self.confirm_words)])
-        m = re.search(rf"\b({words})\b", text, re.IGNORECASE)
+        m = self._search(_RISKY_TEXT, text)
         return f"click on '{m.group(0)}'" if m else None
+
+    def page_risk(self, phrases: list[str], caption: str = "") -> Optional[str]:
+        """Why Enter on this web page needs a yes. Enter fires a form's default button, so look for risky ones."""
+        if m := re.search(rf"\b({_WEB_CHAT})\b", caption, re.IGNORECASE):
+            return f"press Enter in a chat ({m.group(0)})"
+        if not phrases:
+            return "press Enter on a page that could not be read"
+        # a button is a few words standing alone; running text and headlines that mention "delete" are longer
+        hit = next((p for p in phrases if len(re.findall(r"\w+", p)) <= _BUTTON_MAX_WORDS and self._search(_RISKY_BUTTON, p)), None)
+        return f"press Enter on a page with '{hit}'" if hit else None
+
+
+def key_names(combo: str) -> set[str]:
+    return {KEY_ALIASES.get(p, f"KEY_{p.upper()}") for p in (q.strip().lower() for q in combo.split("+")) if p}
+
+
+def is_enter(combo: str) -> bool:
+    return bool(key_names(combo) & _ENTER)
+
+
+def is_browser(app_id: str) -> bool:
+    return any(b in app_id.lower() for b in _BROWSERS)
 
 
 def ask_user(message: str, timeout_s: int) -> bool:
