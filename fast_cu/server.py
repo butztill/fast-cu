@@ -47,6 +47,7 @@ from .input_ctrl import NUMPAD_CHAR_MAP, UInputController
 from .timing import PROFILES, timing_for
 from .kwin_bridge import active_window_kwin, cursor_pos_kwin, find_window_kwin, focus_window_kwin, list_windows_kwin, wait_cursor_pos_update, window_rect_in_capture
 from .local_vlm import check_with_local_vlm, compare_with_local_vlm, ground_with_local_vlm, query_local_vlm, vlm_status
+from .policy import CONFIRM_LOCK, Denied, Policy, ask_user, confirm_pending_elsewhere
 from .safety import SafetyGuard
 from .schema import PROTOCOL_VERSION, TOOLS, _AGENT_HIDDEN, _BATCH_COVERED, _GUARDED_TOOLS, _READ_ONLY_OPS
 from .servo import CausalCorrelator, servo_drag, servo_hold_until, servo_scroll_to
@@ -146,6 +147,9 @@ class FastCuRuntime:
         self.uinput._get_cursor_seq = kwin_bridge.cursor_seq
         self.eis = EisPointer()
         self.uinput.set_eis_backend(self.eis)
+        self.policy = Policy.load()
+        self.uinput.gate = self._gate
+        self._approved = False
         self.skills = SkillStore()
         self.icons = IconStore()
         self.ui_map = UiMapStore()
@@ -195,6 +199,71 @@ class FastCuRuntime:
             os.replace(tmp, p)
         except Exception:
             pass
+
+    def _active_app_id(self) -> str:
+        aw = active_window_kwin() or {}
+        if isinstance(aw.get("window"), dict):
+            aw = aw["window"]
+        return str(aw.get("app_id") or "")
+
+    def _gate(self, kind: str, x: Optional[int] = None, y: Optional[int] = None, combo: str = "", button: str = "left", label: str = "") -> None:
+        """Every input passes here; raises Denied. Settings come from the user's policy file, never from tool arguments."""
+        app = self._active_app_id()
+        if why := self.policy.blocked(app):
+            raise Denied(why)
+        if confirm_pending_elsewhere():
+            raise Denied("a confirmation dialog of another fast-cu instance is open")
+        if not self.policy.confirm or self._approved:
+            return
+        risk = None
+        if kind == "key":
+            risk = self.policy.key_risk(combo, app)
+        elif kind == "click" and button == "left":
+            if not label and x is not None and y is not None and (cached := self.capture.get_latest()) is not None:
+                # read what is under the pointer ourselves; icon-only buttons stay unrecognised
+                label = str(grounding.ocr_read_text(cached.image, roi=[int(x) - 90, int(y) - 18, 180, 36]).get("text", ""))
+            risk = self.policy.text_risk(label)
+        if risk:
+            self._confirm(risk, app)
+
+    @staticmethod
+    def _window_identity() -> Optional[tuple]:
+        """The exact active window: several windows share an app_id (three terminals), so app_id alone is not enough."""
+        w = next((w for w in list_windows_kwin() if w.get("active")), None) or active_window_kwin()
+        if isinstance(w, dict) and isinstance(w.get("window"), dict):
+            w = w["window"]
+        return tuple(w.get(k) for k in ("app_id", "pid", "caption", "x", "y", "w", "h")) if w else None
+
+    @staticmethod
+    def _same_window(a: Optional[tuple], b: Optional[tuple]) -> bool:
+        if not a or not b:
+            return a == b
+        # shortcut: geometry may jitter by a pixel under fractional scaling; a KWin window id would be exact
+        return a[:3] == b[:3] and all(abs((p or 0) - (q or 0)) <= 4 for p, q in zip(a[3:], b[3:]))
+
+    def _confirm(self, action: str, app: str) -> None:
+        before = self._window_identity()
+        self.uinput.release_all()
+        busy, self._busy = self._busy, False  # the user moving the mouse to the dialog is not a takeover
+        self.safety.write_status("confirm", action, busy=False)
+        try:
+            CONFIRM_LOCK.parent.mkdir(parents=True, exist_ok=True)
+            CONFIRM_LOCK.write_text(str(os.getpid()))
+            allowed = ask_user(f"The agent wants to {action} in '{app or 'unknown window'}'.", self.policy.confirm_timeout_s)
+        finally:
+            CONFIRM_LOCK.unlink(missing_ok=True)
+            self._busy = busy
+            self.safety.write_status("confirm", action, busy=busy)
+        if not allowed:
+            raise Denied(f"the user did not allow to {action} (denied, timed out, or zenity is missing). Do not retry; ask the user.")
+        after = self._window_identity()
+        if before and before[2] and not self._same_window(before, after):
+            focus_window_kwin(str(before[2]), force=True)  # by caption: raising by app_id could pick a sibling window
+            after = self._window_identity()
+        if not self._same_window(before, after):
+            raise Denied(f"the '{app}' window that was asked about is no longer the active one; nothing was sent")
+        if self.safety.check() is not None:
+            raise Denied("paused while waiting for confirmation")
 
     def _active_app_and_rect(self, step: dict) -> tuple[str, Optional[dict]]:
         aw = active_window_kwin() or {}
@@ -282,6 +351,7 @@ class FastCuRuntime:
             "paused": self.safety.is_paused(),
             "pause_file": str(self.safety.pause_file),
             "background_routes": ["atspi", "dbus"],
+            "policy": {"file": self.policy.path or "defaults", "error": self.policy.error, "confirm": self.policy.confirm},
             "pipewire": self.capture.status(),
             "uinput": self.uinput.status(),
             "eis": self.eis.status(),
@@ -427,6 +497,16 @@ class FastCuRuntime:
 
     def type_text(self, args: dict) -> dict:
         text = str(args.get("text", "")).replace("\r\n", "\n").replace("\r", "\n")
+        self._gate("input")  # the EIS typing path does not go through UInputController
+        if not self._approved and ("\n" in text or args.get("submit")) and self.policy.confirm:
+            app = self._active_app_id()
+            if self.policy.confirm_app(app) and not self.policy.blocked(app):
+                self._confirm(f"type and submit: {text[:200]}", app)
+                self._approved = True
+                try:
+                    return self.type_text(args)
+                finally:
+                    self._approved = False
         if ("\t" in text or "\n" in text) and str(args.get("method", "auto")).lower() not in ("paste", "clipboard"):
             # The clipboard would turn Tab into a space; send them as real key presses instead.
             res: dict = {"ok": True}
@@ -598,6 +678,7 @@ class FastCuRuntime:
             hits = self.atspi.find_semantic(text=query, nodes=nodes) if nodes else []
             if hits:
                 node = hits[0]
+                self._gate("click", label=str(node.name or ""))
                 act = self.atspi.invoke_action(node)
                 if act.get("ok"):
                     return {"ok": True, "matched": node.name, "role": node.role, **act}
@@ -670,6 +751,7 @@ class FastCuRuntime:
             hits = self.atspi.find_semantic(text=text, nodes=nodes) if nodes else []
             if hits:
                 node = hits[0]
+                self._gate("click", label=str(node.name or ""))
                 act = self.atspi.invoke_action(node)
                 if act.get("ok"):
                     return {"ok": True, "source": "atspi_action", "matched": node.name, "role": node.role, **act}
@@ -809,6 +891,7 @@ class FastCuRuntime:
         return None
 
     def servo_drag(self, **kwargs: Any) -> dict:
+        self._gate("input")  # servo_drag writes to the device directly
         app_id, _ = self._active_app_and_rect({})
         eff_epoch = self._active_epoch
         res = servo_drag(
@@ -893,6 +976,7 @@ class FastCuRuntime:
             node = self.atspi.get_by_index(int(args["element_index"]))
             if node is None:
                 return {"ok": False, "error": f"element_index {args['element_index']} not found"}, None
+            self._gate("click", label=str(node.name or ""))
             act = self.atspi.invoke_action(node)
             if act.get("ok"):
                 res = {"ok": True, "element": node.name, **act}
@@ -1484,10 +1568,14 @@ class FastCuRuntime:
             return None
         if name == "cu_start" and not bool(args.get("run_skill", True)) and not bool(args.get("plan", False)):
             return None
+        if self.policy.error:
+            return {"ok": False, "denied": True, "error": self.policy.blocked("")}
         rw = args.get("require_window")
         if rw is True:
             return {"ok": False, "error": 'require_window must be a window name (e.g. "blender") or false with unguarded_reason, not true'}
         if rw is False:
+            if not self.policy.allow_unguarded:
+                return {"ok": False, "denied": True, "error": "require_window:false is disabled by policy (allow_unguarded)"}
             if str(args.get("unguarded_reason", "")).strip():
                 return None
             return {"ok": False, "error": 'require_window:false needs a non-empty "unguarded_reason" explaining why input may go to any window'}
@@ -1511,6 +1599,13 @@ class FastCuRuntime:
         return None
 
     def handle_tool(self, name: str, args: dict) -> tuple[dict, Optional[dict]]:
+        try:
+            return self._handle_tool(name, args)
+        except Denied as exc:
+            self.uinput.release_all()
+            return {"ok": False, "denied": True, "error": str(exc)}, None
+
+    def _handle_tool(self, name: str, args: dict) -> tuple[dict, Optional[dict]]:
         guard_err = self._window_guard(name, args)
         if guard_err is not None:
             return guard_err, None
