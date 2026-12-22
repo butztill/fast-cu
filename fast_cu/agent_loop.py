@@ -575,6 +575,7 @@ def run_local_plan(
     goal: str,
     require_window: str = "",
     execute: bool = True,
+    optimistic: bool = False,
     include_image: bool = True,
     roi: Optional[list[int]] = None,
     max_side: int = 896,
@@ -685,7 +686,7 @@ def run_local_plan(
         else:
             batch_args["require_window"] = False
             batch_args["unguarded_reason"] = "cu_plan"
-        exec_res, _ = rt.handle_tool("cu_batch", batch_args)
+        exec_res, _ = rt.handle_tool("cu_batch", {**batch_args, "optimistic": optimistic})
         out["executed"] = True
         out["ok"] = bool(exec_res.get("ok"))
         out["batch"] = exec_res

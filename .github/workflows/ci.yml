@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # No KDE, PipeWire, gi, uinput or libfast_cu_eis.so: tests fake or skip those.
+      - run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-eng tesseract-ocr-deu fonts-dejavu-core
+      - run: pip install numpy opencv-python-headless pillow evdev orjson pytest
+      - run: python -m pytest -q

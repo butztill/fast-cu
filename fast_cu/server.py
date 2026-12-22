@@ -1430,6 +1430,8 @@ class FastCuRuntime:
                         "active": aw,
                         "error": f"window guard aborted: expected '{req_win}', active is '{(aw or {}).get('app_id')}' ({(aw or {}).get('caption')})",
                     }
+            # one check covers one input step: nested branch/loop steps re-check, the previous one may have moved focus
+            self._batch_guard_checked = False
             _pre = self.capture.get_latest()
             if _pre is not None:
                 self._prev_action_frame = _pre
@@ -1975,6 +1977,7 @@ class FastCuRuntime:
                         goal=str(args["goal"]),
                         require_window=req_win,
                         execute=True,
+                        optimistic=bool(args.get("optimistic", True)),
                         profile=str(args.get("profile", "fast")),
                         epoch=my_epoch,
                     )

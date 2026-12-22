@@ -6,16 +6,11 @@ import sys
 import time
 
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fast_cu.input_ctrl import UInputController
 
-# Total KDE dual-monitor virtual desktop bounds (Monitor 1: 0..1920, Monitor 2: 1920..3968)
-DESKTOP_W = 3968
-DESKTOP_H = 1152
-
-# KolourPaint canvas center (window x=2440..3446, y=49..1059 -> canvas ~2540..3420, 185..915)
-CX = 2970
-CY = 545
+# Canvas centre in desktop pixels, set from the command line (see main)
+CX = CY = 0
 S = 1.0  # scale factor
 
 
@@ -193,7 +188,11 @@ def build_anthro_fox_strokes():
 
 
 def main():
-    ui = UInputController(DESKTOP_W, DESKTOP_H)
+    global CX, CY
+    if len(sys.argv) != 5:
+        sys.exit("usage: draw_fox.py DESKTOP_W DESKTOP_H CANVAS_CENTER_X CANVAS_CENTER_Y")
+    desktop_w, desktop_h, CX, CY = map(int, sys.argv[1:])
+    ui = UInputController(desktop_w, desktop_h)
     strokes = build_anthro_fox_strokes()
     t0 = time.monotonic()
     total_pts = 0

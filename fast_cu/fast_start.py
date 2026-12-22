@@ -5,8 +5,8 @@ Provides four building blocks while keeping all existing safety guards intact:
    input or Esc, preventing stale batches/goals/plans/servos from clicking.
 2. PrefetchManager: strictly read-only speculative pre-grounding (active window,
    AT-SPI snapshot, OCR label cache) tagged with the epoch it ran for.
-3. Optimistic execution guard: allowlists strictly reversible actions and hard-blocks
-   destructive/irreversible actions (delete, overwrite, send, confirm, pay, etc.).
+3. Optimistic execution guard: allowlists read-only ops, scrolling, pointer moves,
+   focus changes and navigation keys. Blocks everything else, including all clicks.
 4. Telemetry snapshot: prefetch_hit/miss, epoch_aborted_batches, interruption_misclicks,
    and optimistic allow/block counters.
 """
@@ -117,35 +117,13 @@ _OPTIMISTIC_BLOCKED_OPS: frozenset[str] = frozenset(
         "command_palette",
         "key_down",
         "key_up",
+        # no click is allowed: the guard cannot verify what is under the pointer
+        "click",
+        "click_text",
         "save_icon",
         "remember_ui",
     }
 )
-
-# DE + EN keywords that hard-block optimistic execution even if marked reversible.
-_DANGEROUS_TEXT_RE = re.compile(
-    r"\b("
-    r"delete|del|remove|erase|clear|purge|trash|unlink|drop|truncate|wipe|format|rm|discard|revoke|terminate|deactivate|archive|"
-    r"l[öo]sch(?:en|t)?|entfern(?:en|t)?|leeren|papierkorb|vernichten|verwerf(?:en|t)?|widerruf(?:en|t)?|k[üu]ndig(?:en|t)?|deaktivier(?:en|t)?|archivier(?:en|t)?|"
-    r"overwrite|replace|save|save\s+as|[üu]berschreib(?:en|t)?|ersetz(?:en|t)?|speichern|"
-    r"send|submit|post|publish|reply|forward|share|tweet|comment|"
-    r"senden|abschicken|einreichen|ver[öo]ffentlichen|antworten|weiterleiten|teilen|"
-    r"confirm|accept|approve|authorize|apply|commit|execute|run|ok|yes|ja|"
-    r"best[äa]tig(?:en|t)?|akzeptier(?:en|t)?|genehmig(?:en|t)?|[üu]bernehmen|ausf[üu]hren|"
-    r"pay|buy|purchase|checkout|order|subscribe|transfer|withdraw|donate|"
-    r"zahl(?:en|ung)?|bezahl(?:en|t)?|kauf(?:en|t)?|bestell(?:en|t)?|abonniere?n?|[üu]berweis(?:en|ung)?|"
-    r"reset|factory|uninstall|close|quit|exit|kill|reboot|shutdown|poweroff|logout|sign\s+out|"
-    r"zur[üu]cksetzen|deinstallier(?:en|t)?|schlie[ßs](?:en|t)?|beenden|neustart|herunterfahren|abmelden"
-    r")\b",
-    re.IGNORECASE,
-)
-
-# Dangerous key combos always blocked in optimistic mode.
-_DANGEROUS_KEY_RE = re.compile(
-    r"(^|[+\s])(delete|del|backspace|enter|return|kp_enter|space|y|j)($|[+\s])|ctrl\+s|ctrl\+w|ctrl\+q|ctrl\+d|alt\+f4|shift\+delete",
-    re.IGNORECASE,
-)
-
 
 def _normalize_combo(combo: str) -> str:
     parts = [p.strip().lower() for p in str(combo or "").split("+") if p.strip()]
@@ -156,7 +134,7 @@ def is_optimistic_safe(step: Any) -> tuple[bool, str]:
     """Check whether a single step (incl. nested branches) is safe for optimistic execution.
 
     Returns (allowed, reason). Only reversible actions pass; anything destructive,
-    ambiguous, or matching DE/EN danger keywords is hard-blocked.
+    or ambiguous is blocked; there is no self-declared override.
     """
     if not isinstance(step, dict):
         return False, "invalid step definition"
@@ -198,29 +176,15 @@ def is_optimistic_safe(step: Any) -> tuple[bool, str]:
     if op in _OPTIMISTIC_SAFE_OPS:
         return True, f"read-only '{op}'"
 
-    # Check text fields for dangerous DE/EN keywords on interactive/reversible ops.
-    for field in ("text", "label", "query", "target", "value"):
-        val = step.get(field)
-        if val is not None and _DANGEROUS_TEXT_RE.search(str(val)):
-            return False, f"dangerous keyword in {field}='{str(val)[:40]}'"
-
     if op in _OPTIMISTIC_REVERSIBLE_OPS:
         return True, f"reversible '{op}'"
 
     if op in {"key", "key_hold"}:
-        combo = _normalize_combo(str(step.get("combo") or step.get("key") or ""))
-        if not combo:
-            return False, "missing key combo"
-        if _DANGEROUS_KEY_RE.search(combo):
-            return False, f"dangerous key combo '{combo}' blocked in optimistic mode"
+        # same alias order as FastCuRuntime._combo_of: the guard must judge the combo that will be pressed
+        combo = _normalize_combo(str(step.get("combo") or step.get("keys") or step.get("key") or ""))
         if combo in _OPTIMISTIC_SAFE_KEYS:
             return True, f"reversible navigation key '{combo}'"
         return False, f"key combo '{combo}' is not in optimistic allowlist"
-
-    if op in {"click", "click_text"}:
-        if bool(step.get("reversible", False)):
-            return True, f"explicitly reversible '{op}'"
-        return False, f"op '{op}' requires explicit reversible=true (and safe target) in optimistic mode"
 
     return False, f"op '{op}' is not allowlisted for optimistic execution"
 
