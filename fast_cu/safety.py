@@ -176,6 +176,44 @@ class SafetyGuard:
         except Exception:
             return {"paused": self.is_paused(), "action": "idle", "detail": "", "busy": False, "ts": 0}
 
+    # Running rules (cu_watch): each server lists its own, so the overlay can show them and stop them all.
+
+    def _rules_file(self, suffix: str) -> Path:
+        return self._status_file.with_name(f"{self._status_file.stem}-rules-{suffix}")
+
+    def write_rules(self, names: list[str]) -> None:
+        try:
+            f = self._rules_file(f"{os.getpid()}.json")
+            if names:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(json.dumps(names, ensure_ascii=False), encoding="utf-8")
+            else:
+                f.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def running_rules(self) -> list[str]:
+        """Rules of every live fast-cu server."""
+        names: list[str] = []
+        for f in self._status_file.parent.glob(f"{self._status_file.stem}-rules-*.json"):
+            try:
+                os.kill(int(f.stem.rsplit("-", 1)[-1]), 0)
+                names += [str(n) for n in json.loads(f.read_text(encoding="utf-8"))]
+            except (ProcessLookupError, ValueError):
+                f.unlink(missing_ok=True)  # left behind by a killed server, or damaged
+            except OSError:
+                continue
+        return names
+
+    def stop_rules(self) -> None:
+        self._rules_file("stop").touch()
+
+    def rules_stopped_at(self) -> float:
+        try:
+            return self._rules_file("stop").stat().st_mtime
+        except OSError:
+            return 0.0
+
     def pause(self, reason: str = "paused by user") -> dict:
         self._pause_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._pause_file.with_name(f"{self._pause_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")

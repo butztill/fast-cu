@@ -87,6 +87,15 @@ class CachedFrame:
             raise ValueError("CachedFrame has neither image nor raw buffer")
         return _raw_to_rgb(np.ascontiguousarray(raw[y0:y1, x0:x1]), self.raw_format)
 
+    def native_crop(self, roi: Optional[list[int]] = None) -> np.ndarray:
+        """View of the [x, y, w, h] ROI in whatever format the frame is stored: only good for comparing with its like."""
+        raw = self._raw
+        src = raw if raw is not None else self.image
+        if not roi or len(roi) != 4:
+            return src
+        x, y, w, h = (max(0, int(v)) for v in roi)
+        return src[y : y + h, x : x + w]
+
     def proxy_gray(self, roi: Optional[list[int] | tuple[int, int, int, int]] = None, stride: int = 4) -> np.ndarray:
         """Fast strided grayscale proxy without full-frame BGRx->RGB conversion (for 144 Hz servo/flow)."""
         s = max(1, int(stride))

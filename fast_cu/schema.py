@@ -408,18 +408,18 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "cu_watch",
-        "description": "Watchers run locally between tool calls: when `when` comes true in require_window, `then` runs as a guarded cu_batch. To react yourself, call action:wait in a loop: it returns as soon as a watcher reports (other calls queue meanwhile). Otherwise results arrive as watch_events on your next tool result. cu_cancel/cu_pause remove all watchers.",
+        "description": "Watchers run locally between tool calls: when `when` comes true in require_window, `then` runs as a guarded cu_batch. To react yourself, call action:wait in a loop: it returns as soon as a watcher reports (other calls queue meanwhile). Otherwise results arrive as watch_events on your next tool result. Without `then` a watcher only reports and also works while the user is in another window, as long as the watched part is visible on screen (list/wait show its `state`, e.g. covered or minimized); with `then` it acts only while its window is active. cu_cancel/cu_pause remove all watchers, and the user can stop them too (event stopped_by_user: do not add them again unasked).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["add", "wait", "remove", "list"], "default": "add"},
                 "name": {"type": "string"},
                 "require_window": {"type": "string"},
-                "when": {"type": "object", "description": "one or more of text, gone, vlm, changed, color, window (all must hold); optional roi, min_score (default 0.65: letters may differ, numbers must match exactly)"},
+                "when": {"type": "object", "description": "one or more of text, gone, vlm, changed, color, window (all must hold); optional roi/wroi (for `changed` leave out the title bar, it changes when the window is activated), min_score (default 0.65: letters may differ, numbers must match exactly)"},
                 "then": {"type": "array", "items": {"type": "object"}, "description": "cu_batch steps; empty = only report"},
                 "timeout_s": {"type": "number", "default": 25, "description": "wait only, max 300; keep it below your client's tool timeout"},
-                "ttl_s": {"type": "number", "default": 60},
-                "max_fires": {"type": "integer", "default": 1},
+                "ttl_s": {"type": "number", "default": 60, "description": "seconds; 0 = until removed or the server ends"},
+                "max_fires": {"type": "integer", "default": 1, "description": "with `then` at most 10; without, 0 = no limit"},
             },
         },
     },

@@ -154,6 +154,14 @@ class FastCuLayerOverlay(Gtk.Window):
         self._toggle_btn.connect("clicked", self._on_toggle)
         pill.pack_start(self._toggle_btn, False, False, 0)
 
+        self._rules_btn = Gtk.Button(label="")
+        self._rules_btn.set_name("toggle-btn")
+        self._rules_btn.set_can_focus(False)
+        self._rules_btn.set_no_show_all(True)  # only visible while rules run
+        self._rules_btn.connect("clicked", self._on_stop_rules)
+        self._rules_ts = 0.0
+        pill.pack_start(self._rules_btn, False, False, 0)
+
         close_btn = Gtk.Button(label="×")
         close_btn.set_name("close-btn")
         close_btn.set_can_focus(False)
@@ -203,6 +211,20 @@ class FastCuLayerOverlay(Gtk.Window):
             self._guard.pause("paused via overlay")
         self._refresh()
 
+    def _on_stop_rules(self, _btn) -> None:
+        self._guard.stop_rules()
+        self._rules_btn.hide()
+        self._rules_ts = time.monotonic()  # give the servers a moment to drop them
+
+    def _refresh_rules(self) -> None:
+        if time.monotonic() - self._rules_ts < 1.0:
+            return
+        self._rules_ts = time.monotonic()
+        names = self._guard.running_rules()
+        self._rules_btn.set_label("1 Regel stoppen" if len(names) == 1 else f"{len(names)} Regeln stoppen")
+        self._rules_btn.set_tooltip_text("\n".join(names))
+        self._rules_btn.set_visible(bool(names))
+
     def _on_press(self, _widget, event) -> bool:
         if event.button == 1 and self._use_layer:
             self._dragging = True
@@ -230,6 +252,7 @@ class FastCuLayerOverlay(Gtk.Window):
         return False
 
     def _refresh(self) -> bool:
+        self._refresh_rules()
         st = self._guard.read_status()
         paused = bool(st.get("paused"))
         busy = bool(st.get("busy"))
