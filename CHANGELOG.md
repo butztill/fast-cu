@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.7.0 — Waiting for screen events, fresh screen reads, exact numbers and drags
 
 - **`cu_watch` `action: "wait"`**: blocks until a watcher reports something, so an agent can react to the screen in any MCP client, without polling or a client-specific push feature. Events carry `ago_s`.
 - **Outdated text after small changes**: a change made of thin strokes only (for example `118` to `119` in 11-16 px text) counted as "nothing changed". `read_text`, `expect: {text}` and watchers then kept returning the old text until something larger changed there, `cu_observe` reported no change, and the local VLM could be sent the previous picture. These comparisons are exact now.
