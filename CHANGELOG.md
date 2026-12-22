@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Breaking: `optimistic` mode no longer clicks**: `click` and `click_text` are blocked, `reversible: true` is ignored (an agent could vouch for itself, and the danger word list missed words such as "Löschung"; the list is gone). Hot-path skills that click need `optimistic: false`.
+- **Closed guard bypasses**: `key` is judged by the same `combo`/`keys`/`key` order that is pressed; `cu_start` applies the guard to the Stage-1 plan too; nested `if_text`/`repeat_until` input steps re-check `require_window` each time.
+- **Fox scripts** moved to `examples/`; `draw_fox.py` takes desktop size and canvas centre as arguments.
+- **Tests**: the EIS shim test is skipped when `libfast_cu_eis.so` is not built; two tests no longer read the real desktop.
+
 ## 1.5.1 — Hardening (`repeat` substitution, `frame_sig` prefetch, takeover `SIGUSR1` epoch cancel)
 
 - **Closed `repeat` `$var` bypass in `optimistic` mode (`fast_cu/fast_start.py`)**: `check_batch_optimistic()` now runs `expand_repeat(steps)` before validating steps and expanded `_DANGEROUS_TEXT_RE` with indirect DE/EN destructive terms (`verwerfen`/`discard`, `widerrufen`/`revoke`, `kündigen`, `deaktivieren`, `archivieren`, `sign out`, etc.).

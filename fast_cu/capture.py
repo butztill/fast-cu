@@ -10,6 +10,7 @@ Design goals:
 
 from __future__ import annotations
 
+import atexit
 import os
 import threading
 import time
@@ -508,6 +509,8 @@ class PipeWireFrameCache:
                     self._starting = False
 
         try:
+            # An appsink callback still running during interpreter shutdown segfaults.
+            atexit.register(self.stop)
             self._thread = threading.Thread(target=_worker, name="fast-cu-pipewire", daemon=True)
             self._thread.start()
             ready.wait(timeout=timeout_s)
@@ -520,6 +523,7 @@ class PipeWireFrameCache:
                 self._starting = False
 
     def stop(self) -> None:
+        atexit.unregister(self.stop)
         if self._pipeline is not None:
             try:
                 import gi

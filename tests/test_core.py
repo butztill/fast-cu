@@ -30,22 +30,36 @@ _TMP_FILES: list[Path] = []
 
 
 def setUpModule():
-    """Tests must never reach the real desktop: no /dev/uinput (so no real key or mouse events), no real window raising."""
+    """Tests must never reach the real desktop: no /dev/uinput (so no real key or mouse events), no real window raising,
+    no screen capture, EIS, AT-SPI, KWin/Klipper D-Bus or writes to the overlay's state files."""
     import os
+    import shutil
     from unittest.mock import patch
 
     real_access = os.access
+    real_which = shutil.which
     tmp_pause = Path(tempfile.gettempdir()) / f"fast_cu_test_pause_{os.getpid()}"
     tmp_status = Path(tempfile.gettempdir()) / f"fast_cu_test_status_{os.getpid()}"
     for f in (tmp_pause, tmp_status):
         f.unlink(missing_ok=True)
-    _TMP_FILES.extend([tmp_pause, tmp_status])
+    tmp_highlight = Path(tempfile.gettempdir()) / f"fast_cu_test_highlight_{os.getpid()}"
+    _TMP_FILES.extend([tmp_pause, tmp_status, tmp_highlight])
     _ACCESS_PATCHES.extend([
         patch("os.access", side_effect=lambda p, m, *a, **k: False if str(p) == "/dev/uinput" else real_access(p, m, *a, **k)),
         patch("fast_cu.server.focus_window_kwin", return_value={}),
         patch("fast_cu.kwin_bridge.focus_window_kwin", return_value={}),
         patch("fast_cu.safety.PAUSE_FILE", tmp_pause),
         patch("fast_cu.safety.STATUS_FILE", tmp_status),
+        patch("fast_cu.capture.PipeWireFrameCache.start", return_value=False),
+        patch("fast_cu.eis_input.EisPointer.start", return_value=False),
+        patch("fast_cu.atspi_tree.AtSpiCache._ensure_atspi", return_value=None),
+        patch("fast_cu.kwin_bridge._get_bus_and_iface", side_effect=RuntimeError("no D-Bus in tests")),
+        patch("fast_cu.kwin_bridge._qdbus_bin", return_value=None),
+        patch("fast_cu.hybrid._get_klipper_bus", side_effect=RuntimeError("no D-Bus in tests")),
+        patch("fast_cu.hybrid._qdbus_bin", return_value=None),
+        patch("fast_cu.server.FastCuRuntime._emit_cursor_event"),
+        patch("shutil.which", side_effect=lambda c, *a, **k: None if c == "kscreen-doctor" else real_which(c, *a, **k)),
+        patch("fast_cu.fast_start.HIGHLIGHT_FILE", tmp_highlight),
     ])
     from evdev import ecodes
 
@@ -1016,7 +1030,7 @@ class TestServerJsonRpc(unittest.TestCase):
         rt.click_text = fake_click_text
         img = np.zeros((100, 120, 3), dtype=np.uint8)
         img[20:30, 40:55] = [255, 128, 0]  # #ff8000 patch
-        rt.capture.get_latest = lambda: types.SimpleNamespace(image=img, seq=1)
+        rt.capture.get_latest = lambda: types.SimpleNamespace(image=img, width=120, height=100, seq=1)
 
         with patch("fast_cu.server.time.sleep"), \
              patch("fast_cu.server.grounding.ocr_read_text", return_value={"ok": True, "text": "1600"}):
@@ -2197,6 +2211,7 @@ class TestServerJsonRpc(unittest.TestCase):
         mc_win = {"app_id": "com.mojang.minecraft", "x": 1920, "y": 0, "w": 2048, "h": 1108}
         with patch("fast_cu.server.active_window_kwin", return_value=mc_win), \
              patch("fast_cu.server.cursor_pos_kwin", return_value=(400, 1090)), \
+             patch("fast_cu.server.wait_cursor_pos_update", return_value=None), \
              patch.object(rt2.uinput, "rel_button", return_value={"ok": True}) as mock_rb:
             out_out, _ = rt2.click({"button": "right", "require_window": "minecraft"})
             self.assertFalse(out_out["ok"])
@@ -2277,9 +2292,6 @@ class TestServerJsonRpc(unittest.TestCase):
         self.assertIsNone(rfr._image)
 
         # 9) EIS backend shim loads and move_to/move_and_click dispatch to eis_abs when ready
-        from fast_cu.eis_input import EisPointer
-        ep = EisPointer()
-        self.assertTrue(ep.available)  # libfast_cu_eis.so built
         calls = []
 
         class _FakeEis:
@@ -2375,6 +2387,27 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         dx, _dy, mag = estimate_flow_vector(base, shifted)
         self.assertGreater(dx, 2.0)
         self.assertGreater(mag, 2.0)
+
+    def test_eis_shim_loads(self):
+        from fast_cu import eis_input
+        if not eis_input._SHIM_PATH.exists():
+            self.skipTest("optional libfast_cu_eis.so not built")
+        self.assertTrue(eis_input.EisPointer().available)
+
+    def test_nested_steps_recheck_window_guard(self):
+        from fast_cu import server
+        rt = server.FastCuRuntime()
+        rt.safety.check = lambda: None
+        rt.capture.get_latest = lambda: None
+        rt.uinput.press_combo = lambda *a, **k: {"ok": True}
+        rt.uinput.hold_keys = lambda *a, **k: {"ok": True}
+        checks = []
+        rt._active_matches = lambda w, refocus=True: (checks.append(w) or True, {})
+        rt._batch_require_window = "blender"
+        rt._batch_guard_checked = True  # the batch loop checked the outer step
+        rt.execute_step({"op": "key", "combo": "tab"})
+        rt.execute_step({"op": "key", "combo": "tab"})
+        self.assertEqual(checks, ["blender"])
 
     def test_release_all_releases_eis_keys(self):
         from fast_cu.input_ctrl import UInputController
@@ -2949,7 +2982,6 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             {"op": "key", "combo": "ctrl+tab"},
             {"op": "key", "combo": "ctrl+f"},
             {"op": "read_text"},
-            {"op": "click_text", "text": "Properties", "reversible": True},
         ]:
             ok, why = is_optimistic_safe(safe_step)
             self.assertTrue(ok, f"expected safe for {safe_step}, got: {why}")
@@ -2970,7 +3002,10 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             {"op": "click_text", "text": "Bestätigen", "reversible": True},
             {"op": "click_text", "text": "Bezahlen", "reversible": True},
             {"op": "click_text", "text": "Überschreiben", "reversible": True},
-            {"op": "click_text", "text": "Tab 2"},  # missing reversible=True
+            {"op": "click_text", "text": "Konto Löschung", "reversible": True},
+            {"op": "click", "x": 10, "y": 10, "reversible": True},
+            {"op": "key", "key": "tab", "keys": "ctrl+w"},  # alias: "keys" is what gets pressed
+            {"op": "if_text", "text": "x", "then": [{"op": "click", "x": 1, "y": 1}]},
         ]:
             ok, why = is_optimistic_safe(bad_step)
             self.assertFalse(ok, f"expected BLOCKED for {bad_step}, got allowed: {why}")
@@ -3051,7 +3086,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         ok, bad_idx, why = check_batch_optimistic(nested_bad)
         self.assertFalse(ok)
         self.assertEqual(bad_idx, 0)
-        self.assertIn("verwerfen", why.lower())
+        self.assertIn("click_text", why)
 
         nested_bad_close = [
             {
@@ -3062,7 +3097,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         ]
         ok2, _, why2 = check_batch_optimistic(nested_bad_close)
         self.assertFalse(ok2)
-        self.assertIn("schließen", why2.lower())
+        self.assertIn("click_text", why2)
 
         tmp_dir = Path(tempfile.mkdtemp(prefix="fast-cu-audit-"))
         try:
