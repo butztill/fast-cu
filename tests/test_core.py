@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import shutil
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import cv2
 import numpy as np
 
 from fast_cu.atspi_tree import TreeNode, compute_tree_diff, nodes_to_marks
@@ -3401,6 +3405,81 @@ class TestPolicy(unittest.TestCase):
             self.assertTrue(pol.text_risk(label), label)
         for label in ("Properties", "Zahlenformat", "Posteingang"):
             self.assertIsNone(pol.text_risk(label), label)
+
+    def test_modifier_spelling_and_held_keys_do_not_bypass_confirmation(self):
+        from fast_cu.policy import Policy
+
+        pol = Policy()
+        for combo in ("ctrl+enter", "control+enter", "leftctrl+enter", "RightCtrl+Return", "ctrl+kpenter", "leftshift+delete"):
+            self.assertTrue(pol.key_risk(combo, "blender"), combo)
+        self.assertTrue(pol.key_risk("enter", "blender", {"KEY_LEFTCTRL"}))
+        self.assertTrue(pol.key_risk("delete", "blender", {"KEY_RIGHTSHIFT"}))
+        self.assertIsNone(pol.key_risk("delete", "blender"))
+
+        class Dev:
+            write = syn = lambda *a: None
+
+        rt = self._rt(app="blender")
+        rt.uinput._kbd = lambda: Dev()
+        with patch.object(rt.uinput, "_ensure_open", return_value=True), patch("fast_cu.deps.ask_user", return_value=False) as ask:
+            rt.uinput.key_down("ctrl")
+            with self.assertRaises(BaseException):
+                rt.uinput.press_combo("enter")
+        ask.assert_called_once()
+
+    def _enter_asks(self, phrases, *before, caption="Page - Mozilla Firefox"):
+        """Does Enter in Firefox open the dialog, after the given earlier inputs?"""
+        rt = self._rt(app="firefox")
+        rt.capture.get_latest = lambda: types.SimpleNamespace(image=np.zeros((200, 300, 3), dtype=np.uint8), width=300, height=200)
+        win = {"app_id": "firefox", "caption": caption}
+        with patch("fast_cu.deps.ask_user", return_value=False) as ask, \
+             patch("fast_cu.deps.active_window_kwin", return_value=win), \
+             patch("fast_cu.deps.list_windows_kwin", return_value=[]), \
+             patch("fast_cu.grounding.read_phrases", return_value=phrases), \
+             patch.object(rt.uinput, "_ensure_open", return_value=False):
+            for step in before:
+                step(rt)
+            try:
+                rt.uinput.press_combo("enter")
+            except BaseException as exc:
+                self.assertEqual(type(exc).__name__, "Denied")
+        return ask.called
+
+    def test_enter_in_browser_depends_on_the_page(self):
+        for risky in ("Place your order", "Zahlungspflichtig bestellen", "Pay 49.00", "Delete this repository", "Absenden"):
+            self.assertTrue(self._enter_asks(["Name", risky]), risky)
+        for safe in (["Sign in"], ["Add to cart", "Orders"], ["How to delete a Git branch locally"], ["Purchase order"]):
+            self.assertFalse(self._enter_asks(safe), safe)
+        self.assertTrue(self._enter_asks([]), "an unreadable page must ask")
+        self.assertTrue(self._enter_asks(["Hello"], caption="WhatsApp - Mozilla Firefox"))
+
+    def test_enter_after_focusing_address_bar_or_search_does_not_ask(self):
+        page = ["Place your order"]
+
+        def click(label):
+            return lambda rt: rt._gate("click", x=5, y=5, label=label)
+
+        def key(combo):
+            return lambda rt: rt.uinput.press_combo(combo)
+
+        self.assertFalse(self._enter_asks(page, key("ctrl+l")))
+        self.assertFalse(self._enter_asks(page, click("Search products"), key("ctrl+a")))
+        self.assertTrue(self._enter_asks(page, click("Coupon code")))
+        self.assertTrue(self._enter_asks(page, key("ctrl+l"), click("Coupon code")))
+        self.assertTrue(self._enter_asks(page, key("ctrl+l"), key("tab")))
+        self.assertTrue(self._enter_asks(page, key("ctrl+l"), key("enter")), "one Enter uses it up")
+
+    @unittest.skipUnless(shutil.which("tesseract"), "needs tesseract")
+    def test_read_phrases_sees_coloured_buttons(self):
+        from fast_cu.grounding import read_phrases
+
+        for page, button, ink in (((255, 255, 255), (11, 87, 208), (255, 255, 255)), ((22, 24, 29), (255, 216, 20), (20, 20, 20))):
+            img = np.full((400, 700, 3), page, dtype=np.uint8)
+            text = tuple(255 - c for c in page)
+            cv2.putText(img, "Street and house number", (60, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.7, text, 1, cv2.LINE_AA)
+            cv2.rectangle(img, (60, 200), (320, 250), button, -1)
+            cv2.putText(img, "Complete order", (90, 232), cv2.FONT_HERSHEY_SIMPLEX, 0.7, ink, 1, cv2.LINE_AA)
+            self.assertIn("Complete order", read_phrases(img), page)
 
     def test_gate_blocks_and_asks(self):
         from unittest.mock import patch
