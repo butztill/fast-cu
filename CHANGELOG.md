@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Cancel and pause act during a running call**: stdin is read on its own thread, so `cu_cancel`, `cu_pause` and the client's `notifications/cancelled` (Esc) no longer wait for the current call to finish. Calls queued before a stop are not run. One-shot holds, drags and strokes stop on cancel too.
 - **User policy** (`fast_cu/policy.py`): `~/.config/fast-cu/policy.toml` with `allow_apps`, `block_apps` (password managers by default) and `allow_unguarded`. **Breaking:** `require_window: false` is refused unless `allow_unguarded = true`.
 - **Confirmation dialog** for risky input (Enter in terminals, mail and chat; `ctrl+enter`; `shift+delete`; clicks on delete/send/pay text). Needs `zenity`.
 - **Install and self-test**: `pyproject.toml`, `fast-cu` and `fast-cu-doctor` commands.

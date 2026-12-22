@@ -21,6 +21,7 @@ try:
 except Exception:
     _orjson = None
 import os
+import queue
 import re
 import signal
 import subprocess
@@ -243,6 +244,7 @@ class FastCuRuntime:
 
     def _confirm(self, action: str, app: str) -> None:
         before = self._window_identity()
+        asked_in = self.epoch.current_epoch
         self.uinput.release_all()
         busy, self._busy = self._busy, False  # the user moving the mouse to the dialog is not a takeover
         self.safety.write_status("confirm", action, busy=False)
@@ -264,6 +266,8 @@ class FastCuRuntime:
             raise Denied(f"the '{app}' window that was asked about is no longer the active one; nothing was sent")
         if self.safety.check() is not None:
             raise Denied("paused while waiting for confirmation")
+        if self.epoch.is_stale(asked_in):
+            raise Denied("cancelled while waiting for confirmation")
 
     def _active_app_and_rect(self, step: dict) -> tuple[str, Optional[dict]]:
         aw = active_window_kwin() or {}
@@ -1673,7 +1677,7 @@ class FastCuRuntime:
                 self.uinput.hold_keys(
                     str(args.get("combo", "")),
                     duration_ms=int(args.get("hold_ms", 0)),
-                    cancel_check=self.safety.is_paused,
+                    cancel_check=self._cancel_check(self.epoch.current_epoch),
                 ),
                 None,
             )
@@ -1693,7 +1697,7 @@ class FastCuRuntime:
                     dy=int(args.get("dy", 0)),
                     steps=int(args.get("steps", 12)),
                     step_delay_ms=float(args.get("step_delay_ms", 4.0)),
-                    cancel_check=self.safety.is_paused,
+                    cancel_check=self._cancel_check(self.epoch.current_epoch),
                 ),
                 None,
             )
@@ -1720,7 +1724,7 @@ class FastCuRuntime:
                     start_x=int(args["start_x"]) if args.get("start_x") is not None else None,
                     start_y=int(args["start_y"]) if args.get("start_y") is not None else None,
                     step_delay_ms=float(args.get("step_delay_ms", 4.0)),
-                    cancel_check=self.safety.is_paused,
+                    cancel_check=self._cancel_check(self.epoch.current_epoch),
                 ),
                 None,
             )
@@ -1734,7 +1738,7 @@ class FastCuRuntime:
                 corner_dwell_ms=float(args.get("corner_dwell_ms", 0.0)),
                 end_dwell_ms=float(args.get("end_dwell_ms", 15.0)),
                 post_release_ms=float(args.get("post_release_ms", 40.0)),
-                cancel_check=self.safety.is_paused,
+                cancel_check=self._cancel_check(self.epoch.current_epoch),
             )
             if str(args.get("delivery", "pointer")).lower() == "pen":
                 return self.uinput.pen_stroke(pts, **stroke_kw), None
@@ -2311,6 +2315,70 @@ def _maybe_spawn_watchdog() -> Optional[subprocess.Popen]:
         return None
 
 
+_URGENT_TOOLS = frozenset({"cu_cancel", "cu_pause"})
+
+
+def serve(runtime: FastCuRuntime, lines: Any, out: Any) -> None:
+    """Stdio loop. A reader thread lets cancel/pause act while a call is still running; calls run one at a time here."""
+    inbox: queue.Queue = queue.Queue()
+    lock = threading.Lock()
+    state: dict[str, Any] = {"stops": 0, "running": None}
+    dropped: set = set()  # request ids the client cancelled; they get no response
+
+    def send(resp: Optional[dict]) -> None:
+        if resp is not None:
+            with lock:
+                out.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                out.flush()
+
+    def result(req_id: Any, payload: dict) -> dict:
+        content = [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"content": content, "isError": not payload.get("ok", True)}}
+
+    def stop(tool: str, args: dict) -> dict:
+        try:
+            return runtime.handle_tool(tool, args)[0]
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def read() -> None:
+        try:
+            for raw in lines:
+                try:
+                    req = json.loads(raw)
+                    method, params = req.get("method"), req.get("params") or {}
+                except (json.JSONDecodeError, AttributeError):
+                    continue
+                if method == "notifications/cancelled":  # e.g. the user pressed Esc in the client
+                    rid = params.get("requestId")
+                    dropped.add(rid)
+                    if rid is not None and rid == state["running"]:
+                        stop("cu_cancel", {"reason": "cancelled by client"})
+                elif method == "tools/call" and params.get("name") in _URGENT_TOOLS:
+                    state["stops"] += 1
+                    send(result(req.get("id"), stop(params["name"], params.get("arguments") or {})))
+                else:
+                    inbox.put((state["stops"], req))
+        finally:
+            inbox.put(None)
+
+    threading.Thread(target=read, name="fast-cu-stdin", daemon=True).start()
+    while (item := inbox.get()) is not None:
+        stops, req = item
+        rid = req.get("id")
+        if rid in dropped:
+            continue
+        # shortcut: a stop landing between this check and the call's own epoch binding is missed; PAUSE still holds
+        if stops != state["stops"] and req.get("method") == "tools/call":
+            send(result(rid, {"ok": False, "cancelled": True, "error": "not run: cancelled or paused while queued"}))
+            continue
+        state["running"] = rid
+        resp = handle_jsonrpc(req, runtime)
+        state["running"] = None
+        if rid not in dropped:
+            send(resp)
+
+
 def main() -> None:
     runtime = FastCuRuntime()
     watchdog_proc = _maybe_spawn_watchdog()
@@ -2364,18 +2432,8 @@ def main() -> None:
     except Exception:
         pass
     try:
-        for raw_line in sys.stdin:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                req = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            resp = handle_jsonrpc(req, runtime)
-            if resp is not None:
-                sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
+        # own file object: a reader thread blocked inside sys.stdin can abort the interpreter at exit
+        serve(runtime, open(sys.stdin.fileno(), "r", encoding="utf-8", errors="replace", closefd=False), sys.stdout)
     except KeyboardInterrupt:
         pass
     finally:
