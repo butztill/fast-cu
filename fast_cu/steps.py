@@ -1,7 +1,7 @@
 """Step handlers dispatched from FastCuRuntime._execute_step_core.
 
-Handlers receive (rt, step, deps) so tests patching functions on fast_cu.server
-continue to intercept every external dependency transparently without circular imports.
+Handlers receive (rt, step, deps); deps is the fast_cu.deps module, so tests patching functions there
+intercept every external dependency without circular imports.
 """
 
 from __future__ import annotations
