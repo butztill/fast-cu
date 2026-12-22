@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 
 import gi
 
@@ -25,6 +26,7 @@ from .capture import CACHE_DIR
 from .safety import SafetyGuard
 
 POS_FILE = CACHE_DIR / "overlay_pos.json"
+NOTE_IDLE_S = 20.0  # an empty note field closes by itself after this long
 
 CSS = b"""
 window {
@@ -58,6 +60,13 @@ window {
 }
 #toggle-btn:hover {
     background: rgba(255, 255, 255, 0.26);
+}
+#note-entry {
+    background: rgba(255, 255, 255, 0.92);
+    color: #18181e;
+    border-radius: 11px;
+    padding: 2px 10px;
+    font-size: 12px;
 }
 #close-btn {
     background: transparent;
@@ -162,6 +171,27 @@ class FastCuLayerOverlay(Gtk.Window):
         self._rules_ts = 0.0
         pill.pack_start(self._rules_btn, False, False, 0)
 
+        self._note_entry = Gtk.Entry()
+        self._note_entry.set_name("note-entry")
+        self._note_entry.set_width_chars(34)
+        self._note_entry.set_placeholder_text("Nachricht an den Agenten")
+        self._note_entry.set_no_show_all(True)  # only visible while writing
+        self._note_entry.connect("activate", self._on_note_send)
+        self._note_entry.connect("changed", self._on_note_changed)
+        self._note_entry.connect("key-press-event", self._on_note_key)
+        self._note_open = False
+        self._note_last_key = 0.0
+        self._note_asked = self._guard.note_requested_at()
+        self._note_sent: Path | None = None
+        self._note_msg = ("", 0.0)  # what the label says about the last note, and until when
+        pill.pack_start(self._note_entry, False, False, 0)
+
+        self._note_btn = Gtk.Button(label="Nachricht")
+        self._note_btn.set_name("toggle-btn")
+        self._note_btn.set_can_focus(False)
+        self._note_btn.connect("clicked", lambda _w: self._close_note() if self._note_open else self._open_note())
+        pill.pack_start(self._note_btn, False, False, 0)
+
         close_btn = Gtk.Button(label="×")
         close_btn.set_name("close-btn")
         close_btn.set_can_focus(False)
@@ -216,6 +246,65 @@ class FastCuLayerOverlay(Gtk.Window):
         self._rules_btn.hide()
         self._rules_ts = time.monotonic()  # give the servers a moment to drop them
 
+    def _open_note(self) -> None:
+        """Show the text field. The agent holds still while it is open, or its keys would end up in it."""
+        self._guard.hold()
+        self._note_open = True
+        self._note_last_key = time.monotonic()
+        self._note_msg = ("", 0.0)
+        self.set_accept_focus(True)
+        if self._use_layer:
+            # exclusive: also gets the keyboard when opened by shortcut, without a click
+            GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+        self._note_btn.set_label("Abbrechen")
+        self._note_entry.show()
+        self._note_entry.grab_focus()
+
+    def _close_note(self) -> None:
+        self._note_open = False
+        self._note_entry.hide()
+        self._note_btn.set_label("Nachricht")
+        if self._use_layer:
+            GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
+        self.set_accept_focus(False)
+        self.resize(1, 1)  # shrink back around the pill
+        self._guard.hold(False)
+
+    def _on_note_send(self, _entry) -> None:
+        if not self._note_entry.get_text().strip():
+            return self._close_note()
+        sent = self._guard.send_note(self._note_entry.get_text())
+        if sent is None:  # keep the text, it can be sent once an agent is there
+            self._note_msg = ("kein Agent verbunden", time.monotonic() + 4.0)
+            return
+        self._note_sent = sent
+        self._note_entry.set_text("")
+        self._close_note()
+
+    def _on_note_changed(self, _entry) -> None:
+        self._note_last_key = time.monotonic()
+
+    def _on_note_key(self, _entry, event) -> bool:
+        if event.keyval == Gdk.KEY_Escape:
+            self._close_note()
+            return True
+        return False
+
+    def _refresh_note(self) -> None:
+        asked = self._guard.note_requested_at()
+        if asked > self._note_asked:
+            self._note_asked = asked
+            if not self._note_open:
+                self._open_note()
+        if self._note_open:
+            if not self._note_entry.get_text() and time.monotonic() - self._note_last_key > NOTE_IDLE_S:
+                self._close_note()  # opened by accident: do not hold the agent forever
+            else:
+                self._guard.hold()
+        if self._note_sent is not None and not self._note_sent.exists():
+            self._note_sent = None
+            self._note_msg = ("Nachricht gelesen", time.monotonic() + 3.0)
+
     def _refresh_rules(self) -> None:
         if time.monotonic() - self._rules_ts < 1.0:
             return
@@ -253,6 +342,7 @@ class FastCuLayerOverlay(Gtk.Window):
 
     def _refresh(self) -> bool:
         self._refresh_rules()
+        self._refresh_note()
         st = self._guard.read_status()
         paused = bool(st.get("paused"))
         busy = bool(st.get("busy"))
@@ -268,6 +358,10 @@ class FastCuLayerOverlay(Gtk.Window):
             ctx.add_class("paused")
             self._label.set_text("fast-cu · PAUSIERT")
             self._toggle_btn.set_label("Weiter")
+        elif action == "waiting" and recent:
+            ctx.add_class("idle")
+            self._label.set_text("fast-cu · wartet auf dich")
+            self._toggle_btn.set_label("Pause")
         elif busy or (recent and action not in {"idle", "paused"}):
             ctx.add_class("busy")
             self._label.set_text(f"fast-cu · {action}")
@@ -276,6 +370,10 @@ class FastCuLayerOverlay(Gtk.Window):
             ctx.add_class("idle")
             self._label.set_text("fast-cu · bereit")
             self._toggle_btn.set_label("Pause")
+        if time.monotonic() < self._note_msg[1]:
+            self._label.set_text(f"fast-cu · {self._note_msg[0]}")
+        elif self._note_sent is not None:
+            self._label.set_text(f"{self._label.get_text()} · Nachricht noch ungelesen")
         return True
 
 

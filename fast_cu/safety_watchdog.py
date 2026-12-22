@@ -1,7 +1,8 @@
-"""Standalone GIL-free physical-takeover safety watchdog process for fast-cu (v1.1).
+"""Notices that the user takes over: mouse movement, clicks and key presses on physical devices.
 
-Runs outside the MCP server's Python process so even a blocking OCR/VLM/PipeWire
-call cannot delay emergency PAUSE + SIGUSR1 key/button release.
+Runs outside the MCP server's Python process so even a blocking OCR/VLM/PipeWire call cannot delay the
+SIGUSR1 that stops the running action and releases keys and buttons. The server then waits until the user
+is quiet again. Only that a key was pressed matters here; which one is never looked at.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import signal
 import sys
 import time
 from pathlib import Path
+from typing import Callable, Optional
 
 from .safety import DEFAULT_TAKEOVER_COUNTS, PAUSE_FILE, STATUS_FILE, SafetyGuard
 
@@ -27,13 +29,21 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _is_user_device(caps: dict, ecodes: object) -> bool:
+    """Mice, keyboards and touchpads; not power buttons, lid switches and the like."""
+    rel, keys = caps.get(ecodes.EV_REL, []), caps.get(ecodes.EV_KEY, [])
+    return (ecodes.REL_X in rel and ecodes.REL_Y in rel) or any(k in keys for k in (ecodes.KEY_A, ecodes.BTN_LEFT, ecodes.BTN_TOUCH))
+
+
 def run_watchdog(
     parent_pid: int,
     threshold_px: int = DEFAULT_TAKEOVER_COUNTS,
     window_s: float = 0.15,
     pause_file: Path = PAUSE_FILE,
     status_file: Path = STATUS_FILE,
+    on_takeover: Optional[Callable[[], None]] = None,
 ) -> int:
+    """Watch until `parent_pid` ends. `on_takeover` replaces the signal when this runs inside the server."""
     try:
         import evdev
         from evdev import ecodes
@@ -55,9 +65,7 @@ def run_watchdog(
                 ):
                     dev.close()
                     continue
-                caps = dev.capabilities()
-                rel_caps = caps.get(ecodes.EV_REL, [])
-                if ecodes.REL_X in rel_caps and ecodes.REL_Y in rel_caps:
+                if _is_user_device(dev.capabilities(), ecodes):
                     sel.register(dev, selectors.EVENT_READ, data=(path, dev))
                     devices[path] = dev
                 else:
@@ -74,8 +82,7 @@ def run_watchdog(
     last_scan_ts = win_start
     accum = 0.0
     last_check_ts = 0.0
-    cached_paused = False
-    cached_busy = False
+    busy = waiting = False
     try:
         while _pid_alive(parent_pid):
             now = time.monotonic()
@@ -97,24 +104,31 @@ def run_watchdog(
                 accum = 0.0
             if now - last_check_ts >= 0.02:
                 last_check_ts = now
-                cached_paused = guard.is_paused()
-                cached_busy = (not cached_paused) and bool(guard.read_status().get("busy"))
+                status = guard.read_status()
+                busy = not guard.is_paused() and bool(status.get("busy")) and status.get("pid") in (None, parent_pid)
+                waiting = not busy and guard.user_active()
             for key, _mask in events:
                 dev_path, dev = key.data
                 try:
                     for ev in dev.read():
+                        pressed = ev.type == ecodes.EV_KEY and ev.value == 1
                         if ev.type == ecodes.EV_REL and ev.code in (ecodes.REL_X, ecodes.REL_Y):
-                            if cached_busy and not cached_paused:
-                                accum += abs(ev.value)
-                                if accum >= threshold_px:
-                                    guard.pause("auto-paused: watchdog mouse takeover")
-                                    cached_paused = True
-                                    cached_busy = False
-                                    try:
-                                        os.kill(parent_pid, signal.SIGUSR1)
-                                    except OSError:
-                                        pass
-                                    accum = 0.0
+                            accum += abs(ev.value)
+                        elif not pressed:
+                            continue
+                        if busy and (pressed or accum >= threshold_px):
+                            guard.mark_user_active()
+                            busy, waiting, accum = False, True, 0.0
+                            if on_takeover is not None:
+                                on_takeover()
+                            else:
+                                try:
+                                    os.kill(parent_pid, signal.SIGUSR1)
+                                except OSError:
+                                    pass
+                        elif waiting and (pressed or accum >= threshold_px / 10):  # still at it
+                            guard.mark_user_active()
+                            accum = 0.0
                 except BlockingIOError:
                     continue
                 except OSError:

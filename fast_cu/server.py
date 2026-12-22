@@ -27,6 +27,7 @@ from typing import Optional
 from . import kwin_bridge
 from .rpc import handle_jsonrpc, serve  # noqa: F401  (handle_jsonrpc: public name)
 from .runtime import FastCuRuntime
+from .safety_watchdog import run_watchdog
 
 
 def _spawn_overlay() -> Optional[subprocess.Popen]:
@@ -105,12 +106,10 @@ def main() -> None:
     runtime = FastCuRuntime()
     watchdog_proc = _maybe_spawn_watchdog()
     if os.environ.get("FAST_CU_NO_TAKEOVER") != "1" and watchdog_proc is None:
-        def _on_takeover() -> None:
-            runtime.epoch.cancel("takeover")
-            runtime.prefetch.clear()
-            runtime.uinput.release_all()
-
-        runtime.safety.start_takeover_monitor(runtime.is_busy, on_pause=_on_takeover)
+        threading.Thread(
+            target=run_watchdog, args=(os.getpid(),), kwargs={"on_takeover": lambda: runtime.stop_for_user("the user took over")},
+            name="fast-cu-takeover", daemon=True,
+        ).start()
     overlay_proc = _spawn_overlay()
     llama_proc = _maybe_spawn_llama()
     def _warm() -> None:  # each first use would otherwise pay ~2 s (watcher, two uinput devices)
@@ -129,17 +128,12 @@ def main() -> None:
 
     def _release_worker() -> None:
         while not stop_release.is_set():
-            if release_event.wait(timeout=0.25):
-                release_event.clear()
-                try:
-                    runtime.epoch.cancel("watchdog takeover")
-                    runtime.prefetch.clear()
-                except Exception:
-                    pass
-                try:
-                    runtime.uinput.release_all()
-                except Exception:
-                    pass
+            took_over = release_event.wait(timeout=0.1)
+            release_event.clear()
+            if took_over:
+                runtime.stop_for_user("the user took over")
+            elif runtime.user_wants_stop():
+                runtime.stop_for_user("the user has a note for you")
 
     threading.Thread(target=_release_worker, name="fast-cu-sigusr1", daemon=True).start()
 
@@ -166,7 +160,6 @@ def main() -> None:
             pass
         stop_release.set()
         release_event.set()
-        runtime.safety.stop_takeover_monitor()
         runtime.watchers.stop()
         for proc in (watchdog_proc, overlay_proc, llama_proc):
             if proc is not None and proc.poll() is None:

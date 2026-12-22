@@ -9,132 +9,27 @@ from __future__ import annotations
 
 import json
 import os
-import selectors
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
 from .capture import CACHE_DIR
 
 PAUSE_FILE = CACHE_DIR / "PAUSE"
 STATUS_FILE = CACHE_DIR / "STATUS.json"
+QUIET_S = 3.0  # the user counts as active until mouse and keyboard were quiet this long
+_MAX_NOTE_CHARS = 2000
 DEFAULT_TAKEOVER_COUNTS = int(os.environ.get("FAST_CU_TAKEOVER_COUNTS", "220"))
 
 
 class SafetyGuard:
-    """Instant pause/resume kill-switch backed by a local flag file + optional user-takeover monitor."""
+    """Pause switch, and what the user is doing right now, as small files shared by servers, overlay and watchdog."""
 
     def __init__(self, pause_file: Optional[Path] = None, status_file: Optional[Path] = None) -> None:
         self._pause_file = pause_file or PAUSE_FILE
         self._status_file = status_file or STATUS_FILE
-        self._monitor_stop = threading.Event()
-        self._monitor_thread: Optional[threading.Thread] = None
-        self._monitored_devices: list[str] = []
-
-    def start_takeover_monitor(
-        self,
-        is_busy: Callable[[], bool],
-        threshold_px: int = DEFAULT_TAKEOVER_COUNTS,
-        window_s: float = 0.15,
-        on_pause: Optional[Callable[[], None]] = None,
-    ) -> list[str]:
-        """Watch readable physical mice via evdev and auto-pause if the user takes over mid-action."""
-        if self._monitor_thread is not None and self._monitor_thread.is_alive():
-            return self._monitored_devices
-        try:
-            import evdev
-            from evdev import ecodes
-        except Exception:
-            return []
-
-        devices = []
-        for path in sorted(evdev.list_devices()):
-            try:
-                dev = evdev.InputDevice(path)
-                # virtual mice (uinput: ours, remote tools, KDE) have no phys path; physical ones do. FAST_CU_MONITOR_ALL=1 watches all.
-                if (dev.name and dev.name.startswith("fast-cu-virtual-")) or (not dev.phys and os.environ.get("FAST_CU_MONITOR_ALL") != "1"):
-                    dev.close()
-                    continue
-                caps = dev.capabilities()
-                rel_caps = caps.get(ecodes.EV_REL, [])
-                if ecodes.REL_X in rel_caps and ecodes.REL_Y in rel_caps:
-                    devices.append(dev)
-                else:
-                    dev.close()
-            except Exception:
-                continue
-
-        if not devices:
-            return []
-
-        self._monitored_devices = [d.name for d in devices]
-        self._monitor_stop.clear()
-
-        def _watch() -> None:
-            win_start = time.monotonic()
-            accum = 0.0
-            sel = selectors.DefaultSelector()
-            for dev in devices:
-                try:
-                    sel.register(dev, selectors.EVENT_READ, data=dev)
-                except Exception:
-                    try:
-                        dev.close()
-                    except Exception:
-                        pass
-            try:
-                while not self._monitor_stop.is_set() and sel.get_map():
-                    try:
-                        events = sel.select(timeout=0.25)
-                    except (OSError, ValueError):
-                        break
-                    now = time.monotonic()
-                    if now - win_start > window_s:
-                        win_start = now
-                        accum = 0.0
-                    for key, _mask in events:
-                        dev = key.data
-                        try:
-                            for ev in dev.read():
-                                if ev.type == ecodes.EV_REL and ev.code in (ecodes.REL_X, ecodes.REL_Y):
-                                    if is_busy() and not self.is_paused():
-                                        accum += abs(ev.value)
-                                        if accum >= threshold_px:
-                                            self.pause("auto-paused: user mouse takeover")
-                                            if callable(on_pause):
-                                                try:
-                                                    on_pause()
-                                                except Exception:
-                                                    pass
-                                            accum = 0.0
-                        except BlockingIOError:
-                            continue
-                        except OSError:
-                            try:
-                                sel.unregister(dev)
-                            except Exception:
-                                pass
-                            try:
-                                dev.close()
-                            except Exception:
-                                pass
-                        except Exception:
-                            continue
-            finally:
-                sel.close()
-                for d in devices:
-                    try:
-                        d.close()
-                    except Exception:
-                        pass
-
-        self._monitor_thread = threading.Thread(target=_watch, name="fast-cu-takeover", daemon=True)
-        self._monitor_thread.start()
-        return self._monitored_devices
-
-    def stop_takeover_monitor(self) -> None:
-        self._monitor_stop.set()
+        self.agent_pid: Optional[int] = None  # set by a server; notes go to the server that wrote the status last
 
     @property
     def pause_file(self) -> Path:
@@ -157,6 +52,7 @@ class SafetyGuard:
                 "detail": detail[:60],
                 "busy": bool(busy),
                 "ts": round(time.time(), 2),
+                "pid": self.agent_pid or self.read_status().get("pid"),
             }
             tmp = self._status_file.with_name(
                 f"{self._status_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -178,12 +74,12 @@ class SafetyGuard:
 
     # Running rules (cu_watch): each server lists its own, so the overlay can show them and stop them all.
 
-    def _rules_file(self, suffix: str) -> Path:
-        return self._status_file.with_name(f"{self._status_file.stem}-rules-{suffix}")
+    def _side_file(self, suffix: str) -> Path:
+        return self._status_file.with_name(f"{self._status_file.stem}-{suffix}")
 
     def write_rules(self, names: list[str]) -> None:
         try:
-            f = self._rules_file(f"{os.getpid()}.json")
+            f = self._side_file(f"rules-{os.getpid()}.json")
             if names:
                 f.parent.mkdir(parents=True, exist_ok=True)
                 f.write_text(json.dumps(names, ensure_ascii=False), encoding="utf-8")
@@ -206,13 +102,96 @@ class SafetyGuard:
         return names
 
     def stop_rules(self) -> None:
-        self._rules_file("stop").touch()
+        self._side_file("rules-stop").touch()
 
     def rules_stopped_at(self) -> float:
         try:
-            return self._rules_file("stop").stat().st_mtime
+            return self._side_file("rules-stop").stat().st_mtime
         except OSError:
             return 0.0
+
+    # The user is busy: with mouse or keyboard (reported by the watchdog) or with a note (reported by the overlay).
+    # Both are touched again and again while they last, so a crashed writer cannot block the agent.
+
+    def _fresh(self, suffix: str) -> bool:
+        try:
+            return abs(time.time() - self._side_file(suffix).stat().st_mtime) < QUIET_S
+        except OSError:
+            return False
+
+    def _touch(self, suffix: str) -> None:
+        try:
+            f = self._side_file(suffix)
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.touch()
+        except OSError:
+            pass
+
+    def mark_user_active(self) -> None:
+        self._touch("user-active")
+
+    def user_active(self) -> bool:
+        return self._fresh("user-active")
+
+    def hold(self, on: bool = True) -> None:
+        if on:
+            self._touch("hold")
+        else:
+            self._side_file("hold").unlink(missing_ok=True)
+
+    def holding(self) -> bool:
+        return self._fresh("hold")
+
+    def user_busy(self) -> str:
+        """What the user is doing that the agent has to wait for, or ""."""
+        if self.holding():
+            return "the user is writing you a note"
+        return "the user is using the mouse or keyboard" if self.user_active() else ""
+
+    # Notes from the user to the agent, one file each, removed when the agent gets them.
+
+    def request_note(self) -> None:
+        self._touch("note-open")
+
+    def note_requested_at(self) -> float:
+        try:
+            return self._side_file("note-open").stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def send_note(self, text: str, pid: Optional[int] = None) -> Optional[Path]:
+        """Leave a note for the agent that used fast-cu last; None if no agent is running."""
+        text = text.strip()[:_MAX_NOTE_CHARS]
+        pid = pid or self.read_status().get("pid")
+        try:
+            if not text or not pid:
+                return None
+            os.kill(int(pid), 0)
+            f = self._side_file(f"note-{int(pid)}-{time.time_ns()}.json")
+            tmp = f.with_suffix(".tmp")
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as out:
+                json.dump({"text": text, "ts": time.time()}, out, ensure_ascii=False)
+            tmp.replace(f)
+        except (OSError, ValueError):
+            return None
+        return f
+
+    def _note_files(self) -> list[Path]:
+        return sorted(self._status_file.parent.glob(f"{self._status_file.stem}-note-{self.agent_pid or os.getpid()}-*.json"))
+
+    def notes_waiting(self) -> bool:
+        return bool(self._note_files())
+
+    def take_notes(self) -> list[dict]:
+        notes = []
+        for f in self._note_files():
+            try:
+                note = json.loads(f.read_text(encoding="utf-8"))
+                notes.append({"text": str(note["text"]), "ago_s": round(max(0.0, time.time() - float(note["ts"])), 1)})
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            f.unlink(missing_ok=True)
+        return notes
 
     def pause(self, reason: str = "paused by user") -> dict:
         self._pause_file.parent.mkdir(parents=True, exist_ok=True)
