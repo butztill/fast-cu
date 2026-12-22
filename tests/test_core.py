@@ -3305,6 +3305,54 @@ class TestWaitAndWatch(unittest.TestCase):
         rt.uinput.press_combo = rt.uinput.hold_keys
         return rt
 
+    def test_drag_lands_where_asked_despite_pointer_acceleration(self):
+        from types import SimpleNamespace
+        from fast_cu.input_ctrl import UInputController
+
+        def drag(accel, dx, dy, lock_after=None, edge=None):
+            """A desktop that scales relative motion; an app may lock the pointer after some reports."""
+            desk = SimpleNamespace(pos=[500.0, 500.0], raw=[0, 0], pending=[0, 0], reports=0, seq=0)
+            ec = SimpleNamespace(EV_REL=2, EV_KEY=1, REL_X=0, REL_Y=1, BTN_LEFT=272)
+
+            class Dev:
+                def write(self, typ, code, val):
+                    if typ == ec.EV_REL:
+                        desk.pending[code] += val
+
+                def syn(self):
+                    (px, py), desk.pending = desk.pending, [0, 0]
+                    if not (px or py):
+                        return
+                    desk.reports += 1
+                    desk.raw = [desk.raw[0] + px, desk.raw[1] + py]
+                    if lock_after is not None and desk.reports > lock_after:
+                        return
+                    f = accel(np.hypot(px, py))
+                    desk.pos = [desk.pos[0] + px * f, desk.pos[1] + py * f]
+                    if edge:
+                        desk.pos[0] = min(edge, desk.pos[0])
+                    desk.seq += 1
+
+            ctrl = UInputController()
+            ctrl._rel_ui, ctrl._ecodes = Dev(), ec
+            ctrl._ensure_rel_open = lambda: True
+            where = lambda *a: (int(desk.pos[0]), int(desk.pos[1]))
+            ctrl.set_cursor_provider(where, where)
+            res = ctrl.drag_relative(dx, dy, step_delay_ms=0)
+            return res, [desk.pos[0] - 500, desk.pos[1] - 500], desk.raw
+
+        for name, accel in (("fast", lambda v: 1.85), ("slow", lambda v: 0.4), ("adaptive", lambda v: 0.4 if v < 5 else 1.0 + min(1.0, v / 20)), ("flat", lambda v: 1.0)):
+            for dx, dy in ((200, 100), (-300, 40), (8, 0), (0, -900)):
+                res, moved, _ = drag(accel, dx, dy)
+                self.assertTrue(res["ok"], res)
+                self.assertNotIn("warning", res, (name, dx, dy, moved))
+                self.assertLess(max(abs(moved[0] - dx), abs(moved[1] - dy)), 4, (name, dx, dy, moved))
+        res, _, raw = drag(lambda v: 1.85, 200, 100, lock_after=0)  # locked pointer: exact raw deltas, as before
+        self.assertEqual((res["ok"], raw), (True, [200, 100]))
+        res, _, raw = drag(lambda v: 1.0, 240, 0, lock_after=3)  # locked once the drag has begun
+        self.assertGreater(raw[0], 200)
+        self.assertIn("warning", drag(lambda v: 1.0, 200, 0, edge=550.0)[0])
+
     def test_wait_any_runs_the_first_matching_case(self):
         rt = self._rt()
         step = {"op": "wait_any", "cases": [
@@ -3439,6 +3487,23 @@ class TestWaitAndWatch(unittest.TestCase):
         res, img = rt.observe({"mode": "dirty", "tree": "none", "wait_settled": False})
         self.assertIsNotNone(img, res)
         self.assertIn("frame_age_ms", res)
+
+    def test_numbers_must_match_exactly(self):
+        from fast_cu.atspi_tree import AtSpiCache, TreeNode
+        from fast_cu.grounding import numbers_present
+
+        def boxes(text):
+            return [(w, i * 50, 0, 40, 12, 90.0) for i, w in enumerate(text.split())]
+
+        for query, shown in (("Status 119", "Status 118"), ("Status 11", "Status 118"), ("5", "15"), ("Total 1", "Total 1.5"),
+                             ("Total 1.5", "Total 15"), ("19", "1,119")):
+            self.assertEqual(fuzzy_find_boxes(query, boxes(shown), min_score=0.1), [], (query, shown))
+        for query, shown in (("Status 119", "Status 119"), ("Status 119", "Statvs 119."), ("119", "id:119/200"), ("10", "10px"),
+                             ("Schritt 7", "Schr1tt (7)"), ("Speichern", "Speichem"), ("v1.6", "v1.6")):
+            self.assertTrue(fuzzy_find_boxes(query, boxes(shown), min_score=0.5), (query, shown))
+        self.assertTrue(numbers_present("no digits", "anything"))
+        nodes = [TreeNode(key=str(i), index=i, role="list item", name=n) for i, n in enumerate(("Item 10", "Item 1 (new)"))]
+        self.assertEqual([n.name for n in AtSpiCache().find_semantic("Item 1", nodes=nodes)], ["Item 1 (new)"])
 
     def test_watcher_needs_window_and_dies_on_cancel(self):
         rt = self._rt()
