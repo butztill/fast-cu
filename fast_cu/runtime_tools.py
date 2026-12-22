@@ -1,0 +1,309 @@
+"""MCP tool calls: the window guard and one branch per cu_* tool."""
+
+from __future__ import annotations
+
+import os
+from typing import Optional
+
+from . import deps
+from .batch_helpers import expand_repeat, is_step_read_only, window_hit
+from .policy import Denied
+from .schema import _GUARDED_TOOLS, _READ_ONLY_OPS
+
+
+class ToolMixin:
+    """Part of FastCuRuntime; relies on the state set up in runtime.py."""
+
+    def _active_matches(self, want: str, refocus: bool = True) -> tuple[bool, Optional[dict]]:
+        """Is the active window `want`? If not, raise `want` once and re-check at once (the host app may steal focus back)."""
+        def _check() -> tuple[bool, Optional[dict]]:
+            # The watcher's cached state can go stale in BOTH directions (seen live: it said Claude while Blender had focus,
+            # so it could just as well say Blender while the user is in Firefox): KWin's direct answer is the truth for input.
+            live = next((w for w in deps.list_windows_kwin() if w.get("active")), None)
+            truth = live or deps.active_window_kwin()
+            return window_hit(want, truth), truth
+        ok, aw = _check()
+        for attempt in range(3 if refocus else 0):  # the chat app grabs focus back within ms: raise again, check at once
+            if ok:
+                break
+            if want.lower().startswith("title:"):
+                deps.focus_window_kwin(want[6:].strip(), force=True)
+            else:
+                deps.focus_window_kwin(want, class_only=True, force=True)  # a caption match could raise e.g. a browser tab
+            ok, aw = _check()
+        return ok, aw
+
+    def _window_guard(self, name: str, args: dict) -> Optional[dict]:
+        """Refuse input tools without an explicit target window; check the active window for one-shot tools."""
+        if name not in _GUARDED_TOOLS:
+            return None
+        if name == "cu_batch" and all(
+            is_step_read_only(st, _READ_ONLY_OPS) for st in expand_repeat(args.get("steps") or [])
+        ):
+            return None
+        if name == "cu_start" and not bool(args.get("run_skill", True)) and not bool(args.get("plan", False)):
+            return None
+        if self.policy.error:
+            return {"ok": False, "denied": True, "error": self.policy.blocked("")}
+        rw = args.get("require_window")
+        if rw is True:
+            return {"ok": False, "error": 'require_window must be a window name (e.g. "blender") or false with unguarded_reason, not true'}
+        if rw is False:
+            if not self.policy.allow_unguarded:
+                return {"ok": False, "denied": True, "error": "require_window:false is disabled by policy (allow_unguarded)"}
+            if str(args.get("unguarded_reason", "")).strip():
+                return None
+            return {"ok": False, "error": 'require_window:false needs a non-empty "unguarded_reason" explaining why input may go to any window'}
+        want = str(rw or "").strip()
+        if not want:
+            return {
+                "ok": False,
+                "error": f'{name} sends input and needs "require_window" (substring of the target app_id/caption, e.g. "blender"). '
+                'To skip the check on purpose pass require_window:false plus unguarded_reason:"<why>".',
+            }
+        if name in {"cu_batch", "cu_skill_run"}:
+            return None  # checked per step in execute_step / the batch loop
+        ok_w, aw = self._active_matches(want, refocus=False)
+        if not ok_w:
+            return {
+                "ok": False,
+                "window_mismatch": True,
+                "active": aw,
+                "error": f"window guard aborted: expected '{want}', active is '{(aw or {}).get('app_id')}' ({(aw or {}).get('caption')})",
+            }
+        return None
+
+    def handle_tool(self, name: str, args: dict) -> tuple[dict, Optional[dict]]:
+        try:
+            return self._handle_tool(name, args)
+        except Denied as exc:
+            self.uinput.release_all()
+            return {"ok": False, "denied": True, "error": str(exc)}, None
+
+    def _handle_tool(self, name: str, args: dict) -> tuple[dict, Optional[dict]]:
+        guard_err = self._window_guard(name, args)
+        if guard_err is not None:
+            return guard_err, None
+        if name == "cu_status":
+            return self.status(), None
+        if name == "cu_cancel":
+            reason = str(args.get("reason", "cancelled by user/new input"))
+            new_ep = self.epoch.cancel(reason)
+            self.prefetch.clear()
+            self.uinput.release_all()
+            self.watchers.remove()
+            return {"ok": True, "cancelled": True, "epoch": new_ep, "reason": reason, "telemetry": self.epoch.snapshot()}, None
+        if name == "cu_prefetch":
+            if bool(args.get("new_input", False)):
+                ep = self.epoch.advance(f"prefetch: {str(args.get('hint', ''))[:40]}")
+            else:
+                ep = self.epoch.ensure_epoch(args.get("epoch"))
+            res = self.prefetch.start(
+                self,
+                hint=str(args.get("hint", "")),
+                app_hint=str(args.get("app_hint", "")),
+                epoch=ep,
+                warm_ocr=bool(args.get("warm_ocr", True)),
+                warm_atspi=bool(args.get("warm_atspi", True)),
+                sync=bool(args.get("sync", False)),
+            )
+            return res, None
+        if name == "cu_pause":
+            reason = str(args.get("reason", "paused by user"))
+            self.epoch.cancel(f"paused: {reason}")
+            self.watchers.remove()
+            return self.safety.pause(reason), None
+        if name == "cu_watch":
+            action = str(args.get("action", "add"))
+            if action == "remove":
+                return self.watchers.remove(str(args.get("name", ""))), None
+            if action == "list":
+                return {"ok": True, "watchers": self.watchers.list()}, None
+            if action != "add":
+                return {"ok": False, "error": "action must be add, remove or list"}, None
+            if self.policy.error:
+                return {"ok": False, "denied": True, "error": self.policy.blocked("")}, None
+            self._maybe_autostart_stream()
+            return self.watchers.add(args), None
+        if name == "cu_resume":
+            if os.environ.get("FAST_CU_ALLOW_AGENT_RESUME") != "1":
+                return {"ok": False, "error": "cu_resume is disabled for agents; ask the user to resume via the overlay or ./fast-cu-toggle (or set FAST_CU_ALLOW_AGENT_RESUME=1)"}, None
+            self.epoch.cancel("resume")
+            self.prefetch.clear()
+            return self.safety.resume(), None
+        if name in {
+            "cu_click",
+            "cu_move",
+            "cu_move_rel",
+            "cu_scroll",
+            "cu_drag_relative",
+            "cu_type",
+            "cu_click_text",
+            "cu_key",
+            "cu_stroke",
+            "cu_command_palette",
+        }:
+            blocked = self.safety.check()
+            if blocked is not None:
+                return blocked, None
+        if name == "cu_start_stream":
+            ok = self.capture.start(timeout_s=float(args.get("timeout_s", 20.0)))
+            return {"ok": ok, **self.capture.status()}, None
+        if name in {"cu_observe", "cu_batch", "cu_click_text", "cu_skill_run", "cu_goal", "cu_plan"}:
+            self._maybe_autostart_stream()
+        if name == "cu_observe":
+            return self.observe(args)
+        if name == "cu_click":
+            return self.click(args)
+        if name == "cu_click_text":
+            return self.click_text(args), None
+        if name == "cu_key":
+            return (
+                self.uinput.hold_keys(
+                    str(args.get("combo", "")),
+                    duration_ms=int(args.get("hold_ms", 0)),
+                    cancel_check=self._cancel_check(self.epoch.current_epoch),
+                ),
+                None,
+            )
+        if name == "cu_type":
+            return self.type_text(args), None
+        if name == "cu_move":
+            pt = self._resolve_point(args)
+            if pt is None:
+                return {"ok": False, "error": "provide x+y or rx+ry"}, None
+            self._sync_screen_size()
+            return self.uinput.move_to(pt[0], pt[1]), None
+        if name == "cu_move_rel":
+            self._sync_screen_size()
+            return (
+                self.uinput.move_relative(
+                    dx=int(args.get("dx", 0)),
+                    dy=int(args.get("dy", 0)),
+                    steps=int(args.get("steps", 12)),
+                    step_delay_ms=float(args.get("step_delay_ms", 4.0)),
+                    cancel_check=self._cancel_check(self.epoch.current_epoch),
+                ),
+                None,
+            )
+        if name == "cu_scroll":
+            pt = self._resolve_point(args)
+            self._sync_screen_size()
+            return (
+                self.uinput.scroll(
+                    dy=int(args.get("dy", 0)),
+                    dx=int(args.get("dx", 0)),
+                    x=pt[0] if pt else None,
+                    y=pt[1] if pt else None,
+                ),
+                None,
+            )
+        if name == "cu_drag_relative":
+            self._sync_screen_size()
+            return (
+                self.uinput.drag_relative(
+                    dx=int(args.get("dx", 0)),
+                    dy=int(args.get("dy", 0)),
+                    button=str(args.get("button", "left")),
+                    steps=int(args.get("steps", 12)),
+                    start_x=int(args["start_x"]) if args.get("start_x") is not None else None,
+                    start_y=int(args["start_y"]) if args.get("start_y") is not None else None,
+                    step_delay_ms=float(args.get("step_delay_ms", 4.0)),
+                    cancel_check=self._cancel_check(self.epoch.current_epoch),
+                ),
+                None,
+            )
+        if name == "cu_stroke":
+            self._sync_screen_size()
+            raw_pts = args.get("points") or []
+            pts = [(int(p[0]), int(p[1])) for p in raw_pts if isinstance(p, (list, tuple)) and len(p) >= 2]
+            stroke_kw = dict(
+                step_delay_ms=float(args.get("step_delay_ms", 1.5)),
+                interpolate_px=float(args.get("interpolate_px", 0.0)),
+                corner_dwell_ms=float(args.get("corner_dwell_ms", 0.0)),
+                end_dwell_ms=float(args.get("end_dwell_ms", 15.0)),
+                post_release_ms=float(args.get("post_release_ms", 40.0)),
+                cancel_check=self._cancel_check(self.epoch.current_epoch),
+            )
+            if str(args.get("delivery", "pointer")).lower() == "pen":
+                return self.uinput.pen_stroke(pts, **stroke_kw), None
+            return self.uinput.stroke(pts, button=str(args.get("button", "left")), **stroke_kw), None
+        if name == "cu_command_palette":
+            return self.command_palette(str(args.get("target", "kde"))), None
+        if name == "cu_batch":
+            return self._run_batch(args)
+        if name == "cu_dbus":
+            action = str(args.get("action", ""))
+            if action.strip().lower() == "clipboard_set":
+                blocked = self.safety.check()
+                if blocked is not None:
+                    return blocked, None
+            return deps.dbus_action(action, args.get("value")), None
+        if name == "cu_skill_save":
+            return (
+                self.skills.save(
+                    str(args.get("name", "")),
+                    args.get("steps", []),
+                    str(args.get("description", "")),
+                    bool(args.get("keep", False)),
+                    triggers=args.get("triggers"),
+                ),
+                None,
+            )
+        if name == "cu_skill_run":
+            rw = args.get("require_window")
+            self._batch_require_window = rw.strip() if isinstance(rw, str) else ""
+            self._batch_guard_checked = False
+            prev_epoch = self._active_epoch
+            self._active_epoch = self.epoch.ensure_epoch(args.get("epoch"))
+            try:
+                return self.skills.run(str(args.get("name", "")), args.get("params"), self.execute_step), None
+            finally:
+                self._active_epoch = prev_epoch
+                self._batch_require_window = ""
+                self._batch_guard_checked = False
+                self.uinput.release_all()
+        if name == "cu_start":
+            return self._run_start(args)
+        if name == "cu_goal":
+            res = deps.run_local_goal(
+                self,
+                goal=str(args.get("goal", "")),
+                require_window=str(args.get("require_window", "") or "").strip(),
+                roi=args.get("roi"),
+                max_steps=int(args.get("max_steps", 12)),
+                max_side=int(args.get("max_side", 672)),
+                thinking=None if args.get("thinking") is None else bool(args["thinking"]),
+                verify_done=bool(args.get("verify_done", True)),
+                settle_timeout_ms=int(args.get("settle_timeout_ms", 250)),
+                timeout_s=float(args.get("timeout_s", 20.0)),
+                epoch=args.get("epoch"),
+            )
+            return res, None
+
+        if name == "cu_plan":
+            res = deps.run_local_plan(
+                self,
+                goal=str(args.get("goal", "")),
+                require_window=str(args.get("require_window", "") or "").strip(),
+                execute=bool(args.get("execute", True)),
+                include_image=bool(args.get("include_image", True)),
+                roi=args.get("roi"),
+                max_side=int(args.get("max_side", 896)),
+                max_tokens=int(args.get("max_tokens", 1024)),
+                thinking=None if args.get("thinking") is None else bool(args["thinking"]),
+                profile=str(args.get("profile", "fast")),
+                timeout_s=float(args.get("timeout_s", 30.0)),
+                epoch=args.get("epoch"),
+            )
+            return res, None
+
+        if name == "cu_skill_list":
+            expired = self.skills.expire()
+            out = {"ok": True, "skills": self.skills.list_skills()}
+            if expired:
+                out["expired"] = expired
+            return out, None
+        if name == "cu_skill_delete":
+            return self.skills.delete(str(args.get("name", ""))), None
+        return {"ok": False, "error": f"unknown tool: {name}"}, None

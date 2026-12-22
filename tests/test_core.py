@@ -49,10 +49,10 @@ def setUpModule():
     _TMP_FILES.extend([tmp_pause, tmp_status, tmp_highlight, Path(tempfile.gettempdir()) / f"fast_cu_test_policy_{os.getpid()}.toml"])
     _ACCESS_PATCHES.extend([
         patch.dict(os.environ, {"FAST_CU_POLICY": str(tmp_policy)}),
-        patch("fast_cu.server.ask_user", return_value=False),
-        patch("fast_cu.server.CONFIRM_LOCK", Path(str(tmp_status) + ".confirm")),
+        patch("fast_cu.deps.ask_user", return_value=False),
+        patch("fast_cu.deps.CONFIRM_LOCK", Path(str(tmp_status) + ".confirm")),
         patch("os.access", side_effect=lambda p, m, *a, **k: False if str(p) == "/dev/uinput" else real_access(p, m, *a, **k)),
-        patch("fast_cu.server.focus_window_kwin", return_value={}),
+        patch("fast_cu.deps.focus_window_kwin", return_value={}),
         patch("fast_cu.kwin_bridge.focus_window_kwin", return_value={}),
         patch("fast_cu.safety.PAUSE_FILE", tmp_pause),
         patch("fast_cu.safety.STATUS_FILE", tmp_status),
@@ -239,7 +239,7 @@ class TestServerJsonRpc(unittest.TestCase):
     def setUp(self):
         from unittest.mock import patch
 
-        p = patch("fast_cu.server.list_windows_kwin", return_value=[])  # no real KWin: guard falls back to the patched watcher value
+        p = patch("fast_cu.deps.list_windows_kwin", return_value=[])  # no real KWin: guard falls back to the patched watcher value
         p.start()
         self.addCleanup(p.stop)
 
@@ -452,23 +452,23 @@ class TestServerJsonRpc(unittest.TestCase):
         self.assertEqual(rt._resolve_point({"anchor": "transform", "dx": 190, "dy": 35}), (2390, 475))
 
     def test_hot_reload_detects_mtime_change(self):
-        from fast_cu import grounding, server
+        from fast_cu import deps, grounding
 
-        server._MODULE_MTIMES.clear()
-        self.assertEqual(server._maybe_hot_reload(), [])
+        deps._MODULE_MTIMES.clear()
+        self.assertEqual(deps._maybe_hot_reload(), [])
         # Simulate file being newer than recorded mtime
-        server._MODULE_MTIMES[grounding.__name__] = 0.0
-        reloaded = server._maybe_hot_reload()
+        deps._MODULE_MTIMES[grounding.__name__] = 0.0
+        reloaded = deps._maybe_hot_reload()
         self.assertIn("grounding", reloaded)
         # Second call with no further change reloads nothing
-        self.assertEqual(server._maybe_hot_reload(), [])
+        self.assertEqual(deps._maybe_hot_reload(), [])
 
     def test_virtual_pen_status_and_schema(self):
-        from fast_cu import server
+        from fast_cu import schema
 
         rt = FastCuRuntime()
         self.assertIn("pen_open", rt.status()["uinput"])
-        tools = {t["name"]: t for t in server.TOOLS}
+        tools = {t["name"]: t for t in schema.TOOLS}
         self.assertIn("delivery", tools["cu_click"]["inputSchema"]["properties"])
         self.assertIn("delivery", tools["cu_stroke"]["inputSchema"]["properties"])
 
@@ -505,7 +505,7 @@ class TestServerJsonRpc(unittest.TestCase):
 
     def test_v051_gameplay_rel_look_holds_and_safety(self):
         import types
-        from fast_cu import server
+        from fast_cu import schema
         from fast_cu.input_ctrl import UInputController
         from fast_cu.safety import SafetyGuard
 
@@ -585,7 +585,7 @@ class TestServerJsonRpc(unittest.TestCase):
         self.assertEqual(ctrl._rel_ui.events[-1], (ecodes.EV_KEY, ecodes.KEY_LEFTSHIFT, 0))
 
         # 5. Schema, safety pause blocking cu_move_rel, and cu_batch wait_settled=False
-        tools = {t["name"]: t for t in server.TOOLS}
+        tools = {t["name"]: t for t in schema.TOOLS}
         self.assertIn("cu_move_rel", tools)
         self.assertIn("hold_ms", tools["cu_key"]["inputSchema"]["properties"])
         self.assertIn("hold_ms", tools["cu_click"]["inputSchema"]["properties"])
@@ -654,7 +654,7 @@ class TestServerJsonRpc(unittest.TestCase):
 
     def test_v053_window_guard_blocks_wrong_app_and_focus_aliases(self):
         from unittest.mock import patch
-        from fast_cu import server
+        from fast_cu import deps
 
         rt = FastCuRuntime()
         called_focus = []
@@ -666,8 +666,8 @@ class TestServerJsonRpc(unittest.TestCase):
         wrong_win = {"app_id": "equibop", "caption": "Discord"}
         right_win = {"app_id": "blender", "caption": "(Unsaved) — Blender 5.3.1"}
 
-        with patch.object(server, "active_window_kwin", return_value=wrong_win), patch.object(
-            server, "focus_window_kwin", side_effect=fake_focus
+        with patch.object(deps, "active_window_kwin", return_value=wrong_win), patch.object(
+            deps, "focus_window_kwin", side_effect=fake_focus
         ):
             res, _ = rt.handle_tool(
                 "cu_batch",
@@ -695,7 +695,7 @@ class TestServerJsonRpc(unittest.TestCase):
             self.assertFalse(aw_fail["ok"])
             self.assertTrue(aw_fail.get("window_mismatch"))
 
-        with patch.object(server, "active_window_kwin", return_value=right_win):
+        with patch.object(deps, "active_window_kwin", return_value=right_win):
             aw_ok = rt.execute_step({"op": "assert_window", "app_id": "blender"})
             self.assertTrue(aw_ok["ok"])
             ok_batch, _ = rt.handle_tool(
@@ -843,9 +843,9 @@ class TestServerJsonRpc(unittest.TestCase):
         rt.uinput = ctrl
         ctrl._ui = FakeUI()
         server_sleeps = []
-        with patch("fast_cu.server.clipboard_set", return_value={"ok": True}) as mock_clip_set, \
-             patch("fast_cu.server.clipboard_get", return_value={"ok": True, "output": "old"}), \
-             patch("fast_cu.server.time.sleep", side_effect=server_sleeps.append):
+        with patch("fast_cu.deps.clipboard_set", return_value={"ok": True}) as mock_clip_set, \
+             patch("fast_cu.deps.clipboard_get", return_value={"ok": True, "output": "old"}), \
+             patch("time.sleep", side_effect=server_sleeps.append):
             auto_res = rt.type_text({"text": "-0.55", "method": "auto", "submit": True})
             self.assertTrue(auto_res["ok"])
             self.assertEqual(auto_res["method"], "uinput_numpad")
@@ -866,7 +866,7 @@ class TestServerJsonRpc(unittest.TestCase):
         rt = server.FastCuRuntime()
         rt.uinput.type_numpad = lambda text, submit=False: {"ok": True, "method": "uinput_numpad"}
         sleeps = []
-        with patch("fast_cu.server.time.sleep", side_effect=sleeps.append):
+        with patch("time.sleep", side_effect=sleeps.append):
             rt.uinput.last_click_ts = _t.monotonic()  # click just happened -> must wait ~120 ms
             rt.type_text({"text": "0.32", "method": "numpad"})
             self.assertTrue(sleeps and sleeps[0] >= 0.09, sleeps)
@@ -895,9 +895,9 @@ class TestServerJsonRpc(unittest.TestCase):
         self.assertEqual(calls, [("num", "0.4"), ("key", "tab"), ("num", "0.8"), ("key", "enter")])
         # Explicit method="clipboard" must preserve literal \t/\n instead of splitting
         calls.clear()
-        with patch("fast_cu.server.clipboard_get", return_value={"ok": False}), \
-             patch("fast_cu.server.clipboard_set", return_value={"ok": True}) as mock_set, \
-             patch("fast_cu.server.time.sleep"):
+        with patch("fast_cu.deps.clipboard_get", return_value={"ok": False}), \
+             patch("fast_cu.deps.clipboard_set", return_value={"ok": True}) as mock_set, \
+             patch("time.sleep"):
             res_clip = rt.type_text({"text": "a\tb\n", "method": "clipboard"})
         self.assertTrue(res_clip["ok"])
         mock_set.assert_called_once_with("a\tb\n")
@@ -910,7 +910,7 @@ class TestServerJsonRpc(unittest.TestCase):
         rt, calls = self._rt_with_fake_input()
         rt.click = lambda s: (calls.append(("click", s["x"], s["y"], s["count"])) or {"ok": True}, None)
         sleeps = []
-        with patch("fast_cu.server.time.sleep", side_effect=sleeps.append):
+        with patch("time.sleep", side_effect=sleeps.append):
             rt.uinput.last_click_ts = _t.monotonic()
             res = rt.execute_step({"op": "set_fields", "x": 10, "y": 20, "values": [1, 2]})
         self.assertTrue(res["ok"], res)
@@ -932,7 +932,7 @@ class TestServerJsonRpc(unittest.TestCase):
             calls.append(("click_text", a["text"], a["dx"], a["count"]))
             return {"ok": True, "x": 2392, "y": 484, "grounding": "local_ocr"}
         rt.click_text = fake_click_text
-        with patch("fast_cu.server.time.sleep"):
+        with patch("time.sleep"):
             res_lbl = rt.execute_step({"op": "set_fields", "label": "Location X", "values": [-0.5, 0], "count": 1, "roi": [2100, 350, 300, 450]})
         self.assertTrue(res_lbl["ok"], res_lbl)
         self.assertEqual(res_lbl["anchor"], [2392, 484])
@@ -1038,8 +1038,8 @@ class TestServerJsonRpc(unittest.TestCase):
         img[20:30, 40:55] = [255, 128, 0]  # #ff8000 patch
         rt.capture.get_latest = lambda: types.SimpleNamespace(image=img, width=120, height=100, seq=1)
 
-        with patch("fast_cu.server.time.sleep"), \
-             patch("fast_cu.server.grounding.ocr_read_text", return_value={"ok": True, "text": "1600"}):
+        with patch("time.sleep"), \
+             patch("fast_cu.grounding.ocr_read_text", return_value={"ok": True, "text": "1600"}):
             res = rt.execute_step({
                 "op": "set_fields",
                 "fields": [{"label": "Breite", "value": 1600}, {"label": "Höhe", "value": 900}],
@@ -1088,7 +1088,7 @@ class TestServerJsonRpc(unittest.TestCase):
             {"ok": True, "window": {"app_id": "krita", "caption": "Canvas – Krita"}},
             {"ok": True, "window": {"app_id": "krita", "caption": "Erweiterter Farbwähler – Krita"}},
         ])
-        with patch("fast_cu.server.active_window_kwin", side_effect=lambda: next(win_seq)):
+        with patch("fast_cu.deps.active_window_kwin", side_effect=lambda: next(win_seq)):
             res, _ = rt.click({"x": 10, "y": 10, "detect_dialog": True})
         self.assertTrue(res["ok"])
         self.assertIn("window_changed", res)
@@ -1098,7 +1098,7 @@ class TestServerJsonRpc(unittest.TestCase):
         import types
         import numpy as np
         from unittest.mock import patch
-        from fast_cu import local_vlm, server
+        from fast_cu import local_vlm
 
         img = np.zeros((100, 120, 3), dtype=np.uint8)
         with patch.dict("os.environ", {"FAST_CU_VLM_URL": "http://127.0.0.1:11434/v1", "FAST_CU_VLM_MODEL": "qwen2.5vl:3b"}):
@@ -1147,7 +1147,7 @@ class TestServerJsonRpc(unittest.TestCase):
 
         # Mid-loop require_window abort
         rt._batch_require_window = "krita"
-        with patch("fast_cu.server.active_window_kwin", return_value={"app_id": "firefox", "caption": "Firefox"}):
+        with patch("fast_cu.deps.active_window_kwin", return_value={"app_id": "firefox", "caption": "Firefox"}):
             r_win = rt.execute_step({
                 "op": "repeat_until",
                 "until": {"type": "color", "hex": "#ff0000", "tol": 4},
@@ -1174,9 +1174,9 @@ class TestServerJsonRpc(unittest.TestCase):
             seen_roi["roi"] = roi
             return {"ok": True, "cx": 2000, "cy": 500, "raw": "80,500", "method": "local_vlm"}
 
-        with patch("fast_cu.server.find_text_in_image", return_value=[]), \
-             patch("fast_cu.server.ground_with_local_vlm", side_effect=fake_ground), \
-             patch("fast_cu.server.active_window_kwin", return_value={"app_id": "krita", "caption": "Krita", "x": 1920, "y": 0, "w": 2048, "h": 1108}):
+        with patch("fast_cu.deps.find_text_in_image", return_value=[]), \
+             patch("fast_cu.deps.ground_with_local_vlm", side_effect=fake_ground), \
+             patch("fast_cu.deps.active_window_kwin", return_value={"app_id": "krita", "caption": "Krita", "x": 1920, "y": 0, "w": 2048, "h": 1108}):
             res = rt.execute_step({"op": "locate_any", "text": "brush icon"})
         self.assertTrue(res["ok"])
         self.assertEqual(res["source"], "local_vlm")
@@ -1323,7 +1323,7 @@ class TestServerJsonRpc(unittest.TestCase):
                 return [Mark(id=1, x=40, y=30, w=20, h=10, label="New")]
             return []
 
-        with patch("fast_cu.server.find_text_in_image", side_effect=_fake_find), patch.object(
+        with patch("fast_cu.deps.find_text_in_image", side_effect=_fake_find), patch.object(
             rt, "_resolve_vlm_roi", return_value=[10, 10, 180, 80]
         ):
             res = rt.execute_step({"op": "locate_text", "text": "New", "roi": [0, 0, 20, 20]})
@@ -1356,8 +1356,8 @@ class TestServerJsonRpc(unittest.TestCase):
         rt._batch_require_window = "blender"
 
         # (a) focus_window matching require_window is allowed even when another window is active
-        with patch("fast_cu.server.active_window_kwin", return_value={"app_id": "antigravity", "caption": "IDE"}), patch(
-            "fast_cu.server.focus_window_kwin", return_value={"ok": True}
+        with patch("fast_cu.deps.active_window_kwin", return_value={"app_id": "antigravity", "caption": "IDE"}), patch(
+            "fast_cu.deps.focus_window_kwin", return_value={"ok": True}
         ):
             self.assertTrue(rt.execute_step({"op": "focus_window", "app_id": "blender"})["ok"])
             blocked = rt.execute_step({"op": "focus_window", "app_id": "discord"})
@@ -1375,7 +1375,7 @@ class TestServerJsonRpc(unittest.TestCase):
             return {"ok": True, "passed": True, "raw": "Yes", "latency_ms": 40.0, "method": "local_vlm"}
 
         rt.capture.inject_frame(f1)
-        with patch("fast_cu.server.check_with_local_vlm", side_effect=_fake_check):
+        with patch("fast_cu.deps.check_with_local_vlm", side_effect=_fake_check):
             rt.execute_step({"op": "vlm_check", "question": "q1"})
             rt.capture.inject_frame(f2)  # simulating trailing animation frame
             rt.execute_step({"op": "vlm_check", "question": "q2"})
@@ -1568,7 +1568,7 @@ class TestServerJsonRpc(unittest.TestCase):
         from pathlib import Path
         from unittest.mock import patch
         import numpy as np
-        from fast_cu import server
+        from fast_cu import deps
         from fast_cu.ui_map import UiMapStore
 
         rt, fake_in = self._rt_with_fake_input()
@@ -1585,8 +1585,8 @@ class TestServerJsonRpc(unittest.TestCase):
                     self.seq = 1
 
             rt.capture.get_latest = lambda: _Frame(img)
-            with patch.object(server, "active_window_kwin", return_value={"app_id": "test.paint", "x": 0, "y": 0, "w": 200, "h": 120}), \
-                 patch.object(server, "window_rect_in_capture", return_value=(0, 0, 200, 120)):
+            with patch.object(deps, "active_window_kwin", return_value={"app_id": "test.paint", "x": 0, "y": 0, "w": 200, "h": 120}), \
+                 patch.object(deps, "window_rect_in_capture", return_value=(0, 0, 200, 120)):
                 # Pass 1: color blob fallback -> learns provisional
                 r1 = rt.execute_step({"op": "smart_click", "key": "cyan_btn", "hex": "#00c8ff", "allow_vlm": False})
                 self.assertTrue(r1["ok"])
@@ -1620,7 +1620,7 @@ class TestServerJsonRpc(unittest.TestCase):
     def test_v070_repeat_until_vlm_forwards_max_side(self):
         from unittest.mock import patch
         import numpy as np
-        from fast_cu import server
+        from fast_cu import deps
 
         rt, _ = self._rt_with_fake_input()
         img = np.zeros((100, 100, 3), dtype=np.uint8)
@@ -1639,7 +1639,7 @@ class TestServerJsonRpc(unittest.TestCase):
             seen["max_side"] = max_side
             return {"ok": True, "passed": True}
 
-        with patch.object(server, "check_with_local_vlm", side_effect=_fake_check):
+        with patch.object(deps, "check_with_local_vlm", side_effect=_fake_check):
             res = rt._eval_predicate({"type": "vlm", "question": "done?", "max_side": 392})
         self.assertTrue(res["matched"])
         self.assertEqual(seen.get("max_side"), 392)
@@ -1647,7 +1647,7 @@ class TestServerJsonRpc(unittest.TestCase):
     def test_v071_detect_dialog_flat_dict_and_compare_resize_safety(self):
         from unittest.mock import patch
         import numpy as np
-        from fast_cu import local_vlm, server
+        from fast_cu import deps, local_vlm
 
         rt, _ = self._rt_with_fake_input()
         rt._active_app_id = lambda: "app.main"  # the gate must not consume the window sequence below
@@ -1656,14 +1656,14 @@ class TestServerJsonRpc(unittest.TestCase):
             {"app_id": "app.main", "caption": "Main"},
             {"app_id": "app.main", "caption": "Save Dialog"},
         ])
-        with patch.object(server, "active_window_kwin", side_effect=lambda: next(seq)):
+        with patch.object(deps, "active_window_kwin", side_effect=lambda: next(seq)):
             res, _ = rt.click({"x": 100, "y": 100, "detect_dialog": True})
         self.assertTrue(res["ok"])
         self.assertEqual(res["window_changed"]["to"], "Save Dialog")
 
         # (b) detect_dialog does not crash if active_window_kwin() returns None
         seq_none = iter([{"app_id": "app.main", "caption": "Main"}, None])
-        with patch.object(server, "active_window_kwin", side_effect=lambda: next(seq_none)):
+        with patch.object(deps, "active_window_kwin", side_effect=lambda: next(seq_none)):
             res2, _ = rt.click({"x": 100, "y": 100, "detect_dialog": True})
         self.assertTrue(res2["ok"])
         self.assertNotIn("window_changed", res2)
@@ -1697,7 +1697,7 @@ class TestServerJsonRpc(unittest.TestCase):
 
         rt = server.FastCuRuntime()
         wins = [{"caption": "x" * 200, "minimized": False}, {"caption": "gone", "minimized": True}, {"caption": "", "app_id": "python3.14", "minimized": False}]
-        with patch("fast_cu.server.list_windows_kwin", return_value=wins):
+        with patch("fast_cu.deps.list_windows_kwin", return_value=wins):
             r = rt.execute_step({"op": "list_windows"})
             self.assertEqual([len(w["caption"]) for w in r["windows"]], [60])
             self.assertEqual(len(rt.execute_step({"op": "list_windows", "all": True, "max_title": 5})["windows"]), 3)
@@ -1760,7 +1760,7 @@ class TestServerJsonRpc(unittest.TestCase):
 
     def test_v074_input_tools_require_window_or_reasoned_opt_out(self):
         from unittest.mock import patch
-        from fast_cu import server
+        from fast_cu import schema, server
 
         rt = server.FastCuRuntime()
         sent = []
@@ -1776,12 +1776,12 @@ class TestServerJsonRpc(unittest.TestCase):
         # 3. read-only batches need no guard
         self.assertTrue(rt.handle_tool("cu_batch", {"steps": [{"op": "sleep_ms", "ms": 0}]})[0]["ok"])
         # 4. one-shot tools check the active window themselves
-        with patch("fast_cu.server.active_window_kwin", return_value={"app_id": "org.kde.dolphin", "caption": "Home"}):
+        with patch("fast_cu.deps.active_window_kwin", return_value={"app_id": "org.kde.dolphin", "caption": "Home"}):
             r, _ = rt.handle_tool("cu_key", {"combo": "a", "require_window": "blender"})
             self.assertTrue(r.get("window_mismatch"))
         # 5. every guarded tool advertises the parameter
-        tools = {t["name"]: t for t in server.TOOLS}
-        for n in server._GUARDED_TOOLS:
+        tools = {t["name"]: t for t in schema.TOOLS}
+        for n in schema._GUARDED_TOOLS:
             self.assertIn("require_window", tools[n]["inputSchema"]["properties"], n)
             self.assertIn("unguarded_reason", tools[n]["inputSchema"]["properties"], n)
 
@@ -1791,7 +1791,7 @@ class TestServerJsonRpc(unittest.TestCase):
 
         rt = server.FastCuRuntime()
         win = {"app_id": "blender", "caption": "x", "x": 100, "y": 50, "w": 800, "h": 600}
-        with patch("fast_cu.server.active_window_kwin", return_value=win):
+        with patch("fast_cu.deps.active_window_kwin", return_value=win):
             out, err = rt._apply_window_relative({"op": "click", "wx": 10, "wy": 20, "wroi": [5, -100, 40, 30], "count": 2})
             self.assertIsNone(err)
             self.assertEqual((out["x"], out["y"], out["roi"], out["count"]), (110, 70, [105, 550, 40, 30], 2))
@@ -1801,11 +1801,11 @@ class TestServerJsonRpc(unittest.TestCase):
             self.assertIsNotNone(rt._apply_window_relative({"op": "click", "wx": 1})[1])
             same = {"op": "click", "x": 1, "y": 2}
             self.assertIs(rt._apply_window_relative(same)[0], same)
-        with patch("fast_cu.server.active_window_kwin", return_value=None):
+        with patch("fast_cu.deps.active_window_kwin", return_value=None):
             self.assertFalse(rt.execute_step({"op": "move", "wx": 1, "wy": 1})["ok"])
         stale = {"app_id": "blender", "caption": "x", "x": 2944, "y": 576, "w": 2056, "h": 1186}
         rt.capture.inject_frame(np.zeros((1152, 3968, 3), dtype=np.uint8))
-        with patch("fast_cu.server.active_window_kwin", return_value=stale):
+        with patch("fast_cu.deps.active_window_kwin", return_value=stale):
             self.assertIn("outside the capture", rt._apply_window_relative({"op": "click", "wx": 1, "wy": 1})[1]["error"])
 
     def test_v076_focus_window_allowed_first_in_guarded_batch(self):
@@ -1814,8 +1814,8 @@ class TestServerJsonRpc(unittest.TestCase):
 
         rt = server.FastCuRuntime()
         calls = []
-        with patch("fast_cu.server.active_window_kwin", return_value={"app_id": "com.anthropic.Claude", "caption": "c"}), \
-             patch("fast_cu.server.focus_window_kwin", side_effect=lambda q, class_only=False, force=False: calls.append(q) or {"ok": True, "window": {}}):
+        with patch("fast_cu.deps.active_window_kwin", return_value={"app_id": "com.anthropic.Claude", "caption": "c"}), \
+             patch("fast_cu.deps.focus_window_kwin", side_effect=lambda q, class_only=False, force=False: calls.append(q) or {"ok": True, "window": {}}):
             r, _ = rt.handle_tool("cu_batch", {"steps": [{"op": "focus_window", "window": "blender"}], "require_window": "blender", "wait_settled": False})
             self.assertTrue(r["ok"], r)
             self.assertEqual(calls, ["blender"])
@@ -1826,19 +1826,29 @@ class TestServerJsonRpc(unittest.TestCase):
             self.assertFalse(r["ok"])
 
     def test_v077_window_hit_timing_table_and_restart_hint(self):
-        from fast_cu import server
+        from fast_cu import batch_helpers, deps
         from fast_cu.timing import PROFILES, timing_for
 
         ff = {"app_id": "firefox", "caption": "Blender tutorial - Mozilla Firefox"}
         bl = {"app_id": "blender", "caption": "(Unsaved) - Blender 5.3.1"}
-        self.assertFalse(server.window_hit("blender", ff))  # caption alone must not match
-        self.assertTrue(server.window_hit("blender", bl))
-        self.assertTrue(server.window_hit("title:tutorial", ff))
-        self.assertFalse(server.window_hit("blender", None))
+        self.assertFalse(batch_helpers.window_hit("blender", ff))  # caption alone must not match
+        self.assertTrue(batch_helpers.window_hit("blender", bl))
+        self.assertTrue(batch_helpers.window_hit("title:tutorial", ff))
+        self.assertFalse(batch_helpers.window_hit("blender", None))
         self.assertEqual(timing_for("fast", 0.5).click_wait, PROFILES["fast"].click_wait / 2)
         self.assertEqual(timing_for("nope").chord_gap, PROFILES["balanced"].chord_gap)
         self.assertGreater(PROFILES["safe"].click_wait, PROFILES["balanced"].click_wait)
-        self.assertEqual(server._stale_core_files(), [])
+        self.assertEqual(deps._stale_core_files(), [])
+
+    def test_runtime_reaches_patchable_functions_only_through_deps(self):
+        import ast
+        from fast_cu import deps
+        root = Path(deps.__file__).parent
+        shared = {a.name for n in ast.parse((root / "deps.py").read_text()).body if isinstance(n, ast.ImportFrom) and n.module for a in n.names}
+        for f in [root / "server.py", root / "rpc.py", *root.glob("runtime*.py")]:
+            direct = {a.name for n in ast.walk(ast.parse(f.read_text())) if isinstance(n, ast.ImportFrom) for a in n.names}
+            # a direct import would dodge the test patches (real input!) and hot reload
+            self.assertEqual(direct & shared, set(), f.name)
 
     def test_v078_guard_refocus_uses_class_only_and_rejects_true(self):
         from unittest.mock import patch
@@ -1846,8 +1856,8 @@ class TestServerJsonRpc(unittest.TestCase):
 
         rt = server.FastCuRuntime()
         seen = []
-        with patch("fast_cu.server.active_window_kwin", return_value={"app_id": "firefox", "caption": "Blender tutorial"}), \
-             patch("fast_cu.server.focus_window_kwin", side_effect=lambda q, class_only=False, force=False: seen.append((q, class_only)) or {}):
+        with patch("fast_cu.deps.active_window_kwin", return_value={"app_id": "firefox", "caption": "Blender tutorial"}), \
+             patch("fast_cu.deps.focus_window_kwin", side_effect=lambda q, class_only=False, force=False: seen.append((q, class_only)) or {}):
             ok, _ = rt._active_matches("blender")
             self.assertFalse(ok)
             rt._active_matches("title:zzz")
@@ -1887,10 +1897,10 @@ class TestServerJsonRpc(unittest.TestCase):
         r = rt.execute_step({"op": "x", "expect": {"changed": True, "within_ms": 150}})
         self.assertEqual(r["expect_failed"], "no visible change")
         # text present / gone via the OCR helper
-        with patch("fast_cu.server.find_text_in_image", return_value=[object()]):
+        with patch("fast_cu.deps.find_text_in_image", return_value=[object()]):
             self.assertTrue(rt.execute_step({"op": "x", "expect": {"text": "Mesh", "within_ms": 150}})["ok"])
             self.assertFalse(rt.execute_step({"op": "x", "expect": {"gone": "Mesh", "within_ms": 100}})["ok"])
-        with patch("fast_cu.server.find_text_in_image", return_value=[]):
+        with patch("fast_cu.deps.find_text_in_image", return_value=[]):
             self.assertTrue(rt.execute_step({"op": "x", "expect": {"gone": "Mesh", "within_ms": 150}})["ok"])
         # effect report
         rt.capture.inject_frame(base)
@@ -1909,13 +1919,13 @@ class TestServerJsonRpc(unittest.TestCase):
         rt = server.FastCuRuntime()
         rt.capture.inject_frame(np.zeros((60, 80, 3), dtype=np.uint8))
         rt._execute_step_core = lambda st: {"ok": True}
-        with patch("fast_cu.server.find_text_in_image", return_value=[]) as ocr:
+        with patch("fast_cu.deps.find_text_in_image", return_value=[]) as ocr:
             r = rt.execute_step({"op": "x", "expect": {"text": "Mesh", "roi": [0, 0, 40, 30], "within_ms": 400}})
         self.assertFalse(r["ok"])
         self.assertLessEqual(ocr.call_count, 2)  # first read only; pixels never changed, so no re-OCR
 
     def test_v082_repeat_expands_template(self):
-        from fast_cu.server import expand_repeat
+        from fast_cu.batch_helpers import expand_repeat
 
         out = expand_repeat([
             {"op": "key", "combo": "a"},
@@ -1928,7 +1938,7 @@ class TestServerJsonRpc(unittest.TestCase):
         self.assertEqual(out[4]["values"], [2])
 
     def test_v083_compare_read_values(self):
-        from fast_cu.server import compare_read_values
+        from fast_cu.batch_helpers import compare_read_values
 
         vals = [0.1, 1.55, 0.8, -90, 0, -20, 0.03, 0.03, 0.2]
         # real OCR of Blender's panel: decimal points and zero rows lost
@@ -1944,16 +1954,16 @@ class TestServerJsonRpc(unittest.TestCase):
 
         rt = server.FastCuRuntime()
         chat, blender = {"app_id": "com.anthropic.Claude"}, {"app_id": "blender"}
-        with patch("fast_cu.server.active_window_kwin", side_effect=[chat, blender]), patch("fast_cu.server.focus_window_kwin") as fw:
+        with patch("fast_cu.deps.active_window_kwin", side_effect=[chat, blender]), patch("fast_cu.deps.focus_window_kwin") as fw:
             rt.handle_tool("cu_batch", {"steps": [{"op": "sleep_ms", "ms": 1}], "require_window": "blender"})
         fw.assert_not_called()  # off by default
         with patch.dict("os.environ", {"FAST_CU_RESTORE_FOCUS": "1"}), \
-             patch("fast_cu.server.active_window_kwin", side_effect=[chat, blender]), patch("fast_cu.server.focus_window_kwin") as fw:
+             patch("fast_cu.deps.active_window_kwin", side_effect=[chat, blender]), patch("fast_cu.deps.focus_window_kwin") as fw:
             rt.handle_tool("cu_batch", {"steps": [{"op": "sleep_ms", "ms": 1}], "require_window": "blender"})
         fw.assert_called_once_with("com.anthropic.Claude", class_only=True)
         # somebody else took focus meanwhile (the user): leave it alone
         with patch.dict("os.environ", {"FAST_CU_RESTORE_FOCUS": "1"}), \
-             patch("fast_cu.server.active_window_kwin", side_effect=[chat, {"app_id": "firefox"}]), patch("fast_cu.server.focus_window_kwin") as fw:
+             patch("fast_cu.deps.active_window_kwin", side_effect=[chat, {"app_id": "firefox"}]), patch("fast_cu.deps.focus_window_kwin") as fw:
             rt.handle_tool("cu_batch", {"steps": [{"op": "sleep_ms", "ms": 1}], "require_window": "blender"})
         fw.assert_not_called()
 
@@ -1963,13 +1973,13 @@ class TestServerJsonRpc(unittest.TestCase):
 
         rt = server.FastCuRuntime()
         stale, live = {"app_id": "com.anthropic.Claude"}, [{"app_id": "blender", "active": True}, {"app_id": "x", "active": False}]
-        with patch("fast_cu.server.active_window_kwin", return_value=stale), patch("fast_cu.server.list_windows_kwin", return_value=live), \
-             patch("fast_cu.server.focus_window_kwin") as fw:
+        with patch("fast_cu.deps.active_window_kwin", return_value=stale), patch("fast_cu.deps.list_windows_kwin", return_value=live), \
+             patch("fast_cu.deps.focus_window_kwin") as fw:
             ok, aw = rt._active_matches("blender")
         self.assertTrue(ok)
         fw.assert_not_called()  # no raise needed: it already had focus
-        with patch("fast_cu.server.active_window_kwin", return_value=stale), patch("fast_cu.server.list_windows_kwin", return_value=[{"app_id": "firefox", "active": True}]), \
-             patch("fast_cu.server.focus_window_kwin"):
+        with patch("fast_cu.deps.active_window_kwin", return_value=stale), patch("fast_cu.deps.list_windows_kwin", return_value=[{"app_id": "firefox", "active": True}]), \
+             patch("fast_cu.deps.focus_window_kwin"):
             self.assertFalse(rt._active_matches("blender")[0])  # live says firefox: still blocked
 
     def test_v086_stale_watcher_saying_target_does_not_pass_guard(self):
@@ -1977,9 +1987,9 @@ class TestServerJsonRpc(unittest.TestCase):
         from fast_cu import server
 
         rt = server.FastCuRuntime()
-        with patch("fast_cu.server.active_window_kwin", return_value={"app_id": "blender"}), \
-             patch("fast_cu.server.list_windows_kwin", return_value=[{"app_id": "firefox", "active": True}]), \
-             patch("fast_cu.server.focus_window_kwin"):
+        with patch("fast_cu.deps.active_window_kwin", return_value={"app_id": "blender"}), \
+             patch("fast_cu.deps.list_windows_kwin", return_value=[{"app_id": "firefox", "active": True}]), \
+             patch("fast_cu.deps.focus_window_kwin"):
             self.assertFalse(rt._active_matches("blender")[0])
 
     def test_v087_expect_vlm(self):
@@ -1989,11 +1999,11 @@ class TestServerJsonRpc(unittest.TestCase):
         rt = server.FastCuRuntime()
         rt.capture.inject_frame(np.zeros((60, 80, 3), dtype=np.uint8))
         rt._execute_step_core = lambda st: {"ok": True}
-        with patch("fast_cu.server.check_with_local_vlm", return_value={"ok": True, "passed": True, "raw": "Yes"}) as vlm:
+        with patch("fast_cu.deps.check_with_local_vlm", return_value={"ok": True, "passed": True, "raw": "Yes"}) as vlm:
             r = rt.execute_step({"op": "x", "expect": {"vlm": "Is there a hat?", "within_ms": 300}})
         self.assertTrue(r["ok"], r)
         self.assertEqual(vlm.call_args.args[1], "Is there a hat?")
-        with patch("fast_cu.server.check_with_local_vlm", return_value={"ok": True, "passed": False, "raw": "NO"}):
+        with patch("fast_cu.deps.check_with_local_vlm", return_value={"ok": True, "passed": False, "raw": "NO"}):
             r = rt.execute_step({"op": "x", "expect": {"vlm": "Is there a hat?", "within_ms": 200}})
         self.assertFalse(r["ok"])
         self.assertIn("vlm 'Is there a hat?' -> NO", r["expect_failed"])
@@ -2015,11 +2025,11 @@ class TestServerJsonRpc(unittest.TestCase):
 
         rt = server.FastCuRuntime()
         rt.capture.inject_frame(np.zeros((60, 80, 3), dtype=np.uint8))
-        with patch("fast_cu.server.query_local_vlm", return_value={"ok": True, "text": "a grey screen", "latency_ms": 12.0}):
+        with patch("fast_cu.deps.query_local_vlm", return_value={"ok": True, "text": "a grey screen", "latency_ms": 12.0}):
             out, img = rt.handle_tool("cu_batch", {"steps": [{"op": "sleep_ms", "ms": 1}], "vlm_end": "What is shown?", "wait_settled": False})
         self.assertIsNone(img)
         self.assertEqual(out["vlm"]["text"], "a grey screen")
-        with patch("fast_cu.server.query_local_vlm", return_value={"ok": False, "error": "FAST_CU_VLM_URL is not set"}):
+        with patch("fast_cu.deps.query_local_vlm", return_value={"ok": False, "error": "FAST_CU_VLM_URL is not set"}):
             out, _ = rt.handle_tool("cu_batch", {"steps": [{"op": "sleep_ms", "ms": 1}], "vlm_end": "x", "wait_settled": False})
         self.assertIn("observe_end", out["vlm"]["hint"])
 
@@ -2031,14 +2041,14 @@ class TestServerJsonRpc(unittest.TestCase):
 
     def test_v091_instructions_and_one_time_image_tip(self):
         from unittest.mock import patch
-        from fast_cu import server
+        from fast_cu import rpc, server
 
         with patch("fast_cu.local_vlm.vlm_configured", return_value=True):
-            txt = server.build_instructions()
+            txt = rpc.build_instructions()
             self.assertIn("vlm_end", txt)
             self.assertLess(len(txt), 700)  # ~150 tokens, once per session
         with patch("fast_cu.local_vlm.vlm_configured", return_value=False):
-            self.assertNotIn("vlm", server.build_instructions().lower())  # no VLM: do not mention it
+            self.assertNotIn("vlm", rpc.build_instructions().lower())  # no VLM: do not mention it
         rt = server.FastCuRuntime()
         rt.capture.inject_frame(np.zeros((60, 80, 3), dtype=np.uint8))
         with patch("fast_cu.local_vlm.vlm_configured", return_value=True):
@@ -2079,9 +2089,9 @@ class TestServerJsonRpc(unittest.TestCase):
         # vlm_end waits for settle on mutating batch without observe_end (exercise real wait_until_settled!)
         rt.capture.inject_frame(img)
         rt._execute_step_core = lambda st: {"ok": True}
-        with patch("fast_cu.server.active_window_kwin", return_value={"app_id": "blender"}), \
-             patch("fast_cu.server.list_windows_kwin", return_value=[{"app_id": "blender", "active": True}]) as lw, \
-             patch("fast_cu.server.query_local_vlm", return_value={"ok": True, "text": "ok", "latency_ms": 5.0}):
+        with patch("fast_cu.deps.active_window_kwin", return_value={"app_id": "blender"}), \
+             patch("fast_cu.deps.list_windows_kwin", return_value=[{"app_id": "blender", "active": True}]) as lw, \
+             patch("fast_cu.deps.query_local_vlm", return_value={"ok": True, "text": "ok", "latency_ms": 5.0}):
             out, _ = rt.handle_tool(
                 "cu_batch",
                 {
@@ -2133,8 +2143,8 @@ class TestServerJsonRpc(unittest.TestCase):
 
         # compact cu_batch output must keep set_fields warnings (no_visible_change)
         rt._execute_step_core = lambda st: {"ok": True, "fields": 3, "no_visible_change": True} if st.get("op") == "set_fields" else {"ok": True}
-        with patch("fast_cu.server.active_window_kwin", return_value={"app_id": "blender"}), \
-             patch("fast_cu.server.list_windows_kwin", return_value=[{"app_id": "blender", "active": True}]):
+        with patch("fast_cu.deps.active_window_kwin", return_value={"app_id": "blender"}), \
+             patch("fast_cu.deps.list_windows_kwin", return_value=[{"app_id": "blender", "active": True}]):
             bout, _ = rt.handle_tool(
                 "cu_batch",
                 {"require_window": "blender", "steps": [{"op": "key", "combo": "a"}, {"op": "set_fields", "values": [1, 2, 3], "x": 10, "y": 10}]},
@@ -2203,9 +2213,9 @@ class TestServerJsonRpc(unittest.TestCase):
             self.assertFalse(res_oob["ok"])
 
         # cu_batch auto-settles before observe_end on mutating batches even when wait_settled=False
-        with patch("fast_cu.server.active_window_kwin", return_value={"app_id": "blender"}), \
-             patch("fast_cu.server.list_windows_kwin", return_value=[{"app_id": "blender", "active": True}]), \
-             patch("fast_cu.server.wait_until_settled", return_value={"ok": True, "elapsed_ms": 80}) as mock_settle, \
+        with patch("fast_cu.deps.active_window_kwin", return_value={"app_id": "blender"}), \
+             patch("fast_cu.deps.list_windows_kwin", return_value=[{"app_id": "blender", "active": True}]), \
+             patch("fast_cu.deps.wait_until_settled", return_value={"ok": True, "elapsed_ms": 80}) as mock_settle, \
              patch.object(rt2, "observe", return_value=({"ok": True}, None)):
             rt2._execute_step_core = lambda st: {"ok": True}
             rt2.handle_tool(
@@ -2216,16 +2226,16 @@ class TestServerJsonRpc(unittest.TestCase):
 
         # Coordinate-free click/hold refuses to click when cursor is outside require_window (e.g. taskbar / other monitor)
         mc_win = {"app_id": "com.mojang.minecraft", "x": 1920, "y": 0, "w": 2048, "h": 1108}
-        with patch("fast_cu.server.active_window_kwin", return_value=mc_win), \
-             patch("fast_cu.server.cursor_pos_kwin", return_value=(400, 1090)), \
-             patch("fast_cu.server.wait_cursor_pos_update", return_value=None), \
+        with patch("fast_cu.deps.active_window_kwin", return_value=mc_win), \
+             patch("fast_cu.deps.cursor_pos_kwin", return_value=(400, 1090)), \
+             patch("fast_cu.deps.wait_cursor_pos_update", return_value=None), \
              patch.object(rt2.uinput, "rel_button", return_value={"ok": True}) as mock_rb:
             out_out, _ = rt2.click({"button": "right", "require_window": "minecraft"})
             self.assertFalse(out_out["ok"])
             self.assertTrue(out_out.get("cursor_outside_window"))
             self.assertFalse(mock_rb.called)
-        with patch("fast_cu.server.active_window_kwin", return_value=mc_win), \
-             patch("fast_cu.server.cursor_pos_kwin", return_value=(2944, 554)), \
+        with patch("fast_cu.deps.active_window_kwin", return_value=mc_win), \
+             patch("fast_cu.deps.cursor_pos_kwin", return_value=(2944, 554)), \
              patch.object(rt2.uinput, "rel_button", return_value={"ok": True}) as mock_rb:
             out_in, _ = rt2.click({"button": "right", "require_window": "minecraft"})
             self.assertTrue(out_in["ok"])
@@ -2324,7 +2334,7 @@ class TestServerJsonRpc(unittest.TestCase):
         self.assertEqual(calls, [("move", 300, 200), ("click", 300, 200, "left", 2), ("scroll", -1, 3)])
 
         # 10) vlm_end yes/no question routes to check_with_local_vlm fast-path
-        with patch("fast_cu.server.check_with_local_vlm", return_value={"ok": True, "passed": True, "raw": "Yes", "latency_ms": 11.0}) as cvlm:
+        with patch("fast_cu.deps.check_with_local_vlm", return_value={"ok": True, "passed": True, "raw": "Yes", "latency_ms": 11.0}) as cvlm:
             out_yn, _ = rt.handle_tool("cu_batch", {"steps": [{"op": "sleep_ms", "ms": 1}], "vlm_end": "Is it orange?", "wait_settled": False})
         self.assertTrue(out_yn["vlm"]["fast"])
         self.assertTrue(out_yn["vlm"]["passed"])
@@ -2650,10 +2660,10 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
 
         # cursor guard passes after_seq kwarg
         rt = FastCuRuntime()
-        with patch("fast_cu.server.active_window_kwin", return_value={"app_id": "blender", "x": 100, "y": 100, "w": 500, "h": 500}), \
-             patch("fast_cu.server.cursor_pos_kwin", return_value=(10, 10)), \
+        with patch("fast_cu.deps.active_window_kwin", return_value={"app_id": "blender", "x": 100, "y": 100, "w": 500, "h": 500}), \
+             patch("fast_cu.deps.cursor_pos_kwin", return_value=(10, 10)), \
              patch("fast_cu.kwin_bridge.cursor_seq", return_value=7), \
-             patch("fast_cu.server.wait_cursor_pos_update", return_value=(200, 200)) as mock_wait:
+             patch("fast_cu.deps.wait_cursor_pos_update", return_value=(200, 200)) as mock_wait:
             err = rt._check_cursor_in_window("blender")
         self.assertIsNone(err)
         mock_wait.assert_called_once_with(timeout_s=0.025, after_seq=7)
@@ -2681,7 +2691,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         with patch.dict("os.environ", {"FAST_CU_GOAL_THINKING": "1", "FAST_CU_VLM_URL": "http://127.0.0.1:11435/v1"}):
             with patch.object(rt.safety, "check", return_value=None), \
                  patch.object(rt, "_maybe_autostart_stream", return_value=False), \
-                 patch("fast_cu.server.run_local_goal", return_value={"ok": True}) as mock_goal:
+                 patch("fast_cu.deps.run_local_goal", return_value={"ok": True}) as mock_goal:
                 resp2 = handle_jsonrpc(
                     {
                         "jsonrpc": "2.0",
@@ -2904,7 +2914,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         import time
         import types
         from unittest.mock import MagicMock, patch
-        from fast_cu import server
+        from fast_cu import deps, server
 
         rt = server.FastCuRuntime()
         rt.safety.is_paused = lambda: False
@@ -2942,7 +2952,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         rt._active_app_and_rect = lambda _s: ("blender", None)
 
         # servo_scroll_to cancels mid-loop
-        with patch.object(server, "find_text_in_image", return_value=[]):
+        with patch.object(deps, "find_text_in_image", return_value=[]):
             sres = rt.servo_scroll_to(text="NeverFound", max_scrolls=10, settle_ms=50.0)
         self.assertFalse(sres["ok"])
         self.assertTrue(sres.get("cancelled"))
@@ -3078,7 +3088,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         import tempfile
         import types
         from unittest.mock import patch
-        from fast_cu import server
+        from fast_cu import safety, server
         from fast_cu.fast_start import check_batch_optimistic
         from fast_cu.skills import SkillStore
 
@@ -3173,7 +3183,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             self.assertEqual(rt.epoch.snapshot()["last_prefetch_status"], "frame_sig_changed")
 
             # (3) Takeover PAUSE -> cu_resume invalidates pre-pause epoch (0 stray clicks)
-            rt.safety = server.SafetyGuard(pause_file=tmp_dir / "PAUSE", status_file=tmp_dir / "STATUS.json")
+            rt.safety = safety.SafetyGuard(pause_file=tmp_dir / "PAUSE", status_file=tmp_dir / "STATUS.json")
             pre_ep = rt.epoch.advance("before takeover")
             clicked: list[dict] = []
             rt.execute_step = lambda st: (clicked.append(st) or {"ok": True})
@@ -3319,7 +3329,7 @@ class TestWaitAndWatch(unittest.TestCase):
                 "then": [{"op": "key", "combo": "esc"}]}
         self.assertTrue(rt.handle_tool("cu_watch", args)[0]["ok"])
         with patch("fast_cu.watch.compute_frame_diff_ratio", return_value=1.0), \
-             patch("fast_cu.server.active_window_kwin", return_value={"app_id": "blender"}):
+             patch("fast_cu.deps.active_window_kwin", return_value={"app_id": "blender"}):
             rt.watchers.tick()
             self.assertEqual(rt.pressed, [])  # other window in front
             win = {"app_id": "blender"}
@@ -3400,7 +3410,7 @@ class TestPolicy(unittest.TestCase):
         self.assertTrue(res["denied"], res)
 
         rt = self._rt()
-        with patch("fast_cu.server.ask_user", return_value=False) as ask:
+        with patch("fast_cu.deps.ask_user", return_value=False) as ask:
             for call in (lambda: rt.uinput.press_combo("enter"), lambda: rt.type_text({"text": "rm -rf x", "submit": True})):
                 with self.assertRaises(BaseException) as cm:
                     call()
@@ -3408,7 +3418,7 @@ class TestPolicy(unittest.TestCase):
             self.assertEqual(ask.call_count, 2)
             res, _ = rt.handle_tool("cu_batch", {"require_window": "konsole", "steps": [{"op": "key", "combo": "enter"}]})
             self.assertTrue(res["denied"], res)
-        with patch("fast_cu.server.ask_user", return_value=True), patch.object(rt.uinput, "_ensure_open", return_value=False):
+        with patch("fast_cu.deps.ask_user", return_value=True), patch.object(rt.uinput, "_ensure_open", return_value=False):
             rt.uinput.press_combo("enter")  # allowed: reaches the (absent) device instead of raising
 
     def test_click_is_judged_by_what_is_on_screen(self):
@@ -3417,7 +3427,7 @@ class TestPolicy(unittest.TestCase):
 
         rt = self._rt(app="firefox")
         rt.capture.get_latest = lambda: types.SimpleNamespace(image=np.zeros((200, 300, 3), dtype=np.uint8))
-        with patch("fast_cu.server.grounding.ocr_read_text", return_value={"text": "Konto löschen"}):
+        with patch("fast_cu.grounding.ocr_read_text", return_value={"text": "Konto löschen"}):
             with self.assertRaises(BaseException):
                 rt.uinput.move_and_click(100, 100)
 
@@ -3434,8 +3444,8 @@ class TestPolicy(unittest.TestCase):
         rt = self._rt()
         first = {"app_id": "konsole", "pid": 1, "caption": "build", "active": True}
         sibling = {**first, "caption": "ssh prod"}
-        with patch("fast_cu.server.ask_user", return_value=True), \
-             patch("fast_cu.server.list_windows_kwin", side_effect=[[first], [sibling], [sibling]]), \
+        with patch("fast_cu.deps.ask_user", return_value=True), \
+             patch("fast_cu.deps.list_windows_kwin", side_effect=[[first], [sibling], [sibling]]), \
              patch.object(rt.uinput, "_ensure_open", return_value=False):
             with self.assertRaises(BaseException) as cm:
                 rt.uinput.press_combo("enter")

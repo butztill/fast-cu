@@ -1,0 +1,202 @@
+"""JSON-RPC 2.0 over stdio: requests, tool results and the serve loop."""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import threading
+from typing import Any, Optional
+
+try:
+    import orjson as _orjson
+except Exception:
+    _orjson = None
+
+from . import __version__, local_vlm
+from .batch_helpers import expand_repeat, is_step_read_only
+from .deps import _maybe_hot_reload, _stale_core_files
+from .runtime import FastCuRuntime
+from .schema import PROTOCOL_VERSION, TOOLS, _AGENT_HIDDEN, _BATCH_COVERED, _READ_ONLY_OPS
+
+
+def build_instructions() -> str:
+    """Short text every MCP client puts into the agent's context once per session (token cost ~120)."""
+    text = (
+        "fast-cu drives the desktop with virtual input. Always pass require_window (target app_id substring). "
+        "Put steps in one cu_batch; after menus/dropdowns/tabs add expect:{text|changed|color} instead of sleeps."
+    )
+    if local_vlm.vlm_configured():
+        text += (
+            " Prefer vlm_end/vlm_check/expect:{vlm} (one yes/no question, text only); "
+            "when an image is needed (observe_end), use mode:\"window\" or \"roi\" on multi-monitor."
+        )
+    else:
+        text += " Check results with expect:{text} or observe_end mode:\"window\"/\"roi\"."
+    return text
+
+
+def handle_jsonrpc(req: dict, runtime: FastCuRuntime) -> Optional[dict]:
+    """Process a single JSON-RPC 2.0 request and return a response dict (or None for notifications)."""
+    method = req.get("method")
+    req_id = req.get("id")
+    params = req.get("params") or {}
+
+    if method == "notifications/initialized":
+        return None
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fast-cu", "version": __version__},
+                "instructions": build_instructions(),
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    if method == "tools/list":
+        allow_resume = os.environ.get("FAST_CU_ALLOW_AGENT_RESUME") == "1"
+        base = TOOLS if allow_resume else [t for t in TOOLS if t["name"] not in _AGENT_HIDDEN]
+        shown = base if os.environ.get("FAST_CU_ALL_TOOLS") == "1" else [t for t in base if t["name"] not in _BATCH_COVERED]
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": shown}}
+
+    if method == "tools/call":
+        try:
+            reloaded = _maybe_hot_reload()
+        except Exception:
+            reloaded = []
+        name = params.get("name", "")
+        args = params.get("arguments") or {}
+        try:
+            if name == "cu_batch":
+                mutating_call = any(not is_step_read_only(st, _READ_ONLY_OPS, for_pause=True) for st in expand_repeat(args.get("steps") or []))
+            else:
+                mutating_call = name in {
+                    "cu_click",
+                    "cu_move",
+                    "cu_move_rel",
+                    "cu_scroll",
+                    "cu_drag_relative",
+                    "cu_type",
+                    "cu_click_text",
+                    "cu_key",
+                    "cu_stroke",
+                    "cu_command_palette",
+                    "cu_skill_run",
+                    "cu_goal",
+                    "cu_plan",
+                }
+            if name not in {"cu_status", "cu_pause", "cu_resume", "cu_cancel", "cu_prefetch"}:
+                runtime._busy = mutating_call
+                runtime.safety.write_status(name, busy=mutating_call)
+            payload, img = runtime.handle_tool(name, args)
+            if runtime.watchers.events:
+                payload["watch_events"] = runtime.watchers.pop_events()
+            if reloaded and isinstance(payload, dict):
+                payload["hot_reloaded"] = reloaded
+            stale = _stale_core_files()
+            if stale and isinstance(payload, dict):
+                payload["restart_needed"] = f"{', '.join(stale)} changed on disk; reload the MCP server to use it"
+            runtime._busy = False
+            if name not in {"cu_pause"}:
+                runtime.safety.write_status("paused" if runtime.safety.is_paused() else name, busy=False)
+            _dumps = (lambda obj: _orjson.dumps(obj).decode("utf-8")) if _orjson is not None else (lambda obj: json.dumps(obj, ensure_ascii=False))
+            content: list[dict] = [{"type": "text", "text": _dumps(payload)}]
+            if img is not None:
+                content.append({"type": "image", "data": img["data_base64"], "mimeType": img["mime_type"]})
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": content, "isError": not payload.get("ok", True)},
+            }
+        except Exception as exc:
+            runtime._busy = False
+            if name not in {"cu_pause"}:
+                runtime.safety.write_status("paused" if runtime.safety.is_paused() else name, busy=False)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)})}],
+                    "isError": True,
+                },
+            }
+
+    if req_id is None:
+        return None
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+_URGENT_TOOLS = frozenset({"cu_cancel", "cu_pause"})
+
+
+def serve(runtime: FastCuRuntime, lines: Any, out: Any) -> None:
+    """Stdio loop. A reader thread lets cancel/pause act while a call is still running; calls run one at a time here."""
+    inbox: queue.Queue = queue.Queue()
+    lock = threading.Lock()
+    state: dict[str, Any] = {"stops": 0, "running": None}
+    dropped: set = set()  # request ids the client cancelled; they get no response
+
+    def send(resp: Optional[dict]) -> None:
+        if resp is not None:
+            with lock:
+                out.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                out.flush()
+
+    def result(req_id: Any, payload: dict) -> dict:
+        content = [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"content": content, "isError": not payload.get("ok", True)}}
+
+    def stop(tool: str, args: dict) -> dict:
+        try:
+            return runtime.handle_tool(tool, args)[0]
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def read() -> None:
+        try:
+            for raw in lines:
+                try:
+                    req = json.loads(raw)
+                    method, params = req.get("method"), req.get("params") or {}
+                except (json.JSONDecodeError, AttributeError):
+                    continue
+                if method == "notifications/cancelled":  # e.g. the user pressed Esc in the client
+                    rid = params.get("requestId")
+                    dropped.add(rid)
+                    if rid is not None and rid == state["running"]:
+                        stop("cu_cancel", {"reason": "cancelled by client"})
+                elif method == "tools/call" and params.get("name") in _URGENT_TOOLS:
+                    state["stops"] += 1
+                    send(result(req.get("id"), stop(params["name"], params.get("arguments") or {})))
+                else:
+                    inbox.put((state["stops"], req))
+        finally:
+            inbox.put(None)
+
+    threading.Thread(target=read, name="fast-cu-stdin", daemon=True).start()
+    while (item := inbox.get()) is not None:
+        stops, req = item
+        rid = req.get("id")
+        if rid in dropped:
+            continue
+        # shortcut: a stop landing between this check and the call's own epoch binding is missed; PAUSE still holds
+        if stops != state["stops"] and req.get("method") == "tools/call":
+            send(result(rid, {"ok": False, "cancelled": True, "error": "not run: cancelled or paused while queued"}))
+            continue
+        state["running"] = rid
+        with runtime.call_lock:
+            resp = handle_jsonrpc(req, runtime)
+        state["running"] = None
+        if rid not in dropped:
+            send(resp)
