@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Watchers in the background**: a `cu_watch` rule without `then` steps keeps watching its window while another one is active, for example on a second monitor. It pauses while the watched part is covered, minimized or on another virtual desktop, and `state` in `list` and `wait` says so. Rules with steps still act only while their window is active.
+- **Watchers as long as wanted**: `ttl_s: 0` runs until removed (before: 600 s at most), `max_fires: 0` reports without a limit (report-only rules). Rules running longer than 10 minutes spend at most a quarter of the time reading the screen.
+- **Stopping rules**: the overlay shows how many rules run, with a button that ends them all; `./fast-cu-toggle stop-rules` does the same. A client that gives up on one call (timeout, Esc) now only removes rules with steps; `cu_cancel` and `cu_pause` still remove all.
+- **`changed` rules fire more than once**: with `max_fires` above 1 they stopped reporting after the first change. They now report every change, at most once a second.
+- More than 20 unread events are no longer dropped silently; `dropped_older_events` says how many are missing.
+
 ## 1.7.0 — Waiting for screen events, fresh screen reads, exact numbers and drags
 
 - **`cu_watch` `action: "wait"`**: blocks until a watcher reports something, so an agent can react to the screen in any MCP client, without polling or a client-specific push feature. Events carry `ago_s`.

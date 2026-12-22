@@ -13,7 +13,7 @@ from . import grounding, hybrid, local_vlm, vision
 from .agent_loop import run_local_goal, run_local_plan
 from .grounding import find_text_in_image, ocr_extract_marks, tesseract_available
 from .hybrid import clipboard_get, clipboard_set, dbus_action, resolve_palette
-from .kwin_bridge import active_window_kwin, cursor_pos_kwin, focus_window_kwin, list_windows_kwin, wait_cursor_pos_update, window_rect_in_capture
+from .kwin_bridge import active_window_kwin, cursor_pos_kwin, focus_window_kwin, list_windows_kwin, screen_locked, wait_cursor_pos_update, window_rect_in_capture, window_table_kwin
 from .local_vlm import check_with_local_vlm, compare_with_local_vlm, ground_with_local_vlm, query_local_vlm, vlm_status
 from .policy import CONFIRM_LOCK, ask_user, confirm_pending_elsewhere
 from .vision import (

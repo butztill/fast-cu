@@ -91,7 +91,8 @@ class ToolMixin:
             new_ep = self.epoch.cancel(reason)
             self.prefetch.clear()
             self.uinput.release_all()
-            self.watchers.remove()
+            # a client giving up on one call (its timeout, Esc) must not end a rule that only watches
+            self.watchers.remove(acting_only=bool(args.get("keep_reporting")))
             return {"ok": True, "cancelled": True, "epoch": new_ep, "reason": reason, "telemetry": self.epoch.snapshot()}, None
         if name == "cu_prefetch":
             if bool(args.get("new_input", False)):

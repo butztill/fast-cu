@@ -46,6 +46,9 @@ _SINK_XML = """
     <method name="ReportActive">
       <arg type="s" name="payload" direction="in"/>
     </method>
+    <method name="ReportWindow">
+      <arg type="s" name="payload" direction="in"/>
+    </method>
     <method name="ReportCursor">
       <arg type="i" name="x" direction="in"/>
       <arg type="i" name="y" direction="in"/>
@@ -307,6 +310,134 @@ __fastcuCursor();
             return False
         _ACTIVE_EVENT.wait(timeout=0.5)
         return _WATCH_READY
+
+
+_TABLE_SCRIPT_NAME = f"fast_cu_window_table_{os.getpid()}"
+_TABLE: dict[str, dict] = {}
+_TABLE_LAYOUT_AT = 0.0  # when a window last moved, restacked, appeared or vanished
+_TABLE_STATE = ""  # "", "ready" or "failed"
+_TABLE_READY = threading.Event()
+_LAYOUT_KEYS = ("x", "y", "w", "h", "stack", "shown", "active")
+
+
+def _on_table_report(raw: str) -> None:
+    global _TABLE_LAYOUT_AT
+    try:
+        win = json.loads(raw)
+    except Exception:
+        return
+    if win.get("ready"):
+        _TABLE_READY.set()
+        return
+    wid = str(win.get("id") or "")
+    with _ACTIVE_LOCK:
+        old = _TABLE.pop(wid, None)
+        if not win.get("removed"):
+            _TABLE[wid] = win
+        if old is None or win.get("removed") or any(old.get(k) != win.get(k) for k in _LAYOUT_KEYS):
+            _TABLE_LAYOUT_AT = time.monotonic()
+
+
+def window_table_kwin() -> Optional[tuple[list[dict], float]]:
+    """Every window that can hold or cover content, with its place in the stack, kept current by a KWin script
+    started on first use. `target` marks normal windows and dialogs; the rest (popups, notifications) only covers.
+
+    Returns (windows, time of the last layout change), or None where KWin does not answer.
+    """
+    global _TABLE_STATE
+    if not _TABLE_STATE:
+        with _WATCH_LOCK:
+            start = not _TABLE_STATE
+            _TABLE_STATE = _TABLE_STATE or "failed"  # until proven otherwise, and so that it is tried once
+        if start and _start_window_table():
+            _TABLE_STATE = "ready"
+    if _TABLE_STATE != "ready":
+        return None
+    with _ACTIVE_LOCK:
+        return [dict(w) for w in _TABLE.values()], _TABLE_LAYOUT_AT
+
+
+def _start_window_table() -> bool:
+    if not _ensure_focus_watcher():  # its thread dispatches our D-Bus calls
+        return False
+    try:
+        bus, iface_info, _Gio, _GLib = _get_bus_and_iface()
+    except Exception:
+        return False
+    sender, obj_path = bus.get_unique_name(), f"/dev/fastcu/table_{os.getpid()}_{time.time_ns()}"
+
+    def _on_method(_conn, _sender, _path, _iface, method, params, invocation):
+        if method == "ReportWindow":
+            _on_table_report(params.unpack()[0])
+        invocation.return_value(None)
+
+    bus.register_object(obj_path, iface_info, _on_method, None, None)
+    js = f"""
+function send(o) {{ callDBus("{sender}", "{obj_path}", "dev.fastcu.WindowSink", "ReportWindow", JSON.stringify(o)); }}
+function onCurrent(list, current) {{
+    // an empty list means "on all desktops" (or activities)
+    if (!list || list.length === 0) return true;
+    for (var i = 0; i < list.length; i++) {{
+        if (list[i] === current || (list[i] && current && list[i].id !== undefined && list[i].id === current.id)) return true;
+    }}
+    return false;
+}}
+function report(w) {{
+    var g = w.frameGeometry;
+    send({{
+        id: String(w.internalId),
+        caption: String(w.caption || ""),
+        app_id: String(w.resourceClass || ""),
+        active: !!w.active,
+        shown: !w.minimized && !w.hidden && onCurrent(w.desktops, workspace.currentDesktop) && onCurrent(w.activities, workspace.currentActivity),
+        target: !!(w.normalWindow || w.dialog),
+        stack: w.stackingOrder,
+        x: Math.round(g.x), y: Math.round(g.y), w: Math.round(g.width), h: Math.round(g.height)
+    }});
+}}
+var tracked = {{}};
+function track(w) {{
+    if (!w || w.deleted || String(w.caption) === "fast-cu") return;
+    if (!(w.normalWindow || w.dialog || w.utility || w.popupWindow || w.notification || w.criticalNotification)) return;
+    var id = String(w.internalId);
+    tracked[id] = w;
+    var again = function() {{ if (tracked[id]) report(w); }};
+    ["frameGeometryChanged", "stackingOrderChanged", "minimizedChanged", "hiddenChanged", "activeChanged",
+     "captionChanged", "desktopsChanged", "activitiesChanged"].forEach(function(s) {{ if (w[s]) w[s].connect(again); }});
+    report(w);
+}}
+function reportAll() {{ for (var id in tracked) report(tracked[id]); }}
+workspace.windowAdded.connect(track);
+workspace.windowRemoved.connect(function(w) {{
+    var id = String(w.internalId);
+    if (!tracked[id]) return;
+    delete tracked[id];
+    send({{id: id, removed: true}});
+}});
+workspace.currentDesktopChanged.connect(reportAll);
+if (workspace.currentActivityChanged) workspace.currentActivityChanged.connect(reportAll);
+workspace.windowList().forEach(track);
+send({{ready: true}});
+"""
+    atexit.register(_unload_script, _TABLE_SCRIPT_NAME)
+    sid, script_path = _load_and_run_js(js, _TABLE_SCRIPT_NAME, timeout_s=1.2, unload_after=False)
+    if script_path:
+        Path(script_path).unlink(missing_ok=True)
+    if sid is not None and _TABLE_READY.wait(timeout=1.5):
+        return True
+    _unload_script(_TABLE_SCRIPT_NAME)
+    return False
+
+
+def screen_locked() -> bool:
+    """True while the session is locked (False if nobody answers)."""
+    try:
+        bus, _iface, Gio, _GLib = _get_bus_and_iface()
+        res = bus.call_sync("org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", "GetActive",
+                            None, None, Gio.DBusCallFlags.NONE, 300, None)
+        return bool(res.unpack()[0])
+    except Exception:
+        return False
 
 
 def window_rect_in_capture(

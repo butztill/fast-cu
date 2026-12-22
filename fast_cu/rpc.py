@@ -175,7 +175,7 @@ def serve(runtime: FastCuRuntime, lines: Any, out: Any) -> None:
                     rid = params.get("requestId")
                     dropped.add(rid)
                     if rid is not None and rid == state["running"]:
-                        stop("cu_cancel", {"reason": "cancelled by client"})
+                        stop("cu_cancel", {"reason": "cancelled by client", "keep_reporting": True})
                 elif method == "tools/call" and params.get("name") in _URGENT_TOOLS:
                     state["stops"] += 1
                     send(result(req.get("id"), stop(params["name"], params.get("arguments") or {})))
