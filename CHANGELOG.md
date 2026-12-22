@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.8.0 — Watching in the background, for as long as wanted
 
 - **Watchers in the background**: a `cu_watch` rule without `then` steps keeps watching its window while another one is active, for example on a second monitor. It pauses while the watched part is covered, minimized or on another virtual desktop, and `state` in `list` and `wait` says so. Rules with steps still act only while their window is active.
 - **Watchers as long as wanted**: `ttl_s: 0` runs until removed (before: 600 s at most), `max_fires: 0` reports without a limit (report-only rules). Rules running longer than 10 minutes spend at most a quarter of the time reading the screen.
