@@ -6,6 +6,7 @@ import functools
 import inspect
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -743,12 +744,16 @@ class UInputController:
         step_delay_ms: float = 4.0,
         cancel_check: Optional[object] = None,
     ) -> dict:
-        """Press button and emit incremental REL_X/REL_Y deltas (works with Wayland pointer locks)."""
+        """Press button and drag by (dx, dy) capture pixels with relative motion (works with Wayland pointer locks)."""
         if start_x is not None and start_y is not None:
             mv = self.move_to(start_x, start_y)
             if not mv.get("ok"):
                 return mv
             time.sleep(0.015)
+            if self._layout_detected and callable(self._get_cursor_pos):
+                want, deadline = self._to_logical(start_x, start_y), time.monotonic() + 0.1
+                while (pos := self._get_cursor_pos()) and max(abs(pos[0] - want[0]), abs(pos[1] - want[1])) > 3 and time.monotonic() < deadline:
+                    time.sleep(0.005)  # the drag is measured from here, so the reported position must have caught up
         if not self._ensure_rel_open():
             return {"ok": False, "error": self._error}
         e = self._ecodes
@@ -761,9 +766,7 @@ class UInputController:
         time.sleep(0.015)
 
         try:
-            sent_x, sent_y, cancelled = self._emit_rel_deltas(
-                int(dx), int(dy), steps=n, step_delay_ms=step_delay_ms, cancel_check=cancel_check
-            )
+            out = self._drag_following_cursor(int(dx), int(dy), n, step_delay_ms, cancel_check)
         finally:
             try:
                 self._rel_ui.write(e.EV_KEY, btn_code, 0)
@@ -772,9 +775,79 @@ class UInputController:
                 pass
             self._held_rel_btns.discard(btn_code)
 
+        if out.get("cancelled"):
+            return {"ok": False, "paused": True, **out, "method": "uinput_relmouse"}
+        return {"ok": True, **out, "steps": n, "button": button, "method": "uinput_relmouse"}
+
+    def _drag_following_cursor(self, dx: int, dy: int, n: int, step_delay_ms: float, cancel_check: Optional[object]) -> dict:
+        """Move the held pointer by (dx, dy) and correct against the real cursor.
+
+        The desktop applies pointer acceleration to relative motion, so raw deltas can land far off (200 px became 369).
+        If the cursor does not follow (an app locked the pointer, or no feedback), the raw deltas are what the app wants.
+        """
+        def raw(rest_x: int, rest_y: int, steps: int) -> dict:
+            sx, sy, cancelled = self._emit_rel_deltas(rest_x, rest_y, steps=steps, step_delay_ms=step_delay_ms, cancel_check=cancel_check)
+            out = {"dx": dx - rest_x + sx, "dy": dy - rest_y + sy}
+            return {**out, "cancelled": True} if cancelled else out
+
+        cur = self._get_cursor_pos() if callable(self._get_cursor_pos) and callable(self._wait_cursor_pos) else None
+        if cur is None:
+            return raw(dx, dy, n)
+        # cursor positions are logical desktop pixels, dx/dy are capture pixels
+        kx = self._logical_w / max(1, self._capture_w) if self._layout_detected else 1.0
+        ky = self._logical_h / max(1, self._capture_h) if self._layout_detected else 1.0
+        e = self._ecodes
+        start, gain, sent, still = cur, 1.0, [0, 0], 0
+        followed = cancelled = False
+
+        def travelled() -> list[int]:
+            return [int(round((cur[0] - start[0]) / kx)), int(round((cur[1] - start[1]) / ky))]
+
+        for i in range(1, n + 13):  # n steps along the way, then up to 12 corrections at the end
+            if callable(cancel_check) and cancel_check():
+                cancelled = True
+                break
+            part = min(1.0, i / n)
+            if followed:
+                err = (start[0] + dx * kx * part - cur[0], start[1] + dy * ky * part - cur[1])
+                if max(abs(err[0]), abs(err[1])) <= 1.0:
+                    if i >= n:
+                        break
+                    time.sleep(max(0.0, step_delay_ms) / 1000.0)
+                    continue
+                step = [int(round(v / gain)) or (int(math.copysign(1, v)) if abs(v) > 1.0 else 0) for v in err]
+            else:
+                step = [int(round(dx * part)) - sent[0], int(round(dy * part)) - sent[1]]
+            seq = self._get_cursor_seq() if callable(self._get_cursor_seq) else None
+            self._rel_ui.write(e.EV_REL, e.REL_X, step[0])
+            self._rel_ui.write(e.EV_REL, e.REL_Y, step[1])
+            self._rel_ui.syn()
+            sent = [sent[0] + step[0], sent[1] + step[1]]
+            time.sleep(max(0.0, step_delay_ms) / 1000.0)
+            pos = self._wait_cursor_pos(0.03, seq) or cur
+            moved = math.hypot(pos[0] - cur[0], pos[1] - cur[1])
+            cur = pos
+            if moved > 0:
+                followed, still = True, 0
+                gain = min(4.0, max(0.25, 0.5 * gain + 0.5 * moved / max(1.0, math.hypot(*step))))
+                continue
+            still += 1
+            if not followed and (i >= n or (still >= 3 and math.hypot(*sent) >= 8)):  # a few slow pixels may not show yet
+                return raw(dx - sent[0], dy - sent[1], max(1, n - i))
+            if followed:
+                gain = max(0.25, gain * 0.5)  # slow motion can be scaled below one pixel: push harder
+                if still >= 4:
+                    if i < n:  # locked in the middle of the drag, as Blender does once a drag has begun
+                        rest = raw(int(round(dx * (1 - part))), int(round(dy * (1 - part))), n - i)
+                        return {**rest, "moved": travelled(), "warning": "the cursor stopped partway (screen edge, or the app locked the pointer); check the result"}
+                    break
+        got = travelled()
+        out: dict = {"dx": dx, "dy": dy, "moved": got}
         if cancelled:
-            return {"ok": False, "paused": True, "cancelled": True, "dx": sent_x, "dy": sent_y, "method": "uinput_relmouse"}
-        return {"ok": True, "dx": sent_x, "dy": sent_y, "steps": n, "button": button, "method": "uinput_relmouse"}
+            out["cancelled"] = True
+        elif max(abs(got[0] - dx), abs(got[1] - dy)) > 3:
+            out["warning"] = "the cursor did not end where the drag should; check the result"
+        return out
 
     @_gated("input")
     def type_numpad(

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import re
 import subprocess
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -319,13 +320,28 @@ def _run_tesseract_tophat_cached(
     return boxes
 
 
+def numbers_present(query: str, text: str) -> bool:
+    """True if every word of `query` with a digit is in `text` as a whole number: "118" is not in "119", "1180" or "118.5"."""
+    for word in query.split():
+        core = re.sub(r"^\W+|\W+$", "", word)
+        if any(ch.isdigit() for ch in core):
+            before = r"(?<!\d)(?<!\d[.,])" if core[0].isdigit() else ""
+            after = r"(?!\d|[.,]\d)" if core[-1].isdigit() else ""
+            if not re.search(before + re.escape(core) + after, text):
+                return False
+    return True
+
+
 def fuzzy_find_boxes(
     query: str,
     boxes: list[tuple[str, int, int, int, int, float]],
     min_score: float = 0.65,
     offset: tuple[int, int] = (0, 0),
 ) -> list[OcrMatch]:
-    """Match a single-word or multi-word query against OCR word boxes."""
+    """Match a single-word or multi-word query against OCR word boxes.
+
+    Letters may differ (OCR misreads them), numbers may not: "Status 118" is 90% similar to "Status 119" and still wrong.
+    """
     q = query.casefold().strip()
     if not q or not boxes:
         return []
@@ -336,6 +352,8 @@ def fuzzy_find_boxes(
     if len(q_words) == 1:
         for text, x, y, w, h, conf in boxes:
             cand = text.casefold()
+            if not numbers_present(q, cand):
+                continue
             if q == cand:
                 score = 1.0
             elif q in cand:
@@ -350,6 +368,8 @@ def fuzzy_find_boxes(
             chunk = boxes[i : i + window]
             phrase = " ".join(c[0] for c in chunk)
             cand = phrase.casefold()
+            if not numbers_present(q, cand):
+                continue
             if q == cand:
                 score = 1.0
             elif q in cand:
@@ -523,7 +543,6 @@ def extract_key_values(text: str, patterns: Optional[dict[str, str]] = None) -> 
     - Otherwise parses generic `Key: Value` lines (works across Blender panels, game HUDs,
       system monitors, and dialogs) without hardcoding any single app.
     """
-    import re
 
     fields: dict = {}
     if patterns:

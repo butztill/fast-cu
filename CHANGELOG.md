@@ -5,6 +5,8 @@
 - **`cu_watch` `action: "wait"`**: blocks until a watcher reports something, so an agent can react to the screen in any MCP client, without polling or a client-specific push feature. Events carry `ago_s`.
 - **Outdated text after small changes**: a change made of thin strokes only (for example `118` to `119` in 11-16 px text) counted as "nothing changed". `read_text`, `expect: {text}` and watchers then kept returning the old text until something larger changed there, `cu_observe` reported no change, and the local VLM could be sent the previous picture. These comparisons are exact now.
 - **Ended screen stream**: when the stream fails or the desktop closes it, the last picture is dropped instead of being served as current, and the stream is restarted with the saved permission. `cu_observe` reports `frame_age_ms`; a stream that hangs without an error is still only visible there.
+- **Numbers must match exactly** when text is searched (rules, `expect`, `wait_any`, `click_text`, labels, AT-SPI names): "Status 119" no longer matches "Status 118", and "Item 1" no longer matches "Item 10", whatever `min_score` says. Letters may still differ. If OCR misreads a digit, the text now counts as missing instead of as a match.
+- **`drag_relative` lands where asked**: pointer acceleration stretched drags (200 x 100 became about 369 x 185 pixels). The drag is now corrected against the real cursor position and reports `moved`. When an app locks the pointer, plain deltas are sent as before.
 
 ## 1.6.0 — User policy and confirmation, `wait_any` and watchers, instant cancel, `server.py` split
 
