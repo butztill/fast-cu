@@ -55,6 +55,7 @@ from .servo import CausalCorrelator, servo_drag, servo_hold_until, servo_scroll_
 from .skills import SkillStore
 from .steps import dispatch_step
 from .ui_map import UiMapStore
+from .watch import Watchers
 from .vision import (
     Mark,
     Rect,
@@ -151,6 +152,8 @@ class FastCuRuntime:
         self.policy = Policy.load()
         self.uinput.gate = self._gate
         self._approved = False
+        self.call_lock = threading.Lock()  # one source of input at a time: a tool call or a watcher
+        self.watchers = Watchers(self, lambda: active_window_kwin())
         self.skills = SkillStore()
         self.icons = IconStore()
         self.ui_map = UiMapStore()
@@ -1445,6 +1448,14 @@ class FastCuRuntime:
                 return False, f"color at {ix},{iy} is #{''.join(f'{int(v):02x}' for v in px)}, wanted #{hexv}"
         return True, ""
 
+    def _in_window(self, cond: dict) -> dict:
+        """A condition without its own roi looks at the active window only: full-screen OCR takes seconds, this milliseconds."""
+        if cond.get("roi") is not None or cond.get("wroi") is not None:
+            return cond
+        self._sync_screen_size()
+        _, rect = self._active_app_and_rect({})
+        return {**cond, "roi": [rect["x"], rect["y"], rect["w"], rect["h"]]} if rect else cond
+
     def execute_step(self, step: dict) -> dict:
         """Run a step; optional `expect` waits for the resulting state, `effect` reports what changed on screen."""
         exp = step.get("expect") if isinstance(step.get("expect"), dict) else None
@@ -1620,6 +1631,7 @@ class FastCuRuntime:
             new_ep = self.epoch.cancel(reason)
             self.prefetch.clear()
             self.uinput.release_all()
+            self.watchers.remove()
             return {"ok": True, "cancelled": True, "epoch": new_ep, "reason": reason, "telemetry": self.epoch.snapshot()}, None
         if name == "cu_prefetch":
             if bool(args.get("new_input", False)):
@@ -1639,7 +1651,20 @@ class FastCuRuntime:
         if name == "cu_pause":
             reason = str(args.get("reason", "paused by user"))
             self.epoch.cancel(f"paused: {reason}")
+            self.watchers.remove()
             return self.safety.pause(reason), None
+        if name == "cu_watch":
+            action = str(args.get("action", "add"))
+            if action == "remove":
+                return self.watchers.remove(str(args.get("name", ""))), None
+            if action == "list":
+                return {"ok": True, "watchers": self.watchers.list()}, None
+            if action != "add":
+                return {"ok": False, "error": "action must be add, remove or list"}, None
+            if self.policy.error:
+                return {"ok": False, "denied": True, "error": self.policy.blocked("")}, None
+            self._maybe_autostart_stream()
+            return self.watchers.add(args), None
         if name == "cu_resume":
             if os.environ.get("FAST_CU_ALLOW_AGENT_RESUME") != "1":
                 return {"ok": False, "error": "cu_resume is disabled for agents; ask the user to resume via the overlay or ./fast-cu-toggle (or set FAST_CU_ALLOW_AGENT_RESUME=1)"}, None
@@ -2204,6 +2229,8 @@ def handle_jsonrpc(req: dict, runtime: FastCuRuntime) -> Optional[dict]:
                 runtime._busy = mutating_call
                 runtime.safety.write_status(name, busy=mutating_call)
             payload, img = runtime.handle_tool(name, args)
+            if runtime.watchers.events:
+                payload["watch_events"] = runtime.watchers.pop_events()
             if reloaded and isinstance(payload, dict):
                 payload["hot_reloaded"] = reloaded
             stale = _stale_core_files()
@@ -2373,7 +2400,8 @@ def serve(runtime: FastCuRuntime, lines: Any, out: Any) -> None:
             send(result(rid, {"ok": False, "cancelled": True, "error": "not run: cancelled or paused while queued"}))
             continue
         state["running"] = rid
-        resp = handle_jsonrpc(req, runtime)
+        with runtime.call_lock:
+            resp = handle_jsonrpc(req, runtime)
         state["running"] = None
         if rid not in dropped:
             send(resp)
@@ -2445,6 +2473,7 @@ def main() -> None:
         stop_release.set()
         release_event.set()
         runtime.safety.stop_takeover_monitor()
+        runtime.watchers.stop()
         for proc in (watchdog_proc, overlay_proc, llama_proc):
             if proc is not None and proc.poll() is None:
                 try:

@@ -61,6 +61,11 @@ def is_step_read_only(step: Any, read_only_ops: frozenset[str], *, for_pause: bo
     if op in {"if_text", "vlm_check", "vlm_compare"}:
         branches = list(step.get("then") or []) + list(step.get("else") or [])
         return all(is_step_read_only(sub, read_only_ops, for_pause=for_pause) for sub in branches)
+    if op == "wait_any":
+        return all(
+            is_step_read_only(sub, read_only_ops, for_pause=for_pause)
+            for case in (step.get("cases") or []) if isinstance(case, dict) for sub in (case.get("then") or [])
+        )
     if op == "repeat_until":
         return all(is_step_read_only(sub, read_only_ops, for_pause=for_pause) for sub in (step.get("do") or []))
     if op == "dbus":

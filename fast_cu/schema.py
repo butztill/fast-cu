@@ -26,6 +26,7 @@ _READ_ONLY_OPS: frozenset[str] = frozenset(
         "focus_window",
         "recall_ui",
         "if_text",
+        "wait_any",
         "read_text",
         "sample_pixel",
         "find_color",
@@ -235,14 +236,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "cu_batch",
-        "description": "Execute a reactive micro-batch in a single turn. Ops: smart_click, set_fields, click, click_text, click_color, click_ui, remember_ui, recall_ui, click_vlm, move, move_rel, mouse_hold, scroll, drag_relative, servo_drag, servo_scroll_to, servo_hold_until, stroke, type, key, key_hold, key_down, key_up, command_palette, locate_text, locate_icon, locate_any, read_text, sample_pixel, find_color, vlm_query, vlm_check, vlm_compare, repeat_until, save_icon, click_icon, wait_settled, wait_for_text, wait_for_dirty, if_text, assert_text, assert_changed, list_windows, active_window, focus_window, dbus, sleep_ms. Supports profile='fast'|'balanced'|'safe', timing=true, wait_settled=false, settle_end=true for 3D games and auto release_all() on exit.",
+        "description": "Execute a reactive micro-batch in a single turn. Ops: smart_click, set_fields, click, click_text, click_color, click_ui, remember_ui, recall_ui, click_vlm, move, move_rel, mouse_hold, scroll, drag_relative, servo_drag, servo_scroll_to, servo_hold_until, stroke, type, key, key_hold, key_down, key_up, command_palette, locate_text, locate_icon, locate_any, read_text, sample_pixel, find_color, vlm_query, vlm_check, vlm_compare, repeat_until, save_icon, click_icon, wait_settled, wait_for_text, wait_for_dirty, wait_any, if_text, assert_text, assert_changed, list_windows, active_window, focus_window, dbus, sleep_ms. Supports profile='fast'|'balanced'|'safe', timing=true, wait_settled=false, settle_end=true for 3D games and auto release_all() on exit.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "steps": {
                     "type": "array",
                     "items": {"type": "object"},
-                    "description": 'Each step is {"op": ..., params}. click/move/scroll: x,y (or rx,ry), count, button. Window-relative alternative for any step: wx,wy (and wroi instead of roi) in pixels from the active window top-left, negative = from its right/bottom edge, so saved skills survive a moved window. key: combo ("ctrl+a", "Tab"). type: text (\\t and \\n become Tab/Enter; digits go via numpad). set_fields: (fail_on_no_change:true aborts when no_visible_change triggers; check_change:false skips the up-to-80ms no_visible_change poll; default env FAST_CU_SET_FIELDS_CHECK=1; check_values:true reads the numbers back by OCR and reports verified:"n/m" plus unverified:[indices]; OCR misses rows, so it informs and never aborts; fixed x,y drift when the layout changes: prefer label, or add expect:{text:<last value>, roi} to verify) values:[..] plus either x,y (or rx,ry) or label (+ optional dx=130, dy=0, roi, min_score=0.85, count=2) -> click, then ctrl+a/type/Tab per value, Enter at the end. click_text: text. repeat: {steps:[template using "$name"], each:[{name:value},..]} expands the template once per entry (saves resending identical blocks). sleep_ms: ms. wait_for_text: text. Any step may carry expect:{text|gone|vlm:"yes/no question the local VLM must answer yes"|changed|color:{x,y,hex,tol}|window, roi|wroi, within_ms=1500}: the step then waits for that state and fails with the reason if it does not occur (use instead of fixed sleeps); effect:true adds what changed on screen.',
+                    "description": 'Each step is {"op": ..., params}. click/move/scroll: x,y (or rx,ry), count, button. Window-relative alternative for any step: wx,wy (and wroi instead of roi) in pixels from the active window top-left, negative = from its right/bottom edge, so saved skills survive a moved window. key: combo ("ctrl+a", "Tab"). type: text (\\t and \\n become Tab/Enter; digits go via numpad). set_fields: (fail_on_no_change:true aborts when no_visible_change triggers; check_change:false skips the up-to-80ms no_visible_change poll; default env FAST_CU_SET_FIELDS_CHECK=1; check_values:true reads the numbers back by OCR and reports verified:"n/m" plus unverified:[indices]; OCR misses rows, so it informs and never aborts; fixed x,y drift when the layout changes: prefer label, or add expect:{text:<last value>, roi} to verify) values:[..] plus either x,y (or rx,ry) or label (+ optional dx=130, dy=0, roi, min_score=0.85, count=2) -> click, then ctrl+a/type/Tab per value, Enter at the end. click_text: text. repeat: {steps:[template using "$name"], each:[{name:value},..]} expands the template once per entry (saves resending identical blocks). sleep_ms: ms. wait_for_text: text. wait_any: {cases:[{name, text|gone|vlm|changed|color|window, roi, then:[steps]}], timeout_ms<=60000} waits for whichever comes first; without roi it looks at the active window only. Any step may carry expect:{text|gone|vlm:"yes/no question the local VLM must answer yes"|changed|color:{x,y,hex,tol}|window, roi|wroi, within_ms=1500}: the step then waits for that state and fails with the reason if it does not occur (use instead of fixed sleeps); effect:true adds what changed on screen.',
                 },
                 "verbose": {"type": "boolean", "default": False, "description": "Return every step result; default returns only failures and data ops."},
                 "timing": {"type": "boolean", "default": False, "description": "Include per-step elapsed ms, total_ms, and top-3 slowest steps."},
@@ -403,6 +404,22 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {"reason": {"type": "string", "default": "paused by user"}},
+        },
+    },
+    {
+        "name": "cu_watch",
+        "description": "Watchers run locally between tool calls: when `when` comes true in require_window, `then` runs as a guarded cu_batch. Results arrive as watch_events on your next tool result. cu_cancel/cu_pause remove all watchers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["add", "remove", "list"], "default": "add"},
+                "name": {"type": "string"},
+                "require_window": {"type": "string"},
+                "when": {"type": "object", "description": "one or more of text, gone, vlm, changed, color, window (all must hold); optional roi"},
+                "then": {"type": "array", "items": {"type": "object"}, "description": "cu_batch steps; empty = only report"},
+                "ttl_s": {"type": "number", "default": 60},
+                "max_fires": {"type": "integer", "default": 1},
+            },
         },
     },
     {

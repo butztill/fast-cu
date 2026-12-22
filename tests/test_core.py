@@ -3268,6 +3268,90 @@ class TestServeLoop(unittest.TestCase):
         self.assertIn(2, res)
 
 
+class TestWaitAndWatch(unittest.TestCase):
+    def _rt(self, text="Fehler"):
+        from fast_cu import server
+
+        rt = server.FastCuRuntime()
+        rt.safety.check = lambda: None
+        rt.safety.is_paused = lambda: False
+        rt.safety.write_status = lambda *a, **k: None
+        rt._maybe_autostart_stream = lambda: None
+        rt._active_matches = lambda w, refocus=True: (True, {"app_id": "blender"})
+        rt.capture.inject_frame(np.zeros((100, 100, 3), dtype=np.uint8))
+        rt.shown = text
+        rt._expect_met = lambda cond, before, frame: (cond.get("text") == rt.shown, "")
+        rt.pressed = []
+        rt.uinput.hold_keys = lambda combo, **k: rt.pressed.append(combo) or {"ok": True}
+        rt.uinput.press_combo = rt.uinput.hold_keys
+        return rt
+
+    def test_wait_any_runs_the_first_matching_case(self):
+        rt = self._rt()
+        step = {"op": "wait_any", "cases": [
+            {"name": "done", "text": "Fertig", "then": [{"op": "key", "combo": "a"}]},
+            {"name": "failed", "text": "Fehler", "then": [{"op": "key", "combo": "esc"}]},
+        ]}
+        res, _ = rt.handle_tool("cu_batch", {"require_window": "blender", "steps": [step], "verbose": True})
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["steps"][0]["result"]["matched"], "failed")
+        self.assertEqual(rt.pressed, ["esc"])
+        rt.shown = ""
+        res = rt.execute_step({**step, "timeout_ms": 100})
+        self.assertFalse(res["ok"])
+        self.assertFalse(rt.execute_step({"op": "wait_any", "cases": [{"name": "no condition"}]})["ok"])
+
+    def test_wait_any_is_judged_by_its_then_steps(self):
+        from fast_cu.fast_start import is_optimistic_safe
+
+        step = {"op": "wait_any", "cases": [{"text": "x", "then": [{"op": "click", "x": 1, "y": 1}]}]}
+        self.assertFalse(is_optimistic_safe(step)[0])
+        self.assertTrue(is_optimistic_safe({"op": "wait_any", "cases": [{"text": "x"}]})[0])
+
+    def test_watcher_fires_once_per_occurrence_and_only_in_its_window(self):
+        from unittest.mock import patch
+
+        rt = self._rt()
+        win = {"app_id": "firefox"}
+        rt.watchers._active_window = lambda: win
+        rt.watchers._loop = lambda: None  # ticked by hand
+        args = {"name": "err", "require_window": "blender", "when": {"text": "Fehler"}, "max_fires": 2,
+                "then": [{"op": "key", "combo": "esc"}]}
+        self.assertTrue(rt.handle_tool("cu_watch", args)[0]["ok"])
+        with patch("fast_cu.watch.compute_frame_diff_ratio", return_value=1.0), \
+             patch("fast_cu.server.active_window_kwin", return_value={"app_id": "blender"}):
+            rt.watchers.tick()
+            self.assertEqual(rt.pressed, [])  # other window in front
+            win = {"app_id": "blender"}
+            rt.watchers.tick()
+            rt.watchers.tick()
+            self.assertEqual(rt.pressed, ["esc"])  # still the same message
+            rt.shown = ""
+            rt.watchers.tick()
+            rt.shown = "Fehler"
+            rt.watchers.tick()
+        self.assertEqual(rt.pressed, ["esc", "esc"])
+        self.assertEqual(rt.watchers.list(), [])
+        self.assertEqual([e["ok"] for e in rt.watchers.pop_events()], [True, True])
+
+    def test_conditions_default_to_the_active_window(self):
+        rt = self._rt()
+        rt._sync_screen_size = lambda: None
+        rt._active_app_and_rect = lambda step: ("blender", {"x": 1, "y": 2, "w": 30, "h": 40})
+        self.assertEqual(rt._in_window({"text": "x"})["roi"], [1, 2, 30, 40])
+        self.assertEqual(rt._in_window({"text": "x", "roi": [0, 0, 5, 5]})["roi"], [0, 0, 5, 5])
+
+    def test_watcher_needs_window_and_dies_on_cancel(self):
+        rt = self._rt()
+        rt.watchers._loop = lambda: None
+        base = {"name": "w", "when": {"text": "x"}}
+        for bad in (base, {**base, "require_window": False}, {**base, "require_window": "a", "when": {}}):
+            self.assertFalse(rt.handle_tool("cu_watch", bad)[0]["ok"], bad)
+        self.assertTrue(rt.handle_tool("cu_watch", {**base, "require_window": "blender"})[0]["ok"])
+        rt.handle_tool("cu_cancel", {})
+        self.assertEqual(rt.watchers.list(), [])
+
+
 class TestPolicy(unittest.TestCase):
     def _rt(self, app="konsole", **policy):
         from fast_cu import server
