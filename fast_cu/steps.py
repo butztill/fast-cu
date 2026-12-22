@@ -452,6 +452,48 @@ def _op_if_text(rt: Any, step: dict, deps: Any) -> dict:
     return {"ok": all_ok, "matched": bool(hits), "branch": "then" if hits else "else", "results": sub_results}
 
 
+def _op_wait_any(rt: Any, step: dict, deps: Any) -> dict:
+    """Wait for whichever of several conditions comes true first, then run that case's `then` steps."""
+    from .watch import CONDITION_KEYS
+
+    cases = step.get("cases")
+    if not isinstance(cases, list) or not 0 < len(cases) <= 8 or not all(
+        isinstance(c, dict) and any(c.get(k) for k in CONDITION_KEYS) for c in cases
+    ):
+        return {"ok": False, "error": f"wait_any needs 1-8 cases, each with one of {', '.join(CONDITION_KEYS)}"}
+    timeout_ms = max(100, min(60000, int(step.get("timeout_ms", 10000))))
+    base = frame = rt.capture.get_latest()
+    if base is None:
+        return _no_frame()
+    t0 = time.monotonic()
+    last_img = None
+    while True:
+        if rt._cancel_check()():
+            return {"ok": False, "cancelled": True, "aborted": True, "error": "wait_any cancelled"}
+        same = last_img is not None and last_img.shape == frame.image.shape and deps.compute_frame_diff_ratio(last_img, frame.image) == 0.0
+        last_img = frame.image
+        for i, case in enumerate(cases):
+            if same and not case.get("window"):
+                continue  # unchanged pixels cannot change the answer; the active window can
+            guarded = bool(getattr(rt, "_batch_require_window", ""))
+            if not rt._expect_met(rt._in_window(case) if guarded else case, base, frame)[0]:
+                continue
+            res: dict[str, Any] = {"ok": True, "matched": case.get("name", i), "ms": round((time.monotonic() - t0) * 1000.0, 1)}
+            results = []
+            for sub in case.get("then") or []:
+                r = rt.execute_step(sub)
+                results.append({"op": sub.get("op"), "result": r})
+                if not r.get("ok", False):
+                    res["ok"] = False
+                    break
+            if results:
+                res["results"] = results
+            return res
+        if time.monotonic() - t0 >= timeout_ms / 1000.0:
+            return {"ok": False, "matched": None, "error": f"wait_any: nothing matched within {timeout_ms} ms"}
+        frame = rt.capture.wait_for_next(frame.seq, timeout_s=0.1) or frame
+
+
 # --- UI Map & Smart Click ---
 
 def _op_remember_ui(rt: Any, step: dict, deps: Any) -> dict:
@@ -1013,6 +1055,7 @@ STEP_HANDLERS: dict[str, StepHandler] = {
     "wait_for_dirty": _op_wait_for_dirty,
     "wait_change": _op_wait_for_dirty,
     "if_text": _op_if_text,
+    "wait_any": _op_wait_any,
     "save_icon": _op_save_icon,
     "locate_any": _op_locate_any,
     "vlm_query": _op_vlm_query,

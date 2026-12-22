@@ -157,6 +157,14 @@ def is_optimistic_safe(step: Any) -> tuple[bool, str]:
                     return False, f"{op}.{branch_name}: {why}"
         return True, f"read-only branch {op}"
 
+    if op == "wait_any":
+        for case in step.get("cases") or []:
+            for sub in (case.get("then") or []) if isinstance(case, dict) else []:
+                ok, why = is_optimistic_safe(sub)
+                if not ok:
+                    return False, f"wait_any.then: {why}"
+        return True, "read-only wait_any"
+
     if op == "repeat_until":
         for sub in step.get("do") or []:
             ok, why = is_optimistic_safe(sub)
