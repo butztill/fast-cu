@@ -141,7 +141,7 @@ def _op_drag_relative(rt: Any, step: dict, deps: Any) -> dict:
         start_x=int(step["start_x"]) if step.get("start_x") is not None else None,
         start_y=int(step["start_y"]) if step.get("start_y") is not None else None,
         step_delay_ms=float(step.get("step_delay_ms", 4.0)),
-        cancel_check=rt.safety.is_paused,
+        cancel_check=rt._cancel_check() if hasattr(rt, "_cancel_check") else rt.safety.is_paused,
     )
 
 
@@ -159,7 +159,7 @@ def _op_stroke(rt: Any, step: dict, deps: Any) -> dict:
         corner_dwell_ms=float(step.get("corner_dwell_ms", 0.0)),
         end_dwell_ms=float(step.get("end_dwell_ms", def_end_dwell)),
         post_release_ms=float(step.get("post_release_ms", def_post_release)),
-        cancel_check=rt.safety.is_paused,
+        cancel_check=rt._cancel_check() if hasattr(rt, "_cancel_check") else rt.safety.is_paused,
     )
     if str(step.get("delivery", "pointer")).lower() == "pen":
         return rt.uinput.pen_stroke(pts, **stroke_kw)
@@ -555,7 +555,11 @@ def _op_sleep_ms(rt: Any, step: dict, deps: Any) -> dict:
                     if deps.compute_frame_diff_ratio(baseline, curr.image) >= thresh:
                         return {"ok": True, "slept_ms": round((time.monotonic() - t0) * 1000.0, 1), "woke_dirty": True}
             return {"ok": True, "slept_ms": ms, "woke_dirty": False}
-    time.sleep(ms / 1000.0)
+    deadline = time.monotonic() + ms / 1000.0
+    while (rem := deadline - time.monotonic()) > 0:
+        if hasattr(rt, "_cancel_check") and rt._cancel_check()():
+            return {"ok": False, "cancelled": True, "aborted": True, "error": "sleep_ms cancelled"}
+        time.sleep(min(0.03, rem))
     return {"ok": True, "slept_ms": ms}
 
 

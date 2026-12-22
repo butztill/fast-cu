@@ -3197,6 +3197,77 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TestServeLoop(unittest.TestCase):
+    """Cancel and pause must act while a call is still running."""
+
+    def _run(self, *stoppers):
+        import io
+        import threading
+        from fast_cu import server
+
+        rt = server.FastCuRuntime()
+        rt.safety.check = lambda: None
+        rt.safety.pause = lambda reason="": {"ok": True, "paused": True}
+        rt._maybe_autostart_stream = lambda: None
+        started, stopped, out = threading.Event(), threading.Event(), io.StringIO()
+        ran = []
+        real = rt.handle_tool
+
+        def handle(name, args):
+            if name != "cu_batch":
+                stopped.set()
+                return real(name, args)
+            ran.append(args["n"])
+            epoch = rt.epoch.current_epoch
+            started.set()
+            stopped.wait(5)
+            return {"ok": True, "was_cancelled": rt.epoch.is_stale(epoch)}, None
+
+        rt.handle_tool = handle
+
+        def call(i, name, **args):
+            return json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": name, "arguments": args}}) + "\n"
+
+        def lines():
+            yield call(1, "cu_batch", n=1)
+            started.wait(5)
+            yield call(2, "cu_batch", n=2)
+            for s in stoppers:
+                yield s if s.startswith("{") else call(3, s)
+
+        server.serve(rt, lines(), out)
+        return ran, {r["id"]: r["result"]["content"][0]["text"] for r in map(json.loads, out.getvalue().splitlines())}
+
+    def test_cancel_and_pause_reach_a_running_call(self):
+        for tool in ("cu_cancel", "cu_pause"):
+            ran, res = self._run(tool)
+            self.assertEqual(ran, [1], tool)  # the queued call never ran
+            self.assertIn('"was_cancelled": true', res[1].replace('":true', '": true'))
+            self.assertIn("not run", res[2])
+            self.assertIn(3, res)
+
+    def test_sleep_step_stops_on_cancel(self):
+        import threading
+        import time
+        from fast_cu import server
+
+        rt = server.FastCuRuntime()
+        rt.safety.check = lambda: None
+        rt._active_epoch = rt.epoch.current_epoch
+        threading.Timer(0.1, rt.epoch.cancel).start()
+        t0 = time.monotonic()
+        res = rt.execute_step({"op": "sleep_ms", "ms": 5000})
+        self.assertTrue(res.get("cancelled"), res)
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_client_cancel_notification(self):
+        note = json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}) + "\n"
+        ran, res = self._run(note)
+        self.assertEqual(ran, [1, 2])  # only the named request is cancelled
+        self.assertNotIn(1, res)
+        self.assertIn(2, res)
+
+
 class TestPolicy(unittest.TestCase):
     def _rt(self, app="konsole", **policy):
         from fast_cu import server
