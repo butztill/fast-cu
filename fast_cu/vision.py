@@ -68,7 +68,11 @@ def compute_frame_diff_ratio(a: np.ndarray, b: np.ndarray, pixel_threshold: int 
 
 def same_pixels(a: np.ndarray, b: np.ndarray) -> bool:
     """Exact comparison. The two functions around this one skip small changes, such as one digit in thin text."""
-    return a is b or np.array_equal(a, b)
+    if a is b:
+        return True
+    if a.shape == b.shape and a.ndim == 3 and a.shape[2] == 4 and a.strides[2] == b.strides[2] == 1:
+        a, b = a.view(np.uint32), b.view(np.uint32)  # whole pixels at once
+    return np.array_equal(a, b)
 
 
 def changed_rect(prev: np.ndarray, curr: np.ndarray, pad: int = 18) -> Optional[Rect]:

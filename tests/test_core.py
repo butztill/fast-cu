@@ -3385,7 +3385,7 @@ class TestWaitAndWatch(unittest.TestCase):
         args = {"name": "err", "require_window": "blender", "when": {"text": "Fehler"}, "max_fires": 2,
                 "then": [{"op": "key", "combo": "esc"}]}
         self.assertTrue(rt.handle_tool("cu_watch", args)[0]["ok"])
-        with patch("fast_cu.watch.same_pixels", return_value=False), \
+        with patch("fast_cu.watch.same_pixels", return_value=False), patch("fast_cu.watch._STILL_MAX_S", 0.0), \
              patch("fast_cu.deps.active_window_kwin", return_value={"app_id": "blender"}):
             rt.watchers.tick()
             self.assertEqual(rt.pressed, [])  # other window in front
@@ -3393,10 +3393,9 @@ class TestWaitAndWatch(unittest.TestCase):
             rt.watchers.tick()
             rt.watchers.tick()
             self.assertEqual(rt.pressed, ["esc"])  # still the same message
-            rt.shown = ""
-            rt.watchers.tick()
-            rt.shown = "Fehler"
-            rt.watchers.tick()
+            for rt.shown in ("", "Fehler"):
+                rt.capture.inject_frame(np.zeros((100, 100, 3), dtype=np.uint8))
+                rt.watchers.tick()
         self.assertEqual(rt.pressed, ["esc", "esc"])
         self.assertEqual(rt.watchers.list(), [])
         self.assertEqual([e["ok"] for e in rt.watchers.pop_events()], [True, True])
@@ -3555,6 +3554,9 @@ class TestWaitAndWatch(unittest.TestCase):
         self.assertEqual(rt.watchers.events, [])
         rt.layout_at = 0.0
         self._look(rt, 6)
+        time.sleep(0.25)  # just back in view: the picture has to stand still first
+        self.assertEqual(rt.watchers.events, [])
+        self._look(rt, 6)
         self.assertTrue(rt.watchers.events[0]["fired"])
         self.assertEqual(rt.watchers.list()[0]["fires_left"], None)
 
@@ -3602,6 +3604,55 @@ class TestWaitAndWatch(unittest.TestCase):
         events = rt.watchers.pop_events()
         self.assertGreater(events[0]["dropped_older_events"], 0)
         self.assertEqual(len(events), 21)
+
+    def test_changed_rule_ignores_the_desktop_switch_animation(self):
+        import time
+        from fast_cu.runtime import FastCuRuntime
+
+        for then, away in (([], "desktop"), ([{"op": "key", "combo": "esc"}], "inactive")):
+            rt = self._rt()
+            rt._expect_met = lambda *a: FastCuRuntime._expect_met(rt, *a)
+            win = self._desktop(rt, {"app_id": "blender", "active": True})[0]
+            active = {"app_id": "blender"}
+            rt.watchers._active_window = lambda: active
+            rt.handle_tool("cu_watch", {"name": "w", "require_window": "blender", "when": {"changed": True}, "then": then, "max_fires": 5})
+            for back_to, reports in ((10, 0), (90, 1)):  # unchanged, then really changed while away
+                self._look(rt, 10)
+                win["shown"], active["app_id"], rt.layout_at = False, "firefox", time.monotonic() - 1.0
+                self._look(rt, 200)
+                win["shown"], active["app_id"], rt.layout_at = True, "blender", time.monotonic() - 0.5
+                for shade in (150, 100, 60, 30):  # still sliding in
+                    self._look(rt, shade)
+                    time.sleep(0.03)
+                self._look(rt, back_to)
+                time.sleep(0.25)
+                self.assertEqual(rt.watchers.events, [], away)
+                self._look(rt, back_to)
+                self.assertEqual(len(rt.watchers.events), reports, away)
+            win["shown"] = False
+            self._look(rt, 1)
+            win["shown"], rt.layout_at = True, time.monotonic() - 3.5  # a window that never stands still is not held back for ever
+            if not then:
+                rt.watchers._items["w"]["disturbed"] = 0.0
+                self._look(rt, 220)
+                self.assertEqual(len(rt.watchers.events), 2)
+
+    def test_unchanged_screen_costs_no_work(self):
+        from unittest.mock import patch
+
+        rt = self._rt(text="")
+        self._desktop(rt, {"app_id": "konsole"})
+        rt.handle_tool("cu_watch", {"name": "w", "require_window": "konsole", "when": {"text": "x"}, "ttl_s": 0})
+        rt.capture.inject_raw_frame(np.zeros((100, 100, 4), dtype=np.uint8))
+        rt.watchers._items["w"]["base"] = None
+        rt.watchers.tick()
+        rt.watchers._items["w"]["next"] = 0.0
+        with patch("fast_cu.watch.same_pixels", side_effect=AssertionError("compared again")):
+            rt.watchers.tick()
+        rt.capture.inject_raw_frame(np.zeros((100, 100, 4), dtype=np.uint8))  # something redrew, same picture here
+        rt.watchers._items["w"]["next"] = 0.0
+        rt.watchers.tick()
+        self.assertIsNone(rt.capture.get_latest()._image)  # the whole desktop was not converted
 
     def test_stopping_rules(self):
         import time

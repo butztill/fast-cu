@@ -415,7 +415,7 @@ TOOLS: list[dict[str, Any]] = [
                 "action": {"type": "string", "enum": ["add", "wait", "remove", "list"], "default": "add"},
                 "name": {"type": "string"},
                 "require_window": {"type": "string"},
-                "when": {"type": "object", "description": "one or more of text, gone, vlm, changed, color, window (all must hold); optional roi, min_score (default 0.65: letters may differ, numbers must match exactly)"},
+                "when": {"type": "object", "description": "one or more of text, gone, vlm, changed, color, window (all must hold); optional roi/wroi (for `changed` leave out the title bar, it changes when the window is activated), min_score (default 0.65: letters may differ, numbers must match exactly)"},
                 "then": {"type": "array", "items": {"type": "object"}, "description": "cu_batch steps; empty = only report"},
                 "timeout_s": {"type": "number", "default": 25, "description": "wait only, max 300; keep it below your client's tool timeout"},
                 "ttl_s": {"type": "number", "default": 60, "description": "seconds; 0 = until removed or the server ends"},

@@ -21,6 +21,9 @@ CONDITION_KEYS = ("text", "gone", "vlm", "changed", "color", "window")
 _MAX_WATCHERS = 8
 _MAX_EVENTS = 20
 _LAYOUT_SETTLE_S = 0.4  # window animations; also, KWin's reports and the picture arrive separately
+_STILL_S = 0.2  # after that, wait until the picture stood still this long (a virtual desktop slides in for longer)
+_STILL_MAX_S = 3.0  # but no longer than this, for windows that never stand still
+_PATIENT_GAP_S = 0.15  # rules that may run for hours look at most this often, also while a call waits for them
 _CHANGED_GAP_S = 1.0  # a rule on `changed` that fires repeatedly reports at most this often
 
 
@@ -61,6 +64,7 @@ class Watchers:
         self._items[name] = {
             "window": window.strip(), "when": when, "then": then, "until": time.monotonic() + ttl, "added": time.time(),
             "left": fires, "armed": True, "base": frame, "seen": None, "win_id": None, "rect": None, "next": 0.0,
+            "seq": -1, "disturbed": 0.0, "settled": 0.0, "still": None,
             "patient": ttl > 600, "state": "starting",
         }
         self._publish()
@@ -193,6 +197,19 @@ class Watchers:
                     return None, f"covered by {other['app_id'] or 'another window'}"
         return when, "watching" if win["active"] else "watching in the background"
 
+    @staticmethod
+    def _settled(w: dict, since: float, now: Any, started: float) -> bool:
+        """False while the picture may still be animating after the window came into view or moved at `since`."""
+        if w["settled"] < since and started - since < _STILL_MAX_S:
+            still = w["still"]
+            if still is None or still[0] != since or not same_pixels(still[2], now):
+                w["still"] = (since, started, now)
+                return False
+            if started - still[1] < _STILL_S:
+                return False
+        w["settled"], w["still"] = max(w["settled"], since), None
+        return True
+
     def _check(self, name: str, w: dict) -> None:
         rt = self._rt
         started = time.monotonic()
@@ -214,26 +231,34 @@ class Watchers:
                 return
             when, w["state"] = self._background_view(w, frame)
             if when is None:
+                w["disturbed"] = started
                 return
         else:
             if not window_hit(w["window"], self._active_window()):
                 w["state"] = "waiting for its window to be active"
+                w["disturbed"] = started
                 return
             w["state"] = "watching"
             when = rt._in_window(w["when"])
-        if w["base"] is None or w["base"].image.shape != frame.image.shape:
+        if w["base"] is None or (w["base"].width, w["base"].height) != (frame.width, frame.height):
+            w["base"] = None
+        since = max(w["disturbed"], layout[1] if layout is not None else 0.0)
+        if w["settled"] >= since and frame.seq == w["seq"] and w["seen"] is not None and when.get("window") is None:
+            return  # no new picture since the last check
+        now = frame.native_crop(when.get("roi"))  # converting to RGB costs more than comparing
+        if not self._settled(w, since, now, started):
+            return
+        if w["base"] is None:
             w["base"] = frame
-        roi = when.get("roi")
-        seen, now = w["seen"], frame.image
-        if roi and len(roi) == 4:
-            x, y, width, height = (max(0, int(v)) for v in roi)
-            now = now[y : y + height, x : x + width]
-        if seen is not None and when.get("window") is None and same_pixels(seen, now):
+        w["seq"] = frame.seq
+        if w["patient"]:
+            w["next"] = started + _PATIENT_GAP_S
+        if w["seen"] is not None and when.get("window") is None and same_pixels(w["seen"], now):
             return  # same pixels: nothing new to read
         w["seen"] = now
         met = rt._expect_met(when, w["base"], frame)[0]
         if w["patient"]:  # may run for hours: spend at most a quarter of the time reading
-            w["next"] = time.monotonic() + 3.0 * (time.monotonic() - started)
+            w["next"] = max(w["next"], time.monotonic() + 3.0 * (time.monotonic() - started))
         if not met:
             w["armed"] = True
             return
@@ -246,7 +271,7 @@ class Watchers:
                 w["seen"] = None
                 return
         if deps.screen_locked():
-            w["state"], w["seen"] = "screen locked", None
+            w["state"], w["seen"], w["disturbed"] = "screen locked", None, started
             return
         w["left"] -= 1
         res: dict = {"ok": True}
