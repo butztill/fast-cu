@@ -66,6 +66,8 @@ class ObserveMixin:
             cached = self.capture.get_latest()
             if cached is None:
                 payload["frame_note"] = "No PipeWire frame cached yet. Call cu_start_stream first (one-time KDE consent)."
+                if self.capture.last_error:
+                    payload["frame_note"] += f" Last stream error: {self.capture.last_error}"
             else:
                 if do_wait:
                     settled = deps.wait_until_settled(
@@ -84,13 +86,16 @@ class ObserveMixin:
                 else:
                     frame_img = cached.image
 
+                if (latest := self.capture.get_latest()) is not None:
+                    # time since the screen last changed: normal on a quiet screen, suspicious right after a visible change
+                    payload["frame_age_ms"] = round((time.monotonic() - latest.timestamp) * 1000.0, 1)
                 self._sync_screen_size()
                 self.uinput.set_screen_size(frame_img.shape[1], frame_img.shape[0])
                 offset = (0, 0)
                 to_encode = frame_img
 
                 if mode == "dirty" and self._last_sent_frame is not None:
-                    rect = deps.compute_dirty_rect(self._last_sent_frame, frame_img)
+                    rect = deps.compute_dirty_rect(self._last_sent_frame, frame_img) or deps.changed_rect(self._last_sent_frame, frame_img)
                     if rect is None:
                         payload["dirty_rect"] = None
                         payload["frame_note"] = "No visual change since last frame (0 image tokens sent)."

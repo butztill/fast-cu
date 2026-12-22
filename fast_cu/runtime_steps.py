@@ -224,10 +224,10 @@ class StepMixin:
                     seq = frame.seq
                     if ocr_wait and last_img is not None and last_img.shape == frame.image.shape:
                         grect = deps.clamp_roi(frame.image.shape, g_roi) if g_roi is not None else deps.Rect(0, 0, frame.image.shape[1], frame.image.shape[0])
-                        if grect is not None and deps.compute_frame_diff_ratio(
+                        if grect is not None and deps.same_pixels(
                             last_img[grect.y : grect.y + grect.h, grect.x : grect.x + grect.w],
                             frame.image[grect.y : grect.y + grect.h, grect.x : grect.x + grect.w],
-                        ) == 0.0:
+                        ):
                             if time.monotonic() >= deadline:
                                 return {**res, "ok": False, "expect_failed": why, "error": f"expect failed after {exp.get('within_ms', 1500)} ms: {why}"}
                             continue  # same pixels as the last OCR run: nothing new to read

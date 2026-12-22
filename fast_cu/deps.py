@@ -19,6 +19,7 @@ from .policy import CONFIRM_LOCK, ask_user, confirm_pending_elsewhere
 from .vision import (
     Mark,
     Rect,
+    changed_rect,
     clamp_roi,
     compute_dirty_rect,
     compute_frame_diff_ratio,
@@ -26,6 +27,7 @@ from .vision import (
     encode_jpeg_base64,
     render_coord_grid,
     render_som_overlay,
+    same_pixels,
     wait_until_settled,
 )
 
@@ -49,7 +51,7 @@ def _maybe_hot_reload() -> list[str]:
     global clipboard_get, clipboard_set, dbus_action, resolve_palette
     global check_with_local_vlm, compare_with_local_vlm, ground_with_local_vlm, query_local_vlm, vlm_status
     global Mark, Rect, clamp_roi, compute_dirty_rect, compute_frame_diff_ratio, crop_rect
-    global encode_jpeg_base64, render_coord_grid, render_som_overlay, wait_until_settled
+    global changed_rect, same_pixels, encode_jpeg_base64, render_coord_grid, render_som_overlay, wait_until_settled
 
     reloaded: list[str] = []
     for mod in _HOT_MODULES:
@@ -84,6 +86,8 @@ def _maybe_hot_reload() -> list[str]:
         vlm_status = local_vlm.vlm_status
         Mark = vision.Mark
         Rect = vision.Rect
+        changed_rect = vision.changed_rect
+        same_pixels = vision.same_pixels
         clamp_roi = vision.clamp_roi
         compute_dirty_rect = vision.compute_dirty_rect
         compute_frame_diff_ratio = vision.compute_frame_diff_ratio

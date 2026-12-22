@@ -180,7 +180,7 @@ def _op_read_text(rt: Any, step: dict, deps: Any) -> dict:
     if bool(step.get("dirty_only", False)) and roi is None:
         prev = getattr(rt, "_prev_action_frame", None)
         if prev is not None:
-            drect = deps.compute_dirty_rect(prev.image, cached.image)
+            drect = deps.compute_dirty_rect(prev.image, cached.image) or deps.changed_rect(prev.image, cached.image)
             if drect is None:
                 return {"ok": True, "text": "", "dirty_rect": None, "skipped_unchanged": True}
             roi = [drect.x, drect.y, drect.w, drect.h]
@@ -470,7 +470,7 @@ def _op_wait_any(rt: Any, step: dict, deps: Any) -> dict:
     while True:
         if rt._cancel_check()():
             return {"ok": False, "cancelled": True, "aborted": True, "error": "wait_any cancelled"}
-        same = last_img is not None and last_img.shape == frame.image.shape and deps.compute_frame_diff_ratio(last_img, frame.image) == 0.0
+        same = last_img is not None and deps.same_pixels(last_img, frame.image)
         last_img = frame.image
         for i, case in enumerate(cases):
             if same and not case.get("window"):
