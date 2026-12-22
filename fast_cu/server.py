@@ -226,7 +226,23 @@ class FastCuRuntime:
         if risk:
             self._confirm(risk, app)
 
+    @staticmethod
+    def _window_identity() -> Optional[tuple]:
+        """The exact active window: several windows share an app_id (three terminals), so app_id alone is not enough."""
+        w = next((w for w in list_windows_kwin() if w.get("active")), None) or active_window_kwin()
+        if isinstance(w, dict) and isinstance(w.get("window"), dict):
+            w = w["window"]
+        return tuple(w.get(k) for k in ("app_id", "pid", "caption", "x", "y", "w", "h")) if w else None
+
+    @staticmethod
+    def _same_window(a: Optional[tuple], b: Optional[tuple]) -> bool:
+        if not a or not b:
+            return a == b
+        # shortcut: geometry may jitter by a pixel under fractional scaling; a KWin window id would be exact
+        return a[:3] == b[:3] and all(abs((p or 0) - (q or 0)) <= 4 for p, q in zip(a[3:], b[3:]))
+
     def _confirm(self, action: str, app: str) -> None:
+        before = self._window_identity()
         self.uinput.release_all()
         busy, self._busy = self._busy, False  # the user moving the mouse to the dialog is not a takeover
         self.safety.write_status("confirm", action, busy=False)
@@ -240,8 +256,12 @@ class FastCuRuntime:
             self.safety.write_status("confirm", action, busy=busy)
         if not allowed:
             raise Denied(f"the user did not allow to {action} (denied, timed out, or zenity is missing). Do not retry; ask the user.")
-        if app and not self._active_matches(app)[0]:
-            raise Denied(f"'{app}' lost focus while waiting for confirmation")
+        after = self._window_identity()
+        if before and before[2] and not self._same_window(before, after):
+            focus_window_kwin(str(before[2]), force=True)  # by caption: raising by app_id could pick a sibling window
+            after = self._window_identity()
+        if not self._same_window(before, after):
+            raise Denied(f"the '{app}' window that was asked about is no longer the active one; nothing was sent")
         if self.safety.check() is not None:
             raise Denied("paused while waiting for confirmation")
 

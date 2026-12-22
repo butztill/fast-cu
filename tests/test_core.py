@@ -3273,6 +3273,27 @@ class TestPolicy(unittest.TestCase):
                 call()
             self.assertEqual(type(cm.exception).__name__, "Denied")
 
+    def test_confirmed_input_stays_in_the_window_that_was_asked_about(self):
+        from unittest.mock import patch
+
+        rt = self._rt()
+        first = {"app_id": "konsole", "pid": 1, "caption": "build", "active": True}
+        sibling = {**first, "caption": "ssh prod"}
+        with patch("fast_cu.server.ask_user", return_value=True), \
+             patch("fast_cu.server.list_windows_kwin", side_effect=[[first], [sibling], [sibling]]), \
+             patch.object(rt.uinput, "_ensure_open", return_value=False):
+            with self.assertRaises(BaseException) as cm:
+                rt.uinput.press_combo("enter")
+        self.assertEqual(type(cm.exception).__name__, "Denied")
+
+    def test_same_window_tolerates_scaling_jitter_only(self):
+        from fast_cu.server import FastCuRuntime
+
+        a = ("konsole", 1, "build", 10, 10, 908, 457)
+        self.assertTrue(FastCuRuntime._same_window(a, a[:6] + (458,)))
+        self.assertFalse(FastCuRuntime._same_window(a, a[:3] + (500,) + a[4:]))
+        self.assertFalse(FastCuRuntime._same_window(a, ("konsole", 1, "ssh prod") + a[3:]))
+
     def test_unguarded_needs_policy(self):
         args = {"steps": [{"op": "key", "combo": "tab"}], "require_window": False, "unguarded_reason": "x"}
         res, _ = self._rt().handle_tool("cu_batch", args)
