@@ -66,6 +66,26 @@ def compute_frame_diff_ratio(a: np.ndarray, b: np.ndarray, pixel_threshold: int 
     return float(np.count_nonzero(changed)) / float(changed.size)
 
 
+def same_pixels(a: np.ndarray, b: np.ndarray) -> bool:
+    """Exact comparison. The two functions around this one skip small changes, such as one digit in thin text."""
+    return a is b or np.array_equal(a, b)
+
+
+def changed_rect(prev: np.ndarray, curr: np.ndarray, pad: int = 18) -> Optional[Rect]:
+    """Bounding box of every changed pixel, however small the change; None only if the frames are identical."""
+    h, w = curr.shape[:2]
+    if prev.shape != curr.shape:
+        return Rect(0, 0, w, h)
+    diff = cv2.absdiff(prev, curr).reshape(h, -1)
+    ys = np.flatnonzero(cv2.reduce(diff, 1, cv2.REDUCE_MAX))
+    if ys.size == 0:
+        return None
+    xs = np.flatnonzero(cv2.reduce(diff, 0, cv2.REDUCE_MAX)) // curr.shape[2]
+    x0, y0 = max(0, int(xs[0]) - pad), max(0, int(ys[0]) - pad)
+    x1, y1 = min(w, int(xs[-1]) + pad + 1), min(h, int(ys[-1]) + pad + 1)
+    return Rect(x0, y0, x1 - x0, y1 - y0)
+
+
 def compute_dirty_rect(
     prev: np.ndarray,
     curr: np.ndarray,

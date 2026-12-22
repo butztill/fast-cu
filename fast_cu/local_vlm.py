@@ -31,7 +31,7 @@ _CONNS: dict[tuple[str, str, int], http.client.HTTPConnection] = {}
 _ENC_LOCK = threading.Lock()
 _ENC_CACHE: dict[tuple[int, int, int, int, int, int], tuple[np.ndarray, dict]] = {}
 _ENC_CACHE_MAX = 8
-_DIRTY_GATE_THRESHOLD = 0.0005
+_SAME_IMAGE_MAX_PIXELS = 8  # more than this is a new picture: one changed digit is a few dozen pixels
 
 
 def _snap_dim(val: int, align: int, max_val: int) -> int:
@@ -47,10 +47,9 @@ def _encode_aligned_cached(
     max_side: int = 504,
     align: int = 28,
     quality: int = 75,
-    diff_threshold: float = _DIRTY_GATE_THRESHOLD,
     use_cache: bool = True,
 ) -> dict:
-    """Resize to 28-px-aligned dimensions and reuse cached JPEG if ROI diff < threshold."""
+    """Resize to 28-px-aligned dimensions and reuse the cached JPEG if at most a few pixels changed."""
     h, w = work.shape[:2]
     roi_key = (int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])) if roi and len(roi) == 4 else (0, 0, w, h)
     key = (*roi_key, int(max_side), int(align))
@@ -60,7 +59,7 @@ def _encode_aligned_cached(
             cached = _ENC_CACHE.get(key)
             if cached is not None:
                 prev_work, prev_enc = cached
-                if prev_work.shape == work.shape and compute_frame_diff_ratio(prev_work, work) < diff_threshold:
+                if prev_work.shape == work.shape and np.count_nonzero(cv2.absdiff(prev_work, work).max(axis=2) > 12) <= _SAME_IMAGE_MAX_PIXELS:
                     return prev_enc
 
     scale = 1.0
@@ -491,7 +490,7 @@ def compare_with_local_vlm(
     a_crop, _, _ = _crop_roi(after, roi)
     diff_ratio = round(float(compute_frame_diff_ratio(b_crop, a_crop)), 5) if b_crop.shape == a_crop.shape else 1.0
     strip = build_filmstrip([b_crop, a_crop], roi=None, max_side=1008, gap=6)
-    enc = _encode_aligned_cached(strip, None, max_side=1008, align=28, quality=75, diff_threshold=0.0, use_cache=False)
+    enc = _encode_aligned_cached(strip, None, max_side=1008, align=28, quality=75, use_cache=False)
     prompt = (
         "Left half is BEFORE an action, right half is AFTER the action (separated by a yellow line). "
         f"Answer ONLY YES or NO: {question}"

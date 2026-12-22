@@ -119,8 +119,11 @@ class ToolMixin:
                 return self.watchers.remove(str(args.get("name", ""))), None
             if action == "list":
                 return {"ok": True, "watchers": self.watchers.list()}, None
+            if action == "wait":
+                timeout_s = max(0.0, min(300.0, float(args.get("timeout_s", 25))))
+                return self.watchers.wait(timeout_s, self._cancel_check(self.epoch.current_epoch)), None
             if action != "add":
-                return {"ok": False, "error": "action must be add, remove or list"}, None
+                return {"ok": False, "error": "action must be add, wait, remove or list"}, None
             if self.policy.error:
                 return {"ok": False, "denied": True, "error": self.policy.blocked("")}, None
             self._maybe_autostart_stream()

@@ -408,15 +408,16 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "cu_watch",
-        "description": "Watchers run locally between tool calls: when `when` comes true in require_window, `then` runs as a guarded cu_batch. Results arrive as watch_events on your next tool result. cu_cancel/cu_pause remove all watchers.",
+        "description": "Watchers run locally between tool calls: when `when` comes true in require_window, `then` runs as a guarded cu_batch. To react yourself, call action:wait in a loop: it returns as soon as a watcher reports (other calls queue meanwhile). Otherwise results arrive as watch_events on your next tool result. cu_cancel/cu_pause remove all watchers.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["add", "remove", "list"], "default": "add"},
+                "action": {"type": "string", "enum": ["add", "wait", "remove", "list"], "default": "add"},
                 "name": {"type": "string"},
                 "require_window": {"type": "string"},
                 "when": {"type": "object", "description": "one or more of text, gone, vlm, changed, color, window (all must hold); optional roi"},
                 "then": {"type": "array", "items": {"type": "object"}, "description": "cu_batch steps; empty = only report"},
+                "timeout_s": {"type": "number", "default": 25, "description": "wait only, max 300; keep it below your client's tool timeout"},
                 "ttl_s": {"type": "number", "default": 60},
                 "max_fires": {"type": "integer", "default": 1},
             },

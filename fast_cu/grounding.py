@@ -67,7 +67,7 @@ def _run_tesseract_cached(
     # Fast path: in-process libtesseract.so.5 (zero subprocess fork / zero LSTM reload)
     try:
         from .tess_ffi import get_tess_engine
-        from .vision import compute_dirty_rect
+        from .vision import changed_rect
 
         eng = get_tess_engine(use_lang)
         if eng is not None:
@@ -76,27 +76,24 @@ def _run_tesseract_cached(
             used_incremental = False
             if prev_entry is not None:
                 prev_img, prev_boxes = prev_entry
-                rect = compute_dirty_rect(prev_img, work_img, pad=18, min_area=16)
+                rect = changed_rect(prev_img, work_img)  # a missed change would keep the old text for good
                 if rect is None:
                     boxes = list(prev_boxes)
                     used_incremental = True
-                elif (rect.w * rect.h) < 0.35 * (work_img.shape[0] * work_img.shape[1]):
-                    # Expand dirty rect to include full bounds of any overlapping previous word
-                    # so partial edits never slice a word in half (e.g. "SaveData" -> "veData").
-                    rbox = (rect.x, rect.y, rect.w, rect.h)
-                    ex0, ey0, ex1, ey1 = rect.x, rect.y, rect.x + rect.w, rect.y + rect.h
-                    overlapping = [b for b in prev_boxes if _overlaps((b[1], b[2], b[3], b[4]), rbox)]
-                    for _t, bx, by, bw, bh, _c in overlapping:
-                        ex0 = min(ex0, max(0, bx - 6))
-                        ey0 = min(ey0, max(0, by - 4))
-                        ex1 = max(ex1, min(work_img.shape[1], bx + bw + 6))
-                        ey1 = max(ey1, min(work_img.shape[0], by + bh + 4))
-                    erect_box = (ex0, ey0, ex1 - ex0, ey1 - ey0)
-                    patch_rgb = work_img[ey0:ey1, ex0:ex1]
+                else:
+                    # Re-read whole lines: Tesseract misreads small text cut out of its line ("Total 119" -> "1119").
+                    # Grow the band until it slices no previously known word.
+                    img_h, img_w = work_img.shape[:2]
+                    ey0, ey1 = rect.y, rect.y + rect.h
+                    while hit := [b for b in prev_boxes if b[2] < ey1 and b[2] + b[4] > ey0 and (max(0, b[2]) < ey0 or min(img_h, b[2] + b[4]) > ey1)]:
+                        ey0 = min(ey0, *(max(0, b[2] - 4) for b in hit))
+                        ey1 = max(ey1, *(min(img_h, b[2] + b[4] + 4) for b in hit))
+                if rect is not None and ey1 - ey0 < 0.35 * img_h:
+                    patch_rgb = work_img[ey0:ey1]
                     patch_gray, p_scale, _ = preprocess_for_ocr(patch_rgb)
                     p_boxes = eng.recognize_gray(patch_gray, min_conf=min_conf, coord_scale=p_scale)
-                    shifted = [(t, x + ex0, y + ey0, w, h, c) for (t, x, y, w, h, c) in p_boxes]
-                    kept = [b for b in prev_boxes if not _overlaps((b[1], b[2], b[3], b[4]), erect_box)]
+                    shifted = [(t, x, y + ey0, w, h, c) for (t, x, y, w, h, c) in p_boxes]
+                    kept = [b for b in prev_boxes if b[2] + b[4] <= ey0 or b[2] >= ey1]
                     boxes = sorted(kept + shifted, key=lambda b: (b[2] // 8, b[1]))
                     used_incremental = True
             if not used_incremental:

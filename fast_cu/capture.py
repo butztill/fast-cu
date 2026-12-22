@@ -282,6 +282,8 @@ class PipeWireFrameCache:
             if self._running or self._starting:
                 return self._running
             self._starting = True
+        if self._pipeline is not None:
+            self.stop()  # leftovers of a stream that ended by itself
         self._error = None
         ready = threading.Event()
 
@@ -432,6 +434,25 @@ class PipeWireFrameCache:
                         return Gst.FlowReturn.OK
 
                     appsink.connect("new-sample", _on_new_sample)
+
+                    def _ended(reason: str) -> None:
+                        state["error"] = f"screen stream ended: {reason}"
+                        loop.quit()
+
+                    # This runs on the loop's own context, so both callbacks do too.
+                    gst_bus = pipeline.get_bus()
+                    gst_bus.add_signal_watch()
+                    gst_bus.connect("message::error", lambda _b, m: _ended(m.parse_error()[0].message))
+                    gst_bus.connect("message::eos", lambda _b, _m: _ended("end of stream"))
+                    bus.signal_subscribe(
+                        "org.freedesktop.portal.Desktop",
+                        "org.freedesktop.portal.Session",
+                        "Closed",
+                        state["session"],
+                        None,
+                        Gio.DBusSignalFlags.NONE,
+                        lambda *_a: _ended("closed by the desktop"),
+                    )
                     pipeline.set_state(Gst.State.PLAYING)
                     self._pipeline = pipeline
                     self._running = True
@@ -495,6 +516,14 @@ class PipeWireFrameCache:
                 loop.run()
                 if state["error"]:
                     self._error = state["error"]
+                    if self._pipeline is not None:
+                        self._pipeline.set_state(Gst.State.NULL)  # it may still deliver frames after an error
+                    if state["session"]:  # otherwise every restart leaves an open session behind
+                        try:
+                            bus.call_sync("org.freedesktop.portal.Desktop", state["session"], "org.freedesktop.portal.Session",
+                                          "Close", None, None, Gio.DBusCallFlags.NONE, 1000, None)
+                        except Exception:
+                            pass  # already closed by the desktop
             except Exception as exc:
                 self._error = str(exc)
                 ready.set()
@@ -507,6 +536,9 @@ class PipeWireFrameCache:
                 with self._lock:
                     self._running = False
                     self._starting = False
+                    # Without a stream the last picture only gets older: callers must see "no frame", not a stale one.
+                    self._latest = None
+                    self._ring.clear()
 
         try:
             # An appsink callback still running during interpreter shutdown segfaults.

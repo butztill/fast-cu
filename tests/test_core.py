@@ -3337,7 +3337,7 @@ class TestWaitAndWatch(unittest.TestCase):
         args = {"name": "err", "require_window": "blender", "when": {"text": "Fehler"}, "max_fires": 2,
                 "then": [{"op": "key", "combo": "esc"}]}
         self.assertTrue(rt.handle_tool("cu_watch", args)[0]["ok"])
-        with patch("fast_cu.watch.compute_frame_diff_ratio", return_value=1.0), \
+        with patch("fast_cu.watch.same_pixels", return_value=False), \
              patch("fast_cu.deps.active_window_kwin", return_value={"app_id": "blender"}):
             rt.watchers.tick()
             self.assertEqual(rt.pressed, [])  # other window in front
@@ -3359,6 +3359,86 @@ class TestWaitAndWatch(unittest.TestCase):
         rt._active_app_and_rect = lambda step: ("blender", {"x": 1, "y": 2, "w": 30, "h": 40})
         self.assertEqual(rt._in_window({"text": "x"})["roi"], [1, 2, 30, 40])
         self.assertEqual(rt._in_window({"text": "x", "roi": [0, 0, 5, 5]})["roi"], [0, 0, 5, 5])
+
+    def test_wait_returns_the_event_of_a_watcher(self):
+        import threading
+        import time
+
+        rt = self._rt(text="")
+        rt.watchers._active_window = lambda: {"app_id": "blender"}
+        rt.watchers._loop = lambda: None  # only the waiting call checks
+        self.assertFalse(rt.handle_tool("cu_watch", {"action": "wait"})[0]["ok"])  # nothing to wait for
+        rt.handle_tool("cu_watch", {"name": "err", "require_window": "blender", "when": {"text": "Fehler"}})
+        res, _ = rt.handle_tool("cu_watch", {"action": "wait", "timeout_s": 0.1})
+        self.assertTrue(res["ok"] and res["timed_out"], res)
+        self.assertEqual([w["name"] for w in res["watchers"]], ["err"])
+
+        def show():
+            rt.shown = "Fehler"
+            rt.capture.inject_frame(np.full((100, 100, 3), 9, dtype=np.uint8))
+
+        threading.Timer(0.2, show).start()
+        t0 = time.monotonic()
+        res, _ = rt.handle_tool("cu_watch", {"action": "wait", "timeout_s": 10})
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertEqual([(e["watcher"], e["fired"]) for e in res["events"]], [("err", True)])
+        self.assertNotIn("at", res["events"][0])
+
+    def test_wait_stops_on_cancel_and_reports_a_dead_stream(self):
+        import threading
+        import time
+
+        rt = self._rt(text="")
+        rt.watchers._active_window = lambda: {"app_id": "blender"}
+        rt.watchers._loop = lambda: None
+        watch = {"name": "w", "require_window": "blender", "when": {"text": "x"}}
+        rt.handle_tool("cu_watch", watch)
+        threading.Timer(0.1, lambda: rt.handle_tool("cu_cancel", {})).start()
+        t0 = time.monotonic()
+        res, _ = rt.handle_tool("cu_watch", {"action": "wait", "timeout_s": 10})
+        self.assertTrue(res.get("cancelled"), res)
+        self.assertLess(time.monotonic() - t0, 5.0)
+        rt.handle_tool("cu_watch", watch)
+        rt.capture._latest = None
+        rt.capture._error = "gone"
+        res, _ = rt.handle_tool("cu_watch", {"action": "wait", "timeout_s": 0.1})
+        self.assertIn("gone", res["warning"])
+
+    def test_small_text_changes_are_not_read_from_the_cache(self):
+        from PIL import Image, ImageDraw, ImageFont
+        from fast_cu import grounding, local_vlm
+        from fast_cu.vision import changed_rect, same_pixels
+
+        if not grounding.tesseract_available():
+            self.skipTest("tesseract is not installed")
+        try:
+            font = ImageFont.truetype("DejaVuSans.ttf", 14)
+        except OSError:
+            self.skipTest("DejaVu Sans is not installed")
+
+        def page(text):
+            img = Image.new("RGB", (900, 700), (250, 250, 250))
+            ImageDraw.Draw(img).text((60, 120), text, font=font, fill=(30, 30, 30))
+            return np.array(img)
+
+        a, b = page("Step 1 of 9"), page("Step 7 of 9")
+        self.assertIsNone(compute_dirty_rect(a, b))  # thin strokes: this one misses the change
+        self.assertIsNotNone(changed_rect(a, b))
+        self.assertFalse(same_pixels(a, b))
+        self.assertIsNone(changed_rect(a, a.copy()))
+        grounding._OCR_CACHE.clear()
+        grounding._INCR_STATE.clear()
+        self.assertIn("1", grounding.ocr_read_text(a)["text"])
+        self.assertIn("7", grounding.ocr_read_text(b)["text"])
+        local_vlm._ENC_CACHE.clear()
+        self.assertIsNot(local_vlm._encode_aligned_cached(a, None), local_vlm._encode_aligned_cached(b, None))
+        rt = self._rt()
+        rt.capture.inject_frame(a)
+        rt.observe({"mode": "dirty", "tree": "none", "wait_settled": False})
+        rt.capture.inject_frame(b)
+        res, img = rt.observe({"mode": "dirty", "tree": "none", "wait_settled": False})
+        self.assertIsNotNone(img, res)
+        self.assertIn("frame_age_ms", res)
 
     def test_watcher_needs_window_and_dies_on_cancel(self):
         rt = self._rt()

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **`cu_watch` `action: "wait"`**: blocks until a watcher reports something, so an agent can react to the screen in any MCP client, without polling or a client-specific push feature. Events carry `ago_s`.
+- **Outdated text after small changes**: a change made of thin strokes only (for example `118` to `119` in 11-16 px text) counted as "nothing changed". `read_text`, `expect: {text}` and watchers then kept returning the old text until something larger changed there, `cu_observe` reported no change, and the local VLM could be sent the previous picture. These comparisons are exact now.
+- **Ended screen stream**: when the stream fails or the desktop closes it, the last picture is dropped instead of being served as current, and the stream is restarted with the saved permission. `cu_observe` reports `frame_age_ms`; a stream that hangs without an error is still only visible there.
+
 ## 1.6.0 — User policy and confirmation, `wait_any` and watchers, instant cancel, `server.py` split
 
 - **`wait_any` batch step**: waits for whichever of several conditions comes first (`text`, `gone`, `vlm`, `changed`, `color`, `window`) and runs that case's `then` steps.

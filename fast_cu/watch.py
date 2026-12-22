@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from .batch_helpers import window_hit
-from .vision import compute_frame_diff_ratio
+from .vision import same_pixels
 
 CONDITION_KEYS = ("text", "gone", "vlm", "changed", "color", "window")
 _MAX_WATCHERS = 8
@@ -69,7 +69,33 @@ class Watchers:
 
     def pop_events(self) -> list[dict]:
         out, self.events = self.events, []
-        return out
+        now = time.monotonic()
+        return [{**{k: v for k, v in e.items() if k != "at"}, "ago_s": round(now - e["at"], 1)} for e in out]
+
+    def wait(self, timeout_s: float, cancelled: Any) -> dict:
+        """Block until a watcher reports something, so any MCP client can react without polling or server push.
+
+        The waiting call holds call_lock, which keeps the watcher thread out, so the watchers are checked from here.
+        """
+        deadline = time.monotonic() + timeout_s
+        while True:
+            if self.events:
+                return {"ok": True, "events": self.pop_events(), "watchers": self.list()}
+            if cancelled():
+                return {"ok": False, "cancelled": True, "error": "wait cancelled or paused"}
+            if not self._items:
+                return {"ok": False, "error": "nothing to wait for; add a watcher first"}
+            frame = self._rt.capture.get_latest()
+            if time.monotonic() >= deadline:
+                out = {"ok": True, "events": [], "timed_out": True, "watchers": self.list()}
+                if frame is None:
+                    out["warning"] = f"no live screen, watchers see nothing: {self._rt.capture.last_error or 'stream not running'}"
+                return out
+            self.tick()
+            if not self.events:
+                left = max(0.01, deadline - time.monotonic())
+                time.sleep(min(0.05, left))  # bounds the CPU cost on a screen that never stops changing
+                self._rt.capture.wait_for_next(frame.seq if frame else 0, timeout_s=min(0.1, left))
 
     def stop(self) -> None:
         self._stop.set()
@@ -95,7 +121,7 @@ class Watchers:
 
     def _end(self, name: str, **event: Any) -> None:
         self._items.pop(name, None)
-        self.events = [*self.events[-19:], {"watcher": name, **event}]
+        self.events = [*self.events[-19:], {"watcher": name, "at": time.monotonic(), **event}]
 
     def _check(self, name: str, w: dict) -> None:
         rt = self._rt
@@ -105,6 +131,7 @@ class Watchers:
             return
         frame = rt.capture.get_latest()
         if frame is None:
+            rt._maybe_autostart_stream()  # the stream ended; retried at most every 15 s
             return
         when = rt._in_window(w["when"])
         roi = when.get("roi")
@@ -112,7 +139,7 @@ class Watchers:
         if roi and len(roi) == 4:
             x, y, width, height = (max(0, int(v)) for v in roi)
             now = now[y : y + height, x : x + width]
-        if seen is not None and seen.shape == now.shape and compute_frame_diff_ratio(seen, now) == 0.0:
+        if seen is not None and same_pixels(seen, now):
             return  # same pixels: nothing new to read
         w["seen"] = now
         if not rt._expect_met(when, w["base"], frame)[0]:
@@ -131,7 +158,7 @@ class Watchers:
             finally:
                 rt._busy = busy
                 rt.safety.write_status("watch", name, busy=busy)
-        event = {"watcher": name, "fired": True, "ok": bool(res.get("ok"))}
+        event = {"watcher": name, "at": time.monotonic(), "fired": True, "ok": bool(res.get("ok"))}
         if res.get("error"):
             event["error"] = res["error"]
         self.events = [*self.events[-19:], event]
