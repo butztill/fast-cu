@@ -12,6 +12,7 @@ Fast, token-efficient, universal live computer-use MCP server for **KDE Plasma 6
 - **Optional local VLM System-1 reflex & agent loop** (`fast_cu/local_vlm.py`, `fast_cu/agent_loop.py`): OpenAI-compatible hook supporting `logprobs` `YES`/`NO` predicates (`vlm_check`, `vlm_end`), 2-pass zoom-in grounding, dual-model routing (`FAST_CU_VLM_FAST_URL`), `cu_goal` (with fail-closed `verify_done` and anti-repeat auto-`stuck`), and `cu_plan` (recursive `repeat` allowlist validation).
 - **Standalone GIL-free safety watchdog** (`fast_cu/safety_watchdog.py`, `fast_cu/safety.py`): Separate process monitoring physical `evdev` mice (with 2 s hotplug rescan). Movement while busy atomically writes `PAUSE` and triggers async-signal-safe `SIGUSR1` key/button release.
 - **Mandatory window & cursor guards** (`fast_cu/server.py`, `fast_cu/batch_helpers.py`): Mutating `cu_batch`, `cu_goal`, `cu_plan`, and `cu_start` require `require_window` (matched strictly on KWin `app_id`, or `title:` prefix) plus pre-click cursor-in-window verification. For `cu_start`, `_window_guard` runs **before** skill matching and Stage-0 execution whenever `run_skill=true` or `plan=true` (so a mismatched window aborts immediately with `window_mismatch: true` and 0 actions; only pure read-only `run_skill=false, plan=false` calls skip `require_window`).
+- **Your policy, not the agent's** (`fast_cu/policy.py`, since 1.6.0): limits in `~/.config/fast-cu/policy.toml` that no tool argument can switch off, and a confirmation dialog for risky input. See [Policy and confirmation](#policy-and-confirmation).
 - **Immediate-start orchestration (`v1.5.0`)** (`fast_cu/fast_start.py`, `fast_cu/skills.py`): Monotone `epoch` IDs with instant `cu_cancel` abort across `cu_batch`, `cu_goal`, `cu_plan`, `repeat_until`, and `servo_*` loops (also triggered on `SIGUSR1` physical-mouse takeover and `cu_resume`); strictly read-only speculative `cu_prefetch` validated by `epoch` + `app_id` + `win_rect` + `frame_sig` content hash (`15 s` TTL); two-speed `cu_start` (local hot-path skill triggers + `highlight`); and an opt-in `optimistic` guard (see below).
 - **`optimistic` guard** (`optimistic: true` in `cu_batch`, on by default in `cu_start`): allows read-only ops, `highlight`, `scroll`, `servo_scroll_to`, `move`, `focus_window` and navigation keys, after expanding `repeat` templates. Everything else is blocked, including every click, because the guard cannot verify what is under the pointer. It is not a sandbox: `cu_batch` runs without it unless requested, the agent can set `optimistic: false`, `scroll` can change a slider or combo box, and `esc` can discard a dialog.
 - **Token-lean MCP server** (`fast_cu/server.py`, `fast_cu/schema.py`): Filters `23` internal tools down to `12` visible tools (`10.5 KiB` JSON) and omits successful `sleep_ms` / `wait_for_dirty` / `wait_settled` / `wait_for_text` entries from non-verbose `cu_batch` responses.
@@ -32,6 +33,18 @@ gcc -O2 -Wall -Wextra -shared -fPIC fast_cu/eis_shim.c \
   $(pkg-config --cflags --libs libei-1.0) \
   -o fast_cu/libfast_cu_eis.so
 ```
+
+## Install and self-test
+
+```bash
+python3 -m venv --system-site-packages .venv && .venv/bin/pip install .
+```
+
+```bash
+.venv/bin/fast-cu-doctor
+```
+
+`--system-site-packages` makes the system `PyGObject` visible. The doctor lists what is missing and how to fix it.
 
 ## Quick Start with an AI Agent
 
@@ -62,6 +75,26 @@ Add `fast-cu` to your MCP client config (see [`.mcp.json`](.mcp.json)):
 ```
 
 On first run, call `cu_start_stream` once. KDE Plasma displays a single ScreenCast (and, with `FAST_CU_INPUT=eis`, RemoteDesktop) permission dialog. Tokens are persisted in `~/.cache/fast-cu/` with `0600` permissions so subsequent sessions connect silently.
+
+## Policy and confirmation
+
+`~/.config/fast-cu/policy.toml` (or `$FAST_CU_POLICY`) is read when the server starts. Every key is optional; these are the defaults, lists shortened:
+
+```toml
+allow_apps = []            # non-empty: input only into these apps (substring of app_id)
+block_apps = ["keepassxc", "bitwarden", "1password", "kwalletmanager", "polkit"]  # also keepass, ksshaskpass
+allow_unguarded = false    # true lets the agent pass require_window:false
+confirm = true             # ask you before risky input
+confirm_apps = ["konsole", "kitty", "thunderbird", "discord", "telegram"]  # and other terminals, mail and chat apps
+confirm_words = []         # extra words next to the built-in delete/send/pay list (English and German)
+confirm_timeout_s = 60     # no answer means no
+```
+
+A list you set replaces the default list. A file that cannot be parsed or has an unknown key refuses all input.
+
+A `zenity` dialog with "Deny" preselected appears for: Enter (or typing that submits) in a `confirm_apps` app, `ctrl+enter` and `shift+delete` anywhere, and left clicks where the text under the pointer matches the word list. Without `zenity` these actions are refused.
+
+Limits: icon-only buttons are not recognised, nor is Enter in apps outside `confirm_apps` (for example a web form in the browser). Screenshots of blocked apps are not prevented. This governs fast-cu only: an agent that also has a shell can edit the file or send input by other means.
 
 ## Environment Variables
 

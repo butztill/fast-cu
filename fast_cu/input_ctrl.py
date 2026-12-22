@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
+
 import json
 import os
 import shutil
@@ -133,7 +136,26 @@ class _EisKbd:
         pass
 
 
+def _gated(kind: str):
+    """Ask UInputController.gate (set by the server) before producing input; it raises to refuse."""
+    def deco(fn):
+        sig = inspect.signature(fn)
+
+        @functools.wraps(fn)
+        def wrapper(self, *a, **k):
+            if self.gate is not None:
+                args = sig.bind(self, *a, **k)
+                args.apply_defaults()
+                v = args.arguments
+                self.gate(kind, x=v.get("x"), y=v.get("y"), combo=str(v.get("combo", "")), button=str(v.get("button", "left")))
+            return fn(self, *a, **k)
+        return wrapper
+    return deco
+
+
 class UInputController:
+    gate = None
+
     """Keeps a single virtual absolute pointer + keyboard open for zero-overhead input."""
 
     def __init__(self, screen_width: int = 1920, screen_height: int = 1080) -> None:
@@ -384,6 +406,7 @@ class UInputController:
             self._error = str(exc)
             return False
 
+    @_gated("click")
     def pen_tap(self, x: int, y: int, count: int = 1) -> dict:
         """Tap via virtual stylus without moving the user's mouse pointer (KDE Wayland)."""
         if not self._ensure_pen_open():
@@ -414,6 +437,7 @@ class UInputController:
         self.last_click_ts = time.monotonic()
         return {"ok": True, "x": x, "y": y, "count": count, "method": "uinput_pen"}
 
+    @_gated("input")
     def pen_stroke(
         self,
         points: list[tuple[int, int]],
@@ -561,6 +585,7 @@ class UInputController:
     def set_eis_backend(self, eis_backend) -> None:
         self._eis = eis_backend
 
+    @_gated("input")
     def move_to(self, x: int, y: int) -> dict:
         """Move pointer without clicking (prefers Wayland EIS <0.1ms when active, else EV_REL/EV_ABS)."""
         if self._eis is not None and self._eis.ready():
@@ -580,6 +605,7 @@ class UInputController:
         self._ui.syn()
         return {"ok": True, "x": x, "y": y, "method": "uinput_move"}
 
+    @_gated("input")
     def scroll(self, dy: int = 0, dx: int = 0, x: Optional[int] = None, y: Optional[int] = None) -> dict:
         """Send wheel scroll events (prefers Wayland EIS when active, else dedicated relmouse uinput)."""
         if x is not None and y is not None:
@@ -631,6 +657,7 @@ class UInputController:
                 time.sleep(delay_s)
         return sent_x, sent_y, cancelled
 
+    @_gated("input")
     def move_relative(
         self,
         dx: int,
@@ -649,6 +676,7 @@ class UInputController:
             return {"ok": False, "paused": True, "cancelled": True, "dx": sent_x, "dy": sent_y, "method": "uinput_relmouse"}
         return {"ok": True, "dx": sent_x, "dy": sent_y, "steps": max(1, int(steps)), "method": "uinput_relmouse"}
 
+    @_gated("click")
     def rel_button(
         self,
         button: str = "right",
@@ -703,6 +731,7 @@ class UInputController:
             return {"ok": False, "paused": True, "cancelled": True, "button": button, "method": "uinput_relmouse"}
         return {"ok": True, "button": button, "count": n, "hold_ms": int(hold_ms), "method": "uinput_relmouse"}
 
+    @_gated("input")
     def drag_relative(
         self,
         dx: int,
@@ -747,6 +776,7 @@ class UInputController:
             return {"ok": False, "paused": True, "cancelled": True, "dx": sent_x, "dy": sent_y, "method": "uinput_relmouse"}
         return {"ok": True, "dx": sent_x, "dy": sent_y, "steps": n, "button": button, "method": "uinput_relmouse"}
 
+    @_gated("input")
     def type_numpad(
         self,
         text: str,
@@ -805,6 +835,7 @@ class UInputController:
         method = "eis" if isinstance(self._kbd(), _EisKbd) else "uinput_numpad"
         return {"ok": True, "text": text, "submit": submit, "method": method}
 
+    @_gated("click")
     def move_and_click(
         self,
         x: int,
@@ -853,6 +884,7 @@ class UInputController:
         self.last_click_ts = time.monotonic()
         return {"ok": True, "x": x, "y": y, "button": button, "count": count, "method": "uinput"}
 
+    @_gated("input")
     def stroke(
         self,
         points: list[tuple[int, int]],
@@ -939,6 +971,7 @@ class UInputController:
             codes.append(code)
         return codes, None
 
+    @_gated("key")
     def key_down(self, combo: str) -> dict:
         """Hold a key chord down (for cu_batch simultaneous actions; always released via release_all)."""
         kbd = self._kbd()
@@ -983,6 +1016,7 @@ class UInputController:
         kbd.syn()
         return {"ok": True, "combo": combo, "state": "up", "method": "eis" if is_eis else "uinput"}
 
+    @_gated("key")
     def hold_keys(
         self,
         combo: str,

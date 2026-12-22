@@ -43,8 +43,14 @@ def setUpModule():
     for f in (tmp_pause, tmp_status):
         f.unlink(missing_ok=True)
     tmp_highlight = Path(tempfile.gettempdir()) / f"fast_cu_test_highlight_{os.getpid()}"
-    _TMP_FILES.extend([tmp_pause, tmp_status, tmp_highlight])
+    # older tests run unguarded batches; TestPolicy covers the defaults
+    tmp_policy = Path(tempfile.gettempdir()) / f"fast_cu_test_policy_{os.getpid()}.toml"
+    tmp_policy.write_text("allow_unguarded = true\n")
+    _TMP_FILES.extend([tmp_pause, tmp_status, tmp_highlight, Path(tempfile.gettempdir()) / f"fast_cu_test_policy_{os.getpid()}.toml"])
     _ACCESS_PATCHES.extend([
+        patch.dict(os.environ, {"FAST_CU_POLICY": str(tmp_policy)}),
+        patch("fast_cu.server.ask_user", return_value=False),
+        patch("fast_cu.server.CONFIRM_LOCK", Path(str(tmp_status) + ".confirm")),
         patch("os.access", side_effect=lambda p, m, *a, **k: False if str(p) == "/dev/uinput" else real_access(p, m, *a, **k)),
         patch("fast_cu.server.focus_window_kwin", return_value={}),
         patch("fast_cu.kwin_bridge.focus_window_kwin", return_value={}),
@@ -1644,6 +1650,7 @@ class TestServerJsonRpc(unittest.TestCase):
         from fast_cu import local_vlm, server
 
         rt, _ = self._rt_with_fake_input()
+        rt._active_app_id = lambda: "app.main"  # the gate must not consume the window sequence below
         # (a) detect_dialog works with flat active_window_kwin() dict
         seq = iter([
             {"app_id": "app.main", "caption": "Main"},
@@ -3188,3 +3195,85 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPolicy(unittest.TestCase):
+    def _rt(self, app="konsole", **policy):
+        from fast_cu import server
+        from fast_cu.policy import Policy
+
+        rt = server.FastCuRuntime()
+        rt.policy = Policy(**policy)
+        rt.safety.check = lambda: None
+        rt._active_app_id = lambda: app
+        rt._active_matches = lambda w, refocus=True: (True, {"app_id": app})
+        return rt
+
+    def test_policy_file_is_strict(self):
+        from fast_cu.policy import Policy
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "policy.toml"
+            for bad in ('confrim = false', 'confirm = "no"', 'block_apps = [""]', 'not toml ['):
+                p.write_text(bad)
+                self.assertTrue(Policy.load(p).blocked("blender"), bad)
+            p.write_text('allow_apps = ["blender"]')
+            pol = Policy.load(p)
+            self.assertIsNone(pol.blocked("org.blender.Blender"))
+            self.assertTrue(pol.blocked("firefox"))
+            self.assertTrue(pol.blocked(""))
+
+    def test_risk_rules(self):
+        from fast_cu.policy import Policy
+
+        pol = Policy()
+        self.assertTrue(pol.blocked("org.keepassxc.KeePassXC"))
+        self.assertTrue(pol.key_risk("enter", "org.kde.konsole"))
+        self.assertIsNone(pol.key_risk("enter", "blender"))
+        self.assertTrue(pol.key_risk("ctrl+return", "firefox"))
+        self.assertTrue(pol.key_risk("shift+delete", "dolphin"))
+        for label in ("Konto Löschung", "Send", "Jetzt bezahlen"):
+            self.assertTrue(pol.text_risk(label), label)
+        for label in ("Properties", "Zahlenformat", "Posteingang"):
+            self.assertIsNone(pol.text_risk(label), label)
+
+    def test_gate_blocks_and_asks(self):
+        from unittest.mock import patch
+
+        rt = self._rt(app="keepassxc")
+        res, _ = rt.handle_tool("cu_batch", {"require_window": "keepassxc", "steps": [{"op": "key", "combo": "tab"}]})
+        self.assertTrue(res["denied"], res)
+
+        rt = self._rt()
+        with patch("fast_cu.server.ask_user", return_value=False) as ask:
+            for call in (lambda: rt.uinput.press_combo("enter"), lambda: rt.type_text({"text": "rm -rf x", "submit": True})):
+                with self.assertRaises(BaseException) as cm:
+                    call()
+                self.assertEqual(type(cm.exception).__name__, "Denied")
+            self.assertEqual(ask.call_count, 2)
+            res, _ = rt.handle_tool("cu_batch", {"require_window": "konsole", "steps": [{"op": "key", "combo": "enter"}]})
+            self.assertTrue(res["denied"], res)
+        with patch("fast_cu.server.ask_user", return_value=True), patch.object(rt.uinput, "_ensure_open", return_value=False):
+            rt.uinput.press_combo("enter")  # allowed: reaches the (absent) device instead of raising
+
+    def test_click_is_judged_by_what_is_on_screen(self):
+        import types
+        from unittest.mock import patch
+
+        rt = self._rt(app="firefox")
+        rt.capture.get_latest = lambda: types.SimpleNamespace(image=np.zeros((200, 300, 3), dtype=np.uint8))
+        with patch("fast_cu.server.grounding.ocr_read_text", return_value={"text": "Konto löschen"}):
+            with self.assertRaises(BaseException):
+                rt.uinput.move_and_click(100, 100)
+
+    def test_blocked_app_covers_direct_device_paths(self):
+        rt = self._rt(app="bitwarden")
+        for call in (lambda: rt.type_text({"text": "x"}), lambda: rt.servo_drag(dx=5, dy=0)):
+            with self.assertRaises(BaseException) as cm:
+                call()
+            self.assertEqual(type(cm.exception).__name__, "Denied")
+
+    def test_unguarded_needs_policy(self):
+        args = {"steps": [{"op": "key", "combo": "tab"}], "require_window": False, "unguarded_reason": "x"}
+        res, _ = self._rt().handle_tool("cu_batch", args)
+        self.assertTrue(res["denied"], res)

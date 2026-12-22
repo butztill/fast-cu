@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fast-cu"
+dynamic = ["version"]
+description = "Fast, token-efficient computer-use MCP server for KDE Plasma 6 (Wayland)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+# PyGObject (gi) is a system package and deliberately not listed; fast-cu-doctor checks for it.
+dependencies = ["numpy", "opencv-python-headless", "pillow", "evdev"]
+
+[project.optional-dependencies]
+fast = ["orjson"]
+test = ["pytest"]
+
+[project.scripts]
+fast-cu = "fast_cu.server:main"
+fast-cu-doctor = "fast_cu.doctor:main"
+
+[tool.setuptools]
+packages = ["fast_cu"]
+
+[tool.setuptools.package-data]
+fast_cu = ["eis_shim.c"]
+
+[tool.setuptools.dynamic]
+version = { attr = "fast_cu.__version__" }
