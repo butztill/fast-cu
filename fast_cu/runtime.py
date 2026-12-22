@@ -217,6 +217,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         app_id = str(step.get("app_id") or aw.get("app_id") or "global")
         win_rect: Optional[dict] = None
         if aw.get("w") and aw.get("h"):
+            self._sync_screen_size()  # without the monitor layout the rect lands on other windows
             cached = self.capture.get_latest()
             if cached is not None and cached.width > 0 and cached.height > 0:
                 try:
