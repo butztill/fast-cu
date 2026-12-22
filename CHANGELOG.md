@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.6.0 — User policy and confirmation, `wait_any` and watchers, instant cancel, `server.py` split
 
 - **`wait_any` batch step**: waits for whichever of several conditions comes first (`text`, `gone`, `vlm`, `changed`, `color`, `window`) and runs that case's `then` steps.
 - **Watchers (`cu_watch`)**: "when this appears, run these steps", checked locally between tool calls. Window-bound, time-limited, through the same policy and confirmation as any input; removed by `cu_cancel`/`cu_pause`.
@@ -14,7 +14,7 @@
 - **Breaking: `optimistic` mode no longer clicks**: `click` and `click_text` are blocked, `reversible: true` is ignored (an agent could vouch for itself, and the danger word list missed words such as "Löschung"; the list is gone). Hot-path skills that click need `optimistic: false`.
 - **Closed guard bypasses**: `key` is judged by the same `combo`/`keys`/`key` order that is pressed; `cu_start` applies the guard to the Stage-1 plan too; nested `if_text`/`repeat_until` input steps re-check `require_window` each time.
 - **Fox scripts** moved to `examples/`; `draw_fox.py` takes desktop size and canvas centre as arguments.
-- **Split `server.py`** (2493 to 187 lines, no behaviour change): `server.py` starts the process, `rpc.py` speaks JSON-RPC, `runtime.py` holds state and the input gate, `runtime_*.py` hold the tools, `deps.py` holds the functions that hot reload and tests replace.
+- **Split `server.py`** (2493 to 187 lines, tools behave the same): `server.py` starts the process, `rpc.py` speaks JSON-RPC, `runtime.py` holds state and the input gate, `runtime_*.py` hold the tools, `deps.py` holds the functions that hot reload and tests replace. **Breaking for scripts:** most names are no longer importable from `fast_cu.server`; `FastCuRuntime`, `handle_jsonrpc` and `main` still are.
 - **Tests**: the EIS shim test is skipped when `libfast_cu_eis.so` is not built; two tests no longer read the real desktop.
 
 ## 1.5.1 — Hardening (`repeat` substitution, `frame_sig` prefetch, takeover `SIGUSR1` epoch cancel)
