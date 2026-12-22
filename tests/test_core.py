@@ -1844,7 +1844,7 @@ class TestServerJsonRpc(unittest.TestCase):
         import ast
         from fast_cu import deps
         root = Path(deps.__file__).parent
-        shared = {a.name for n in ast.parse((root / "deps.py").read_text()).body if isinstance(n, ast.ImportFrom) and n.module for a in n.names}
+        shared = {a.name for n in ast.parse((root / "deps.py").read_text()).body if isinstance(n, ast.ImportFrom) and n.level and n.module for a in n.names}
         for f in [root / "server.py", root / "rpc.py", *root.glob("runtime*.py")]:
             direct = {a.name for n in ast.walk(ast.parse(f.read_text())) if isinstance(n, ast.ImportFrom) for a in n.names}
             # a direct import would dodge the test patches (real input!) and hot reload
