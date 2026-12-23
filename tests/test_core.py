@@ -2755,6 +2755,31 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         self.assertEqual((res["status"], len(steps), rows), ("stuck", 1, ["Milk", "Stamps"]))
         self.assertIn('beside "Milk"', res["reason"])
 
+    def test_goal_clicks_in_the_right_row_and_not_a_dozen_times(self):
+        from fast_cu.grounding import tesseract_available
+
+        if not tesseract_available():
+            self.skipTest("tesseract is not installed")
+        cart = []
+
+        def _shop():
+            img = np.full((400, 800, 3), 255, dtype=np.uint8)
+            for k, name in enumerate(("Table", "Lamp", "Chair")):
+                cv2.putText(img, name, (60, 80 + 80 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+                cv2.putText(img, "Order", (400, 80 + 80 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+            cv2.putText(img, f"Cart {len(cart)}", (60, 360), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+            return img
+
+        def _add(rt, step):
+            cart.append((step["y"] - 40) // 80)
+            rt.capture.inject_frame(_shop())
+
+        chair = {"op": "click_text", "text": "Order", "beside": "Chair"}
+        res, steps, _, _ = self._run_goal(lambda _image: chair, _add, first=_shop(), goal="Put a chair into the cart")
+        self.assertEqual((res["status"], set(cart)), ("stuck", {2}))
+        self.assertLessEqual(len(cart), 2)
+        self.assertEqual({s["op"] for s in steps}, {"click"})
+
     def test_goal_sees_a_small_change(self):
         def _tick(rt, _step):
             img = np.zeros((800, 1280, 3), dtype=np.uint8)

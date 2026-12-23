@@ -40,12 +40,14 @@ _WAIT_MIN_S = 0.3  # a spinner or blinking cursor must not use up all steps with
 _MAX_IDLE_WAITS = 3
 _CHANGED_PIXELS = 40  # a ticked box is about 100 pixels, a blinking text cursor up to 40
 _UNNOTICED = "nothing is left to do, found by checking the screen"
+_TYPED = "The text is in the field now. Reply key enter to confirm it, or click its button if there is one."
 _DONE_QUESTION = (
     "Do not act now. Goal: {goal}\nActions so far:\n{done}\n"
     "Be strictly honest. If the goal is completely reached, reply YES. If any action is still missing, "
     "for example a button that must be pressed, reply NO. Reply ONLY YES or NO:"
 )
 # Small models say no too often. Measured with bench/goal_judge.py, GUI-Owl-1.5-4B: at most 0.28 for all but one of 117 unfinished states.
+_DONE_IF_CLAIMED = 0.2  # enough if the model says itself that it is done
 _LIKELY_DONE = 0.3  # enough when nothing works any more, or an action is about to be repeated
 _CLEARLY_DONE = 0.8  # enough to stop although the model has not said that it is done
 _MAX_REVIEWS = 3  # looks back when the model is stuck or goes in circles; a rejected "done" has its own limit
@@ -109,8 +111,11 @@ def _parse_command(line: str) -> Optional[dict[str, Any]]:
     line = line.strip().strip("`").strip()
     if (call := re.fullmatch(r"(\w+)\((.*)\)", line)) is not None:
         line = f"{call.group(1)} {call.group(2)}".strip()
-    # Copied from the history, where clicks have names instead of coordinates. With `beside` the text alone could hit another row.
-    line = re.sub(rf"^click\s+(?:on\s+)?({_QUOTED})$", r"click_text \1", line, flags=re.IGNORECASE)
+    # Copied from the history, where clicks have names instead of coordinates.
+    if (named := re.match(rf"click(?:_text)?\s+(?:on\s+)?{_QUOTED}\s*(?:beside\s+{_QUOTED}|\(([^()]+)\)|in\s.*)?$", line, re.IGNORECASE)) is not None:
+        text, beside, in_brackets = named.groups()
+        text = re.sub(r"\\(.)", r"\1", text)
+        return {"op": "click_text", "text": text, **({"beside": beside or in_brackets} if beside or in_brackets else {})}
     for pattern, keys in _COMMANDS:
         if (m := pattern.fullmatch(line)) is None:
             continue
@@ -269,9 +274,9 @@ def _read_words(crop: np.ndarray, zoom: int = 2) -> list[tuple[str, int, int, in
         zoom = 1
     if zoom > 1:
         crop = cv2.resize(crop, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_CUBIC)
-    boxes = grounding._run_tesseract_cached(crop, lang="auto", min_conf=35.0, timeout_s=1.0)
+    boxes = grounding._run_tesseract_cached(crop, lang="auto", min_conf=45.0, timeout_s=1.0)
     # The model copies what it reads, so leave out borders and icons that OCR takes for letters.
-    words = ((text.strip(" |[](){}<>_"), x, y, w, h, c) for text, x, y, w, h, c in boxes if any(ch.isalnum() for ch in text))
+    words = ((text.strip(" |[](){}<>_"), x, y, w, h, c) for text, x, y, w, h, c in boxes if re.search(r"\w\w|\d", text))
     return [(text, x // zoom, y // zoom, w // zoom, h // zoom, c) for text, x, y, w, h, c in words]
 
 
@@ -352,7 +357,10 @@ def _texts_near(image: np.ndarray, x: int, y: int, reach: int) -> list[tuple[str
 
 def _way_out(image: np.ndarray, x: int, y: int, goal: str) -> str:
     """What to try after a click at x, y that did nothing."""
-    general = "If a banner or dialog is in front, close it first. If the control is not on the screen, scroll down."
+    general = (
+        'If the control has a visible label, use click_text "label". '
+        "If a banner or dialog is in front, close it first. If the control is not on the screen, scroll down."
+    )
     if os.environ.get("FAST_CU_GOAL_OCR", "").strip() == "0":
         return general
     here = _texts_near(image, x, y, 60)
@@ -366,8 +374,16 @@ def _way_out(image: np.ndarray, x: int, y: int, goal: str) -> str:
         return general
     named = list(dict.fromkeys(w for w in words if w.casefold() in wanted and w.casefold() not in hit))[:4]
     if hints := list(dict.fromkeys([*named, *hints])):
-        return f"Other text that may be meant: {', '.join(json.dumps(h, ensure_ascii=False) for h in hints)}. Use click_text for that. {general}"
+        return f"Other text that may be meant: {', '.join(json.dumps(h, ensure_ascii=False) for h in hints)}. {general}"
     return general
+
+
+def _find_in_row(image: np.ndarray, text: str, beside: str) -> Optional[tuple[int, int]]:
+    """The place of a text in the row that also shows `beside`: the Add button of one of several articles."""
+    rows = grounding.find_text_in_image(image, beside)
+    places = [(abs(m.center[1] - row.center[1]), m) for row in rows[:1] for m in grounding.find_text_in_image(image, text)]
+    distance, match = min(places, key=lambda p: p[0], default=(0, None))
+    return match.center if match is not None and distance <= max(12, match.h) else None
 
 
 def _is_another_row(before: np.ndarray, button: str, beside: str, goal: str, by_text: bool) -> bool:
@@ -469,6 +485,7 @@ def run_local_goal(
     repeat_count = 0
     previous_sig: Optional[tuple] = None
     scroll_is_useless = False  # the last scroll moved nothing
+    achieved: list[str] = []  # names of all actions that had an effect
     repeat_held: set[tuple] = set()  # actions that were already held back once because they had worked before
     risky_done: list[tuple[str, np.ndarray]] = []  # delete, send and similar buttons that had an effect, with the picture before
     same_in_a_row = 0  # also counts actions that had an effect
@@ -501,6 +518,8 @@ def run_local_goal(
         """The action the way the model writes it, since it copies what it reads."""
         if act["op"] == "click":
             return f"click {act.get('x')} {act.get('y')}"
+        if act.get("beside"):
+            return f'click on "{act.get("text", "")}" beside "{act["beside"]}"'
         if act["op"] in ("click_text", "type"):
             return f"{act['op']} {json.dumps(str(act.get('text', '')), ensure_ascii=False)}"
         return f"{act['op']} {act.get('combo')}" if act.get("combo") else act["op"]
@@ -623,7 +642,7 @@ def run_local_goal(
         if op_n in ("key", "key_hold"):
             return (op_n, str(act.get("combo", "")).lower())
         if op_n in ("type", "click_text"):
-            return (op_n, str(act.get("text", "")).lower())
+            return (op_n, str(act.get("text", "")).lower(), str(act.get("beside", "")).lower())
         if op_n == "mouse_hold":
             return (op_n, str(act.get("button", "left")).lower())
         if op_n == "scroll":
@@ -712,10 +731,7 @@ def run_local_goal(
                 elif time.monotonic() >= react_until and _done_unnoticed(work, enc["data_base64"]):
                     return _finished(i, _UNNOTICED, 0.0)
                 elif not extra_warning and field_at and acted_place and np.hypot(field_at[0] - acted_place[0], field_at[1] - acted_place[1]) < _FIELD_REACH:
-                    extra_warning = (
-                        "This input field already has the focus. If it is still empty, type into it. If the text is in it, click the button for it "
-                        "or the matching entry below it, or reply key enter."
-                    )
+                    extra_warning = _TYPED if any(h.startswith("type ") for h in history) else "This input field already has the focus: type into it."
                 elif not extra_warning and history and "FAILED" in history[-1]:
                     extra_warning = f"{history[-1]}. Do NOT repeat it — choose a different command, for example click with coordinates."
                 elif not extra_warning and acted_name.startswith("type "):
@@ -740,6 +756,9 @@ def run_local_goal(
             label_block = f"\nVisible OCR labels: {labels_txt}" if labels_txt else ""
             warn_block = f"\nIMPORTANT: {extra_warning}\n" if extra_warning else "\n"
             advice_block = f"Next step found by checking the screen: {advice}\n" if advice else ""
+            controls = list(dict.fromkeys(a for a in achieved if a.startswith("click")))[-5:]
+            if controls and not warn_block.strip():
+                warn_block = f"\nAlready done: {'; '.join(controls)}. Do the part of the goal that is still missing.\n"
             user_prompt = (
                 f"Goal: {goal_text}\nStep {i + 1}/{max_n}.{label_block}\nRecent actions:\n{hist_txt}{warn_block}{advice_block}Next command:"
             )
@@ -785,7 +804,7 @@ def run_local_goal(
                             "trace": trace,
                             "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
                         }
-                    verified = _goal_reached(work, enc["data_base64"]) or _done_unnoticed(work, enc["data_base64"])
+                    verified = _goal_reached(work, enc["data_base64"]) or _done_unnoticed(work, enc["data_base64"], _DONE_IF_CLAIMED)
                 if not verified:
                     done_rejects += 1
                     trace.append({"step": i, "op": "done_rejected", "reason": action.get("reason", ""), "vlm_ms": vlm_ms})
@@ -827,7 +846,7 @@ def run_local_goal(
                         return _finished(i, _UNNOTICED, vlm_ms)
                     extra_warning = "You waited and nothing changed, so nothing is loading. Do not wait again: do the next step of the goal."
                     if any(h.startswith("type ") for h in history[-3:]):
-                        extra_warning += " The text is in the field now: click the button for it, choose the matching entry, or reply key enter."
+                        extra_warning += f" {_TYPED}"
                 if idle_waits >= _MAX_IDLE_WAITS and reviews < _MAX_REVIEWS:
                     reviews += 1
                     advice = _look_back(i, "you keep waiting, but nothing changes any more", enc["data_base64"])
@@ -860,6 +879,10 @@ def run_local_goal(
             label = beside = ""
             if op == "click" and ocr_mode != "0":
                 label, beside = _label_at(work, step_dict["x"] - ox, step_dict["y"] - oy)
+            if op == "click_text" and action.get("beside"):
+                beside = str(action["beside"])
+                spot = _find_in_row(work, str(action.get("text", "")), beside)
+                step_dict = {"op": "click", "x": ox + spot[0], "y": oy + spot[1], "button": "left", "count": 1} if spot else {}
             what = _what(action, label, beside)
 
             here = [k for k, (old_sig, before) in enumerate(done_before) if sig == old_sig and not _differs(before, work)]
@@ -875,13 +898,17 @@ def run_local_goal(
 
             button = label or str(action.get("text", ""))
             risky = op in ("click", "click_text") and policy.is_risky(button)
-            worked = any(sig == old_sig for old_sig, _before in done_before)
+            # A name is better than the place, which shifts by a few pixels from one time to the next.
+            key = (what,) if button and beside else sig
+            worked = any(sig == old_sig for old_sig, _before in done_before) or achieved.count(what) > 0 and len(key) == 1
             # It worked before. Once more may undo it or hit what has moved into its place, such as the next file.
             if worked and _done_unnoticed(work, enc["data_base64"]):
                 return _finished(i, _UNNOTICED, vlm_ms)
-            next_row = risky and any(old == button.casefold() and _is_another_row(before, button, beside, goal_text, op == "click_text") for old, before in risky_done)
-            if (worked or next_row) and (sig not in repeat_held or risky):
-                if sig in repeat_held:
+            next_row = risky and any(old == button.casefold() and _is_another_row(before, button, beside, goal_text, op == "click_text" and not beside) for old, before in risky_done)
+            # Two lamps instead of one are possible, a dozen are not, unless the goal gives a number.
+            too_often = len(key) == 1 and achieved.count(what) >= 2 and not re.search(r"\d", goal_text)
+            if (worked or next_row) and (key not in repeat_held or risky or too_often):
+                if key in repeat_held:
                     trace.append({"step": i, "op": "stuck", "reason": "risky repeat", "vlm_ms": vlm_ms})
                     return {
                         "ok": False,
@@ -892,7 +919,7 @@ def run_local_goal(
                         "trace": trace,
                         "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
                     }
-                repeat_held.add(sig)
+                repeat_held.add(key)
                 trace.append({"step": i, "action": action, "held_back": True, "vlm_ms": vlm_ms})
                 extra_warning = f"{what} worked already{f': {last_effect}' if last_effect else ''}. " + (
                     "Once more could hit something else. Reply done if the goal is reached."
@@ -902,7 +929,7 @@ def run_local_goal(
                 continue
             same_in_a_row = same_in_a_row + 1 if sig == previous_sig else 1
             previous_sig = sig
-            res = rt.execute_step(step_dict)
+            res = rt.execute_step(step_dict) if step_dict else {"ok": False, "error": "this text was not found in that row"}
             if res.get("paused"):
                 trace.append({"step": i, "action": action, "result": res, "vlm_ms": vlm_ms})
                 return {
@@ -934,6 +961,7 @@ def run_local_goal(
             if changed:
                 advice = ""
                 done_before = [*done_before, (sig, work)][-_CIRCLE_STEPS:]
+                achieved.append(what)
                 if risky:
                     risky_done.append((button.casefold(), work))
             if repeat_count >= 3 and _done_unnoticed(work, enc["data_base64"]):
