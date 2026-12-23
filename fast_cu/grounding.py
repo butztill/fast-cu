@@ -21,6 +21,7 @@ import numpy as np
 # Eliminates repeated ~25ms libtesseract calls when batches run multiple checks on the same frame.
 _OCR_CACHE: "OrderedDict[tuple, list[tuple[str, int, int, int, int, float]]]" = OrderedDict()
 _OCR_CACHE_MAX = 16
+_CONF_FLOOR = 10.0  # the lowest limit any caller uses (read_phrases)
 
 # Incremental dirty-rect OCR patch state (per shape+roi_key+lang+min_conf):
 # If < 35% of the frame changed, OCR ONLY the dirty ROI and merge updated word boxes.
@@ -46,6 +47,20 @@ def _encode_pgm(gray: np.ndarray) -> bytes:
 
 
 def _run_tesseract_cached(
+    work_img: np.ndarray,
+    lang: str,
+    min_conf: float,
+    timeout_s: float = 3.0,
+    roi_key: Optional[tuple[int, int]] = None,
+    exact_lang: bool = False,
+) -> list[tuple[str, int, int, int, int, float]]:
+    """Words with at least `min_conf`. Callers want different limits, so the picture is read once with a low one."""
+    floor = min(float(min_conf), _CONF_FLOOR)
+    boxes = _ocr_words(work_img, lang, floor, timeout_s=timeout_s, roi_key=roi_key, exact_lang=exact_lang)
+    return [b for b in boxes if b[5] >= min_conf]
+
+
+def _ocr_words(
     work_img: np.ndarray,
     lang: str,
     min_conf: float,
@@ -94,8 +109,11 @@ def _run_tesseract_cached(
                     patch_gray, p_scale, _ = preprocess_for_ocr(patch_rgb)
                     p_boxes = eng.recognize_gray(patch_gray, min_conf=min_conf, coord_scale=p_scale)
                     shifted = [(t, x, y + ey0, w, h, c) for (t, x, y, w, h, c) in p_boxes]
-                    kept = [b for b in prev_boxes if b[2] + b[4] <= ey0 or b[2] >= ey1]
-                    boxes = sorted(kept + shifted, key=lambda b: (b[2] // 8, b[1]))
+                    # Keep Tesseract's order: phrases are searched in neighbouring words, and the words of one line
+                    # start at slightly different heights, so sorting by position would tear them apart.
+                    outside = [b[2] + b[4] <= ey0 or b[2] >= ey1 for b in prev_boxes]
+                    cut = outside.index(False) if False in outside else len(prev_boxes)
+                    boxes = prev_boxes[:cut] + shifted + [b for b, out in zip(prev_boxes[cut:], outside[cut:]) if out]
                     used_incremental = True
             if not used_incremental:
                 proc_img, scale, _is_dark = preprocess_for_ocr(work_img)
@@ -332,6 +350,15 @@ def numbers_present(query: str, text: str) -> bool:
     return True
 
 
+def contains_text(query: str, text: str) -> bool:
+    """Substring test, but words of up to three letters must stand alone: "ok" is not in "bookmarks", nor "no" in "now"."""
+    if query not in text:
+        return False
+    if len(query) > 3 or not query.isalpha() or max(query) > "\u024f":  # other scripts do not separate words
+        return True
+    return re.search(rf"(?<![^\W\d_]){re.escape(query)}(?![^\W\d_])", text) is not None
+
+
 def fuzzy_find_boxes(
     query: str,
     boxes: list[tuple[str, int, int, int, int, float]],
@@ -357,6 +384,8 @@ def fuzzy_find_boxes(
             if q == cand:
                 score = 1.0
             elif q in cand:
+                if not contains_text(q, cand):
+                    continue
                 score = max(0.85, len(q) / max(1, len(cand)))
             else:
                 score = difflib.SequenceMatcher(None, q, cand).ratio()

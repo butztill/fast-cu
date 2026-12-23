@@ -315,6 +315,20 @@ def servo_drag(
     }
 
 
+def _wait_still(capture: Any, roi: Optional[list[int]], img: np.ndarray, cancelled: Callable[[], bool], still_s: float = 0.08, max_s: float = 0.8) -> np.ndarray:
+    """The picture once smooth scrolling has stopped (or after max_s); `img` itself if nothing moved."""
+    last, seq = img, -1
+    since = t0 = time.monotonic()
+    while (now := time.monotonic()) - since < still_s and now - t0 < max_s and not cancelled():
+        curr, cs = _grab_roi(capture, roi)
+        if curr is not None and cs != seq:
+            seq = cs
+            if not vision.same_pixels(last, curr):
+                last, since = curr, now
+        time.sleep(0.01)
+    return last
+
+
 def servo_scroll_to(
     capture: Any,
     uinput: Any,
@@ -348,6 +362,11 @@ def servo_scroll_to(
         if img is None:
             return {"ok": False, "error": "no PipeWire frame cached"}
         hits = find_text_fn(img, query, lang=lang, min_score=min_score, roi=None)
+        if hits and i > 0:  # found while still scrolling: the position is only good once the picture stands still
+            still = _wait_still(capture, roi, img, cancel_check if callable(cancel_check) else lambda: False)
+            if still is not img:
+                img = still
+                hits = find_text_fn(img, query, lang=lang, min_score=min_score, roi=None)
         if hits:
             best = hits[0]
             ox, oy = (int(roi[0]), int(roi[1])) if roi and len(roi) == 4 else (0, 0)

@@ -19,7 +19,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
-from .vision import compute_frame_diff_ratio, encode_jpeg_base64
+from .vision import compute_frame_diff_ratio, count_changed_pixels, encode_jpeg_base64
 
 _COORD_RE = re.compile(r"\(?\s*(\d{1,4})\s*[,; ]\s*(\d{1,4})\s*\)?")
 _YES_RE = re.compile(r"\b(yes|true|ja|wahr)\b", re.IGNORECASE)
@@ -59,7 +59,7 @@ def _encode_aligned_cached(
             cached = _ENC_CACHE.get(key)
             if cached is not None:
                 prev_work, prev_enc = cached
-                if prev_work.shape == work.shape and np.count_nonzero(cv2.absdiff(prev_work, work).max(axis=2) > 12) <= _SAME_IMAGE_MAX_PIXELS:
+                if prev_work.shape == work.shape and count_changed_pixels(prev_work, work) <= _SAME_IMAGE_MAX_PIXELS:
                     return prev_enc
 
     scale = 1.0
@@ -183,6 +183,8 @@ def _post_chat(base_url: str, payload: dict, timeout_s: float = 8.0) -> tuple[di
                 except Exception:
                     pass
                 _CONNS.pop(key, None)
+                if isinstance(exc, TimeoutError):
+                    break  # the caller's time is used up; the retry is for connections the server closed meanwhile
         raise last_exc or RuntimeError("VLM request failed")
 
 

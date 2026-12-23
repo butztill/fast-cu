@@ -9,6 +9,7 @@ from typing import Any, Optional
 from . import deps
 from .batch_helpers import expand_repeat, is_step_read_only, window_hit
 from .fast_start import check_batch_optimistic, compute_frame_sig, write_highlight
+from .policy import Denied
 from .schema import _READ_ONLY_OPS
 from .timing import PROFILES, timing_for
 
@@ -114,7 +115,13 @@ class BatchMixin:
                         all_ok = False
                         break
                     self._batch_guard_checked = True
-                r = self.execute_step(s)
+                # An error must not hide which steps already ran: the agent would repeat them.
+                try:
+                    r = self.execute_step(s)
+                except Denied as exc:
+                    r = {"ok": False, "denied": True, "error": str(exc)}
+                except Exception as exc:
+                    r = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
                 entry = {"step": i, "op": s.get("op"), "result": r}
                 if timing:
                     entry["ms"] = round((time.monotonic() - t_step) * 1000.0, 2)
@@ -125,7 +132,7 @@ class BatchMixin:
                     break
                 if not r.get("ok", False):
                     all_ok = False
-                    if stop_on_error:
+                    if stop_on_error or r.get("denied"):
                         break
         finally:
             self._active_epoch = prev_epoch
@@ -165,6 +172,8 @@ class BatchMixin:
             ]
         if results and results[-1]["result"].get("paused"):
             out["paused"] = True
+        if results and results[-1]["result"].get("denied"):
+            return {**out, "denied": True, "error": results[-1]["result"]["error"]}, None
         if epoch_aborted:
             out["aborted"] = True
             out["cancelled"] = True

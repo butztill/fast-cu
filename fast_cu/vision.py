@@ -48,6 +48,15 @@ class Mark:
         }
 
 
+def count_changed_pixels(a: np.ndarray, b: np.ndarray, pixel_threshold: int = 12) -> int:
+    """Pixels where any channel differs by more than pixel_threshold."""
+    diff = cv2.absdiff(a, b)
+    if diff.ndim != 3 or diff.shape[2] not in (3, 4):
+        return int(np.count_nonzero(diff.reshape(*diff.shape[:2], -1).max(axis=2) > pixel_threshold))
+    same = cv2.inRange(diff, (0,) * diff.shape[2], (int(pixel_threshold),) * diff.shape[2])
+    return int(same.size - cv2.countNonZero(same))
+
+
 def compute_frame_diff_ratio(a: np.ndarray, b: np.ndarray, pixel_threshold: int = 12) -> float:
     """Return fraction [0, 1] of pixels that changed by more than pixel_threshold.
 
@@ -59,11 +68,10 @@ def compute_frame_diff_ratio(a: np.ndarray, b: np.ndarray, pixel_threshold: int 
         return 1.0
     h, w = a.shape[:2]
     if h >= 600 and w >= 600:
-        diff = cv2.absdiff(a[::4, ::4], b[::4, ::4])
-    else:
-        diff = cv2.absdiff(a, b)
-    changed = np.any(diff > pixel_threshold, axis=2)
-    return float(np.count_nonzero(changed)) / float(changed.size)
+        a, b = a[::4, ::4], b[::4, ::4]
+    if a.size == 0:
+        return 0.0
+    return count_changed_pixels(a, b, pixel_threshold) / float(a.shape[0] * a.shape[1])
 
 
 def same_pixels(a: np.ndarray, b: np.ndarray) -> bool:

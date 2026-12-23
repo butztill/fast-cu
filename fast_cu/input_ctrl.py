@@ -17,6 +17,7 @@ from typing import Optional
 from .timing import PROFILES, Timing
 
 UINPUT_MAX = 65535
+_LAYOUT_RETRY_S = 5.0  # a captured window matches no monitor; do not ask kscreen-doctor before every action
 
 BUTTON_MAP = {
     "left": "BTN_LEFT",
@@ -170,6 +171,7 @@ class UInputController:
         self._capture_w = self._screen_w
         self._capture_h = self._screen_h
         self._layout_detected = False
+        self._layout_miss: Optional[tuple[int, int, float]] = None  # capture size no monitor matched, and when
         self._ui = None
         self._rel_ui = None
         self._pen_ui = None
@@ -225,6 +227,9 @@ class UInputController:
         bin_path = shutil.which("kscreen-doctor")
         if not bin_path or capture_w <= 0 or capture_h <= 0:
             return False
+        miss = self._layout_miss
+        if miss and miss[:2] == (capture_w, capture_h) and time.monotonic() - miss[2] < _LAYOUT_RETRY_S:
+            return False
         try:
             proc = subprocess.run([bin_path, "-j"], capture_output=True, text=True, timeout=2.0, check=False)
             if proc.returncode != 0 or not proc.stdout.strip():
@@ -270,6 +275,7 @@ class UInputController:
                 matched = (0, 0, max_x, max_y, capture_w, capture_h)
 
         if matched is None or max_x <= 0 or max_y <= 0:
+            self._layout_miss = (capture_w, capture_h, time.monotonic())
             return False
         ox, oy, lw, lh, cw, ch = matched
         self.set_monitor_mapping(

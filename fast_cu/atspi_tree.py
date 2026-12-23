@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from .grounding import numbers_present
+from .grounding import contains_text, numbers_present
 from .vision import Mark
 
 INTERACTIVE_ROLES = {
@@ -183,7 +183,7 @@ class AtSpiCache:
                 partial.append(n)
             elif t == hay_name or t == hay_text:
                 exact.append(n)
-            elif any(t in hay and numbers_present(t, hay) for hay in (hay_name, hay_text)):
+            elif any(contains_text(t, hay) and numbers_present(t, hay) for hay in (hay_name, hay_text)):
                 partial.append(n)
         return exact + partial
 

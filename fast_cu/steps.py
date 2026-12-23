@@ -242,14 +242,13 @@ def _op_find_color(rt: Any, step: dict, deps: Any) -> dict:
         x1 = max(ox + 1, min(iw, ox + max(1, rw)))
         y1 = max(oy + 1, min(ih, oy + max(1, rh)))
         img = img[oy:y1, ox:x1]
-    diff = np.abs(img.astype(np.int16) - np.array([tr, tg, tb], dtype=np.int16))
-    mask = np.all(diff <= tol, axis=2).astype(np.uint8)
+    import cv2 as _cv2
+
+    mask = _cv2.inRange(img, tuple(max(0, c - tol) for c in (tr, tg, tb)), tuple(min(255, c + tol) for c in (tr, tg, tb)))
     count_all = int(np.count_nonzero(mask))
     if count_all == 0:
         return {"ok": False, "count": 0, "hex": f"#{hex_str.lower()}", "error": "color not found"}
     # Select largest connected blob so two separate swatches never average into empty space.
-    import cv2 as _cv2
-
     num_labels, _labels, stats, centroids = _cv2.connectedComponentsWithStats(mask, connectivity=8)
     if num_labels > 1:
         best_lbl = 1 + int(np.argmax(stats[1:, _cv2.CC_STAT_AREA]))
@@ -622,11 +621,13 @@ def _op_wait_for_text(rt: Any, step: dict, deps: Any) -> dict:
     timeout_ms = int(step.get("timeout_ms", 2000))
     poll_ms = max(25, int(step.get("poll_ms", 60)))
     deadline = time.monotonic() + max(0.05, timeout_ms / 1000.0)
+    read = None  # the last frame searched; nothing new can be on it
     while time.monotonic() < deadline:
         if hasattr(rt, "_cancel_check") and rt._cancel_check()():
             return {"ok": False, "cancelled": True, "aborted": True, "error": f"wait_for_text cancelled for '{query}'"}
         cached = rt.capture.get_latest()
-        if cached is not None:
+        if cached is not None and cached is not read:
+            read = cached
             hits = deps.find_text_in_image(
                 cached.image,
                 query,
@@ -952,8 +953,7 @@ def _op_highlight(rt: Any, step: dict, deps: Any) -> dict:
         if cached is not None:
             hits = deps.find_text_in_image(cached.image, str(step["text"]), lang=str(step.get("lang", "auto")))
             if hits:
-                b = hits[0].bbox
-                rect = [int(b.x), int(b.y), int(b.w), int(b.h)]
+                rect = [hits[0].x, hits[0].y, hits[0].w, hits[0].h]
     if hasattr(rt, "epoch"):
         rt.epoch.record_stage0("highlight")
     return write_highlight(rect, label=label, ttl_ms=ttl_ms)
