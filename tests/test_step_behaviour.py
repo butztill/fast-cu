@@ -89,6 +89,19 @@ class TestFindingText(_StepTest):
             self.assertTrue(self.rt.click_text({"text": "Zebra tools", "dx": 1})["ok"])
             self.assertGreater(self.clicks[-1][0], 800)
 
+    def test_menu_next_to_the_window_is_read_without_the_whole_screen(self):
+        self.show(("Zebra", 900, 100), ("Hold", 960, 100), ("Zebra tools", 640, 400))
+        seen = []
+
+        def find(image, query, roi=None, **kw):
+            seen.append(roi)
+            return grounding.find_text_in_image(image, query, roi=roi, **kw)
+
+        with patch("fast_cu.deps.active_window_kwin", return_value=_RIGHT_HALF), patch("fast_cu.deps.find_text_in_image", find):
+            self.assertTrue(self.rt.click_text({"text": "Zebra tools", "dx": 1})["ok"])
+        self.assertTrue(640 < self.clicks[-1][0] < 800, self.clicks)
+        self.assertNotIn(None, seen)
+
     @unittest.skipUnless(Path(_FONT).exists(), "needs DejaVu Sans")
     def test_light_menu_on_a_dark_screen(self):
         font = ImageFont.truetype(_FONT, 13)

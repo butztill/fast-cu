@@ -11,6 +11,8 @@ from .batch_helpers import window_hit
 from .grounding import SURE_SCORE
 from .servo import servo_drag, servo_hold_until, servo_scroll_to
 
+_MENU_REACH = 200  # pixels
+
 
 class ClickMixin:
     """Part of FastCuRuntime; relies on the state set up in runtime.py."""
@@ -60,6 +62,13 @@ class ClickMixin:
             in_window = deps.find_text_in_image(image, query, lang=lang, min_score=min_score, roi=win_roi)
             if in_window and in_window[0].score >= SURE_SCORE:
                 return in_window, None
+            # menus open next to their window, and small text is read better in a part than on the whole screen
+            x, y, w, h = (int(v) for v in win_roi)
+            left, top = max(0, x - _MENU_REACH), max(0, y - _MENU_REACH)
+            near = [left, top, x + w + _MENU_REACH - left, y + h + _MENU_REACH - top]
+            matches = deps.find_text_in_image(image, query, lang=lang, min_score=min_score, roi=near)
+            if matches and matches[0].score >= SURE_SCORE:
+                return matches, None
         matches = deps.find_text_in_image(image, query, lang=lang, min_score=min_score, roi=roi)
         if in_window and not (matches and matches[0].score >= SURE_SCORE):
             return in_window, None

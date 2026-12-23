@@ -27,7 +27,7 @@ _CONF_FLOOR = 10.0  # the lowest limit any caller uses (read_phrases)
 # Incremental dirty-rect OCR patch state (per shape+roi_key+lang+min_conf):
 # If < 35% of the frame changed, OCR ONLY the dirty ROI and merge updated word boxes.
 _INCR_STATE: "OrderedDict[tuple, tuple[np.ndarray, list[tuple[str, int, int, int, int, float]]]]" = OrderedDict()
-_INCR_STATE_MAX = 4
+_INCR_STATE_MAX = 6
 
 # Secondary cache for the morphological top-hat 0-match fallback (gradients & colored pills).
 _DARK_BELOW = 115.0  # mean brightness
