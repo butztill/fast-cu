@@ -1322,7 +1322,7 @@ class TestServerJsonRpc(unittest.TestCase):
         rt.capture.inject_frame(img)
         seen_rois = []
 
-        def _fake_find(_img, _q, lang="eng+deu", min_score=0.65, roi=None):
+        def _fake_find(_img, _q, lang="eng+deu", min_score=0.65, roi=None, **_kw):
             seen_rois.append(roi)
             if roi == [10, 10, 180, 80]:
                 return [Mark(id=1, x=40, y=30, w=20, h=10, label="New")]
@@ -4263,6 +4263,32 @@ class TestWaitAndWatch(unittest.TestCase):
         res, img = rt.observe({"mode": "dirty", "tree": "none", "wait_settled": False})
         self.assertIsNotNone(img, res)
         self.assertIn("frame_age_ms", res)
+
+    def test_text_missed_in_a_partial_reading_is_found_by_a_full_one(self):
+        from unittest.mock import MagicMock, patch
+
+        from fast_cu import grounding
+
+        before = np.full((800, 1200, 3), 255, dtype=np.uint8)
+        after = before.copy()
+        after[200:230, 60:200] = 0
+        engine = MagicMock()
+        # The strip with the change comes back empty, the whole picture has the word.
+        engine.recognize_gray.side_effect = lambda gray, **_kw: [("Folder", 60, 200, 60, 20, 90.0)] if gray.shape[0] >= 800 else []
+        for cache in (grounding._OCR_CACHE, grounding._INCR_STATE, grounding._READ_IN_PARTS):
+            cache.clear()
+        with patch("fast_cu.tess_ffi.get_tess_engine", return_value=engine), patch("fast_cu.grounding.detect_fallback_lang", return_value=None):
+            grounding._run_tesseract_cached(before, "auto", 20.0, roi_key=(0, 0))
+
+            def _find(**kw):
+                return grounding.find_text_in_image(after, "Folder", allow_tophat=False, **kw)
+
+            self.assertEqual(_find(), [])
+            self.assertEqual(len(_find(full=True)), 1)
+            self.assertEqual(len(_find()), 1)  # the better reading stays
+            reads = engine.recognize_gray.call_count
+            _find(full=True)
+            self.assertEqual(engine.recognize_gray.call_count, reads)  # everything has been read already
 
     def test_numbers_must_match_exactly(self):
         from fast_cu.atspi_tree import AtSpiCache, TreeNode

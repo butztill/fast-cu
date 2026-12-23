@@ -391,8 +391,8 @@ def _way_out(image: np.ndarray, x: int, y: int, goal: str) -> str:
 
 def _find_in_row(image: np.ndarray, text: str, beside: str) -> Optional[tuple[int, int]]:
     """The place of a text in the row that also shows `beside`: the Add button of one of several articles."""
-    rows = grounding.find_text_in_image(image, beside)
-    places = [(abs(m.center[1] - row.center[1]), m) for row in rows[:1] for m in grounding.find_text_in_image(image, text)]
+    rows, buttons = (grounding.find_text_in_image(image, t) or grounding.find_text_in_image(image, t, full=True) for t in (beside, text))
+    places = [(abs(m.center[1] - row.center[1]), m) for row in rows[:1] for m in buttons]
     distance, match = min(places, key=lambda p: p[0], default=(0, None))
     return match.center if match is not None and distance <= max(12, match.h) else None
 

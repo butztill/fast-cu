@@ -73,6 +73,8 @@ class ClickMixin:
         matches = deps.find_text_in_image(image, query, lang=lang, min_score=min_score, roi=roi)
         if in_window and not (matches and matches[0].score >= SURE_SCORE):
             return in_window, None
+        if not matches:
+            matches = deps.find_text_in_image(image, query, lang=lang, min_score=min_score, roi=roi, full=True)
         if matches or not roi:
             return matches, None
         win_roi = self._resolve_vlm_roi({}, image)

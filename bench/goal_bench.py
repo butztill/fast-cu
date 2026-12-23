@@ -49,7 +49,8 @@ def execute(page: Any, screen: Screen, step: dict[str, Any]) -> dict[str, Any]:
         if op == "click":
             page.mouse.click(step["x"], step["y"], button=step["button"], click_count=step["count"])
         elif op == "click_text":
-            found = find_text_in_image(screen.get_latest().image, step["text"])
+            image = screen.get_latest().image
+            found = find_text_in_image(image, step["text"]) or find_text_in_image(image, step["text"], full=True)
             if not found:
                 return {"ok": False, "error": "not found"}
             page.mouse.click(*found[0].center)
