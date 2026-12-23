@@ -2688,6 +2688,45 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         self.assertIn("click 275 230 (Add)", prompts[1])
         self.assertIn("new on the screen: Cart: Lamp", prompts[1])
 
+    def test_goal_types_after_a_click_into_a_field(self):
+        def _field(frame):
+            img = np.full((400, 800, 3), 255, dtype=np.uint8)
+            cv2.rectangle(img, (100, 100), (400, 130), frame, 2)
+            return img
+
+        actions = iter([{"op": "click", "x": 200, "y": 287}, {"op": "stuck"}])
+        _, _, prompts, _ = self._run_goal(
+            lambda _image: next(actions),
+            lambda rt, _step: rt.capture.inject_frame(_field((0, 90, 255))) and None,
+            first=_field((120, 120, 120)),
+        )
+        self.assertIn("type the text that belongs into it", prompts[1])
+
+    def test_goal_does_not_repeat_a_risky_click_that_worked(self):
+        from unittest.mock import patch
+
+        rows = [3]
+
+        def _files():
+            img = np.full((400, 800, 3), 255, dtype=np.uint8)
+            for k in range(rows[0]):
+                cv2.putText(img, "Delete", (200, 100 + 60 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+            return img
+
+        def _delete(rt, _step):
+            rows[0] -= 1
+            rt.capture.inject_frame(_files())
+
+        click = {"op": "click", "x": 290, "y": 232}
+        with patch("fast_cu.agent_loop._label_at", return_value="Delete"):
+            res, steps, _, _ = self._run_goal(lambda _image: click, _delete, first=_files(), goal_reached=lambda _image: True)
+            self.assertEqual((res["status"], len(steps)), ("done", 1))
+            rows[0] = 3
+            actions = iter([click, click, {"op": "stuck"}])
+            _, steps, prompts, _ = self._run_goal(lambda _image: next(actions), _delete, first=_files(), goal_reached=lambda _image: False)
+        self.assertEqual(len(steps), 1)
+        self.assertIn("worked already", prompts[2])
+
     def test_goal_sees_a_small_change(self):
         def _tick(rt, _step):
             img = np.zeros((800, 1280, 3), dtype=np.uint8)

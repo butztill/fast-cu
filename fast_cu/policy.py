@@ -50,6 +50,11 @@ _RISKY_TEXT = _RISKY_BUTTON + r"|remove|trash|checkout|entfern\w*|bestell\w*"
 _BUTTON_MAX_WORDS = 4
 
 
+def is_risky(text: str) -> bool:
+    """True for words on buttons that delete, send, buy and the like."""
+    return re.search(rf"\b(?:{_RISKY_TEXT})\b", text, re.IGNORECASE) is not None
+
+
 class Denied(BaseException):
     """Input refused by policy or by the user. BaseException so broad `except Exception` cannot swallow it."""
 
