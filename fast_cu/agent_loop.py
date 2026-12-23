@@ -40,6 +40,10 @@ _WAIT_MIN_S = 0.3  # a spinner or blinking cursor must not use up all steps with
 _MAX_IDLE_WAITS = 3
 _CHANGED_PIXELS = 40  # a ticked box is about 100 pixels, a blinking text cursor up to 40
 _UNNOTICED = "nothing is left to do, found by checking the screen"
+_NOT_TYPED = (
+    "The text did not appear anywhere, so no input field has the focus. "
+    "Click into the empty box itself with click X Y, not on its label, then type again."
+)
 _TYPED = "The text is in the field now. Reply key enter to confirm it, or click its button if there is one."
 _DONE_QUESTION = (
     "Do not act now. Goal: {goal}\nActions so far:\n{done}\n"
@@ -304,13 +308,8 @@ def _text_change(before: np.ndarray, after: np.ndarray) -> list[str]:
     return result
 
 
-def _click_effect(before: np.ndarray, after: np.ndarray, x: int, y: int) -> str:
-    """`field` if a click at x, y put the focus into an input field, `missed` if a field only lost it, "" for any other change.
-
-    A field with the focus has a thin frame, a text cursor, or both.
-    """
-    if before.shape != after.shape or vision.count_changed_pixels(before, after, 12) > 0.02 * before.shape[0] * before.shape[1]:
-        return ""
+def _changed_parts(before: np.ndarray, after: np.ndarray) -> tuple[list[tuple[int, int, int, int]], Callable[..., bool]]:
+    """The boxes of all separate changes, and a check whether one of them is just a frame, as around a control with the focus."""
     changed = cv2.inRange(cv2.absdiff(before, after).max(axis=2), 13, 255)
     # Part by part, because one field can lose its frame while another gets one.
     _, _, parts, _ = cv2.connectedComponentsWithStats(changed, connectivity=8)
@@ -319,7 +318,17 @@ def _click_effect(before: np.ndarray, after: np.ndarray, x: int, y: int) -> str:
         inside = changed[top + _FRAME : top + h - _FRAME, left + _FRAME : left + w - _FRAME]
         return w >= 60 and inside.size > 0 and cv2.countNonZero(inside) <= 4 * h  # nothing in it but a text cursor
 
-    boxes = [tuple(int(v) for v in part[:4]) for part in parts[1:]]
+    return [tuple(int(v) for v in part[:4]) for part in parts[1:]], _is_frame
+
+
+def _click_effect(before: np.ndarray, after: np.ndarray, x: int, y: int) -> str:
+    """`field` if a click at x, y put the focus into an input field, `missed` if a field only lost it, "" for any other change.
+
+    A field with the focus has a thin frame, a text cursor, or both.
+    """
+    if before.shape != after.shape or vision.count_changed_pixels(before, after, 12) > 0.02 * before.shape[0] * before.shape[1]:
+        return ""
+    boxes, _is_frame = _changed_parts(before, after)
     # The program may redraw the text around the field a little differently, so other changes do not matter here.
     if any(left <= x < left + w and top <= y < top + h and _is_frame(left, top, w, h) for left, top, w, h in boxes):
         return "field"
@@ -414,6 +423,38 @@ def _is_another_row(before: np.ndarray, button: str, beside: str, goal: str, by_
     return bool(names & words)
 
 
+def _other_target(image: np.ndarray, button: str, beside: str, goal: str, by_text: bool) -> tuple[str, bool]:
+    """What the goal names, if one of several equal buttons stands in the row of something else, and whether that name is visible.
+
+    Only quoted names and file names count: other words of a goal may well be missing from the right row. ("", False) if the row is fine.
+    """
+    names = [n for n in [*re.findall(_QUOTED, goal), *re.findall(r"\b[\w-]+\.[A-Za-z]\w{1,4}\b", goal)] if n.casefold() != button.casefold()]
+    row = set(re.findall(r"\w+", beside.casefold()))
+
+    def _is_in_row(name: str) -> bool:  # "Invoice 301" is not "Invoice 316", but OCR may misread a part of a name
+        words = re.findall(r"\w+", name.casefold())
+        return {w for w in words if w.isdigit()} <= row and (all(w.isdigit() for w in words) or any(w in row for w in words if not w.isdigit()))
+
+    if not names or any(_is_in_row(n) for n in names):
+        return "", False
+    try:
+        if len(grounding.find_text_in_image(image, button)) < 2:
+            return "", False
+        visible = any(grounding.find_text_in_image(image, n) for n in names)
+    except Exception:
+        return "", False
+    # Without words beside the button, the name may stand above it.
+    return ("", False) if visible and not beside and not by_text else (names[0], visible)
+
+
+def _only_moved_focus(before: np.ndarray, after: np.ndarray) -> bool:
+    """True if nothing but a frame changed: typing without a text cursor often just marks the button that was clicked last."""
+    if before.shape != after.shape:
+        return False
+    boxes, is_frame = _changed_parts(before, after)
+    return 0 < len(boxes) <= 4 and all(is_frame(*box) for box in boxes)
+
+
 def _label_at(image: np.ndarray, x: int, y: int) -> tuple[str, str]:
     """The words at a point, and those to the left of them, which tell rows with equal buttons apart. "" where there are none."""
     texts = _texts_near(image, x, y, 24)
@@ -493,9 +534,11 @@ def run_local_goal(
     repeat_count = 0
     previous_sig: Optional[tuple] = None
     scroll_is_useless = False  # the last scroll moved nothing
+    typed = False  # the last action was typing, and its effect has not been looked at
     misses = 0  # clicks in a row that did nothing
     achieved: list[str] = []  # names of all actions that had an effect
     repeat_held: set[tuple] = set()  # actions that were already held back once because they had worked before
+    wrong_row: set[str] = set()  # risky clicks held back because the goal names something else
     risky_done: list[tuple[str, np.ndarray]] = []  # delete, send and similar buttons that had an effect, with the picture before
     same_in_a_row = 0  # also counts actions that had an effect
     done_rejects = 0
@@ -708,6 +751,12 @@ def run_local_goal(
                 changes = _text_change(previous, work)
                 history.extend(changes)
                 last_effect = ", ".join(changes)
+            if changed_since_check:
+                if typed and _only_moved_focus(previous, work):
+                    history.append(f"{acted_name} did not reach an input field")
+                    extra_warning = _NOT_TYPED
+                    done_before = done_before[:-1] if done_before and done_before[-1][0] == previous_sig else done_before
+                typed = False
             if effect == "field":
                 history.append(f"{acted_name} put the focus into an input field")
                 advice = "the input field has the focus now, so type the text that belongs into it"
@@ -744,10 +793,7 @@ def run_local_goal(
                 elif not extra_warning and history and "FAILED" in history[-1]:
                     extra_warning = f"{history[-1]}. Do NOT repeat it — choose a different command, for example click with coordinates."
                 elif not extra_warning and acted_name.startswith("type "):
-                    extra_warning = (
-                        "The text did not appear anywhere, so no input field has the focus. "
-                        "Click into the empty box itself with click X Y, not on its label, then type again."
-                    )
+                    extra_warning = _NOT_TYPED
                 elif not extra_warning:
                     extra_warning = f"{acted_name} caused NO visible change within {since_s:.1f} s. Do NOT repeat it. " + (
                         _way_out(work, *acted_place, goal_text) if acted_place else "Try a click, a key or click_text, or reply stuck."
@@ -927,6 +973,26 @@ def run_local_goal(
             sent_before = risky and not beside and any(old == button.casefold() and _is_same_button(before, work, button) for old, before in risky_done)
             if sent_before:
                 key = (button.casefold(),)
+            if risky and not any(old == button.casefold() for old, _before in risky_done):
+                by_name_only = op == "click_text" and not beside
+                target, visible = _other_target(work, button, beside, goal_text, by_name_only)
+                if target and (what not in wrong_row or not visible or by_name_only):
+                    if what in wrong_row:
+                        trace.append({"step": i, "op": "stuck", "reason": "wrong row", "vlm_ms": vlm_ms})
+                        return {
+                            "ok": False,
+                            "status": "stuck",
+                            "reason": f'{what} was not done, because the goal names "{target}" and this button may belong to something else.',
+                            "steps_run": i + 1,
+                            "trace": trace,
+                            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                        }
+                    wrong_row.add(what)
+                    trace.append({"step": i, "action": action, "held_back": True, "vlm_ms": vlm_ms})
+                    extra_warning = f'{what} was not done: the goal names "{target}". ' + (
+                        f'Use click_text "{button}" beside "{target}".' if visible else "It is not visible here, so reply scroll down 5."
+                    )
+                    continue
             # One lamp was asked for unless the goal gives a number.
             too_often = len(key) == 1 and what in achieved and not re.search(r"\b\d{1,3}\b", re.sub(_QUOTED, "", goal_text))
             if (worked or next_row or sent_before) and (key not in repeat_held or risky or too_often):
@@ -967,6 +1033,7 @@ def run_local_goal(
             acted_at = time.monotonic()
             react_until = acted_at + (_REACT_S if res.get("ok") else 0.0)  # a refused or failed action has no effect to wait for
             acted_name = what
+            typed = op == "type" and bool(res.get("ok"))
             acted_place = clicked_at = (step_dict["x"] - ox, step_dict["y"] - oy) if op == "click" and res.get("ok") else None
             need_words = op == "click_text" and not res.get("ok")
             # Brief reactive wait for a changed frame before the next VLM call

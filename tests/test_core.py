@@ -2779,6 +2779,48 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         self.assertEqual((res["status"], cart), ("stuck", [2]))
         self.assertEqual({s["op"] for s in steps}, {"click"})
 
+    def test_goal_does_not_share_what_the_goal_does_not_name(self):
+        from fast_cu.grounding import tesseract_available
+
+        if not tesseract_available():
+            self.skipTest("tesseract is not installed")
+        shared = []
+
+        def _albums(names):
+            img = np.full((400, 800, 3), 255, dtype=np.uint8)
+            for k, name in enumerate(names):
+                for text, x in ((name, 60), ("Share", 400)):
+                    cv2.putText(img, text, (x, 80 + 100 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+            return img
+
+        def _program(rt, step):
+            if step["op"] == "scroll":
+                rt.capture.inject_frame(_albums(("Lake", "Garden", "Train")))
+            else:
+                shared.append(round((step["y"] - 72) / 100))
+
+        first = _albums(("Beach", "Winter", "City"))
+        beach, garden = ({"op": "click_text", "text": "Share", "beside": name} for name in ("Beach", "Garden"))
+        replies = iter([beach, {"op": "scroll", "direction": "down", "count": 5}, garden, {"op": "done"}])
+        _, _, prompts, _ = self._run_goal(lambda _image: next(replies), _program, first=first, goal='Share the album "Garden"')
+        self.assertIn("scroll down", prompts[1])
+        self.assertEqual(shared, [1])
+        shared.clear()
+        for insists in (beach, {"op": "click_text", "text": "Share"}):
+            res, _, _, _ = self._run_goal(lambda _image, a=insists: a, _program, first=first, goal='Share the album "Garden"')
+            self.assertEqual((res["status"], shared), ("stuck", []))
+            self.assertIn("Garden", res["reason"])
+
+    def test_goal_notices_that_typing_only_marked_a_button(self):
+        def _program(rt, step):
+            img = np.zeros((800, 1280, 3), dtype=np.uint8)
+            cv2.rectangle(img, (100, 100), (220, 135), (255, 255, 255), 2)
+            rt.capture.inject_frame(img)
+
+        replies = iter([{"op": "type", "text": "Buy stamps"}, {"op": "stuck"}])
+        _, _, prompts, _ = self._run_goal(lambda _image: next(replies), _program, screen=(800, 1280))
+        self.assertIn("no input field has the focus", prompts[1])
+
     def test_goal_sends_a_message_once_even_if_the_button_moves(self):
         from unittest.mock import patch
 
