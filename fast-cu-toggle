@@ -3,6 +3,7 @@
 # Bind this script to a KDE Global Shortcut (e.g. Pause or Ctrl+Alt+P)
 # to immediately stop/resume fast-cu automation at any time.
 # `fast-cu-toggle stop-rules` ends all running cu_watch rules instead.
+# `fast-cu-toggle note` opens the text field for a message to the agent (bind it to a shortcut too).
 
 set -euo pipefail
 PAUSE_FILE="$HOME/.cache/fast-cu/PAUSE"
@@ -11,6 +12,11 @@ mkdir -p "$HOME/.cache/fast-cu"
 if [[ "${1:-}" == "stop-rules" ]]; then
   touch "$HOME/.cache/fast-cu/STATUS-rules-stop"
   echo "fast-cu: all running rules (cu_watch) stopped"
+  exit 0
+fi
+
+if [[ "${1:-}" == "note" ]]; then
+  touch "$HOME/.cache/fast-cu/STATUS-note-open"
   exit 0
 fi
 

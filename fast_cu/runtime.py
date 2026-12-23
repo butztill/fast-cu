@@ -36,6 +36,7 @@ _SEARCH_LABEL = r"\W*(?:\w\s)?(?:search|such(?:e|en|begriff)|durchsuchen)\b"
 _FOCUS_SEARCH = [key_names(c) for c in ("ctrl+l", "alt+d", "ctrl+t", "ctrl+k", "ctrl+f")]
 _EDIT_KEYS = [key_names(c) for c in ("ctrl+a", "ctrl+v", "backspace", "delete", "home", "end")]
 _SEARCH_FIELD_TTL_S = 30.0
+_USER_WAIT_S = 20.0  # then the call returns, because MCP clients give up on calls that take too long
 
 
 class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, BatchMixin):
@@ -63,11 +64,16 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         self.icons = IconStore()
         self.ui_map = UiMapStore()
         self.safety = SafetyGuard()
+        self.safety.agent_pid = os.getpid()
         self.epoch = EpochController(self.safety.is_paused)
         self.prefetch = PrefetchManager(self.epoch)
         self._active_epoch: Optional[int] = None
         self.correlator = CausalCorrelator()
         self._busy = False
+        self._call_running = False  # a tool call that a note may stop
+        self.delivered_notes: list[dict] = []
+        self.last_note: Optional[dict] = None  # as sent to the agent
+        self.note_read_after = 0.0  # no input before this moment, see rpc._not_now
         self._last_sent_frame: Optional[np.ndarray] = None
         self._last_obs_meta: dict[str, Any] = {"offset": (0, 0), "scale": 1.0}
         self._anchors: dict[str, tuple[int, int]] = {}
@@ -76,8 +82,33 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         self._last_marks: dict[int, dict] = {}
         self._prev_tree_nodes: list = []
 
-    def is_busy(self) -> bool:
-        return self._busy
+    def user_wants_stop(self) -> bool:
+        """The user wrote a note, or is writing one: the running call has to end now."""
+        if not (self._busy or self._call_running):
+            return False
+        return self.safety.notes_waiting() or (self._busy and self.safety.holding())
+
+    def stop_for_user(self, reason: str) -> None:
+        self.epoch.cancel(reason)
+        self.prefetch.clear()
+        try:
+            self.uinput.release_all()
+        except Exception:
+            pass
+
+    def wait_for_user(self) -> str:
+        """Block while the user is busy. Returns "" when they are done, otherwise what they are still doing."""
+        stopped = self._cancel_check(self.epoch.current_epoch)
+        deadline = time.monotonic() + _USER_WAIT_S
+        shown = 0.0
+        while why := self.safety.user_busy():
+            if self.safety.notes_waiting() or stopped() or time.monotonic() >= deadline:
+                return why
+            if time.monotonic() - shown > 1.0:  # the overlay shows recent states only
+                self.safety.write_status("waiting", why)
+                shown = time.monotonic()
+            time.sleep(0.05)
+        return ""
 
     def _resolve_point(self, args: dict) -> Optional[tuple[int, int]]:
         """Resolve anchor+dx/dy, absolute x/y, or zero-math crop-relative rx/ry."""

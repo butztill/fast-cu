@@ -218,7 +218,10 @@ class StepMixin:
                 moved_g, werr_g = self._apply_window_relative({"wroi": exp["wroi"]})
                 g_roi = None if werr_g is not None else moved_g.get("roi")
             last_img = None
+            cancelled = self._cancel_check(self.epoch.current_epoch if self._active_epoch is None else None)
             while True:
+                if cancelled():
+                    return {**res, "ok": False, "cancelled": True, "aborted": True, "error": "stopped while waiting for expect"}
                 frame = self.capture.wait_for_next(seq, timeout_s=0.05) if seq >= 0 else self.capture.get_latest()
                 if frame is not None:
                     seq = frame.seq
@@ -253,6 +256,8 @@ class StepMixin:
         if wrel_err is not None:
             return wrel_err
         op = str(step.get("op", "")).strip().lower()
+        if (op not in _READ_ONLY_OPS or op == "focus_window") and self.user_wants_stop():
+            return {"ok": False, "cancelled": True, "aborted": True, "error": "stopped: the user is writing to you"}
         if op not in _READ_ONLY_OPS:
             blocked = self.safety.check()
             if blocked is not None:
