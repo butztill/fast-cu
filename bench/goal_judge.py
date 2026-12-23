@@ -66,7 +66,7 @@ def main() -> None:
                     history.append("key enter changed the screen")
                 elif step.startswith("!"):
                     page.evaluate(step[1:])
-                    history.append("click 80 230 changed the screen")
+                    history.append("click on a spot without text changed the screen")
                 elif step.startswith("@"):
                     nth, text = step[1:].split(":")
                     field = page.locator("input:visible, textarea:visible").nth(int(nth))
@@ -83,8 +83,8 @@ def main() -> None:
                     x, y = int(box["x"] + min(box["width"], 120) / 2), int(box["y"] + box["height"] / 2)
                     label, beside = al._label_at(before, x, y)
                     page.mouse.click(x, y)
-                    where = f" ({label}, beside {beside})" if beside else f" ({label})" if label else ""
-                    history.append(f"click {round(x / 1.28)} {round(y / 0.8)}{where} changed the screen")
+                    where = f'"{label}"' + (f' beside "{beside}"' if beside else "") if label else "a spot without text"
+                    history.append(f"click on {where} changed the screen")
                 page.wait_for_timeout(200)
                 now = screen.get_latest().image
                 if al._differs(before, now):

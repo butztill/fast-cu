@@ -109,6 +109,8 @@ def _parse_command(line: str) -> Optional[dict[str, Any]]:
     line = line.strip().strip("`").strip()
     if (call := re.fullmatch(r"(\w+)\((.*)\)", line)) is not None:
         line = f"{call.group(1)} {call.group(2)}".strip()
+    # Copied from the history, where clicks have names instead of coordinates.
+    line = re.sub(rf"^click\s+(?:on\s+)?({_QUOTED})(?:\s+beside\s+{_QUOTED})?$", r"click_text \1", line, flags=re.IGNORECASE)
     for pattern, keys in _COMMANDS:
         if (m := pattern.fullmatch(line)) is None:
             continue
@@ -458,6 +460,7 @@ def run_local_goal(
     last_sig: Optional[tuple] = None
     repeat_count = 0
     previous_sig: Optional[tuple] = None
+    scroll_is_useless = False  # the last scroll moved nothing
     repeat_held: set[tuple] = set()  # actions that were already held back once because they had worked before
     risky_done: list[tuple[str, np.ndarray]] = []  # delete, send and similar buttons that had an effect, with the picture before
     same_in_a_row = 0  # also counts actions that had an effect
@@ -472,7 +475,7 @@ def run_local_goal(
     ocr_mode = os.environ.get("FAST_CU_GOAL_OCR", "").strip()
     need_words = False  # a click_text missed: show the model which words are readable
     previous: Optional[np.ndarray] = None  # picture of the last decision
-    typed = False  # the last action put text into a field
+    last_effect = ""  # text that the last change brought or took away
     field_at: Optional[tuple[int, int]] = None  # last click that put the focus into an input field
     clicked_at: Optional[tuple[int, int]] = None  # place of the last click, until its effect has been looked at
     acted_place: Optional[tuple[int, int]] = None  # the same place, for as long as this is the last action
@@ -493,6 +496,12 @@ def run_local_goal(
         if act["op"] in ("click_text", "type"):
             return f"{act['op']} {json.dumps(str(act.get('text', '')), ensure_ascii=False)}"
         return f"{act['op']} {act.get('combo')}" if act.get("combo") else act["op"]
+
+    def _what(act: dict[str, Any], label: str = "", beside: str = "") -> str:
+        """The action for the history. Without coordinates: small models click them again instead of looking for the next control."""
+        if act["op"] != "click":
+            return _name(act)
+        return f'click on "{label}"' + (f' beside "{beside}"' if beside else "") if label else "click on a spot without text"
 
     def _ask(text: str, jpeg_b64: str, max_tokens: int, limit_s: float, think: bool = False, **extra: Any) -> tuple[str, float, dict]:
         """One question about a picture. All start alike, so a server with a prompt cache reads each picture only once."""
@@ -595,8 +604,9 @@ def run_local_goal(
             return "the goal looks completed, reply done"
         # Neither giving up nor the action that has just failed is a new idea.
         if re.match(r"(wait|stuck)\b", next_step, re.IGNORECASE) or (tried and next_step.startswith(tried)):
-            return "scroll down 5, because the control may be further down" if "scroll down" not in " ".join(history[-8:]) else ""
-        return next_step
+            return "" if scroll_is_useless else "scroll down 5, because the control may be further down"
+        # Coordinates found while thinking about a mistake are often those of the mistake.
+        return re.sub(r"^click \d+ \d+\W*", "click ", next_step).strip() if re.match(r"click \d+ \d+.*[^\W\d]", next_step) else next_step
 
     def _action_sig(act: dict[str, Any]) -> tuple:
         op_n = act["op"]
@@ -659,7 +669,9 @@ def run_local_goal(
                 effect = _click_effect(previous, work, *clicked_at)
             changed_since_check = previous is not None and not effect and _differs(previous, work)
             if ocr_mode != "0" and changed_since_check:
-                history.extend(_text_change(previous, work))
+                changes = _text_change(previous, work)
+                history.extend(changes)
+                last_effect = ", ".join(changes)
             if effect == "field":
                 history.append(f"{acted_name} put the focus into an input field")
                 advice = "the input field has the focus now, so type the text that belongs into it"
@@ -672,9 +684,6 @@ def run_local_goal(
                 extra_warning = f"{acted_name} hit nothing. {_way_out(previous, *clicked_at, goal_text)}"
                 done_before = done_before[:-1] if done_before and done_before[-1][0] == previous_sig else done_before
             clicked_at = None
-            if typed:
-                advice = "the text is typed. Click into the next field if another one is still empty, otherwise confirm it with its button or with key enter"
-                typed = False
             previous = work
 
             since_s = time.monotonic() - acted_at if acted_at is not None else 0.0
@@ -695,7 +704,10 @@ def run_local_goal(
                 elif time.monotonic() >= react_until and _done_unnoticed(work, enc["data_base64"]):
                     return _finished(i, _UNNOTICED, 0.0)
                 elif not extra_warning and field_at and acted_place and np.hypot(field_at[0] - acted_place[0], field_at[1] - acted_place[1]) < _FIELD_REACH:
-                    extra_warning = "This input field already has the focus. Type into it, or reply key enter if the text is already in it."
+                    extra_warning = (
+                        "This input field already has the focus. If it is still empty, type into it. If the text is in it, click the button for it "
+                        "or the matching entry below it, or reply key enter."
+                    )
                 elif not extra_warning and history and "FAILED" in history[-1]:
                     extra_warning = f"{history[-1]}. Do NOT repeat it — choose a different command, for example click with coordinates."
                 elif not extra_warning and acted_name.startswith("type "):
@@ -806,6 +818,8 @@ def run_local_goal(
                     if _done_unnoticed(work, enc["data_base64"]):
                         return _finished(i, _UNNOTICED, vlm_ms)
                     extra_warning = "You waited and nothing changed, so nothing is loading. Do not wait again: do the next step of the goal."
+                    if any(h.startswith("type ") for h in history[-3:]):
+                        extra_warning += " The text is in the field now: click the button for it, choose the matching entry, or reply key enter."
                 if idle_waits >= _MAX_IDLE_WAITS and reviews < _MAX_REVIEWS:
                     reviews += 1
                     advice = _look_back(i, "you keep waiting, but nothing changes any more", enc["data_base64"])
@@ -834,22 +848,23 @@ def run_local_goal(
                     trace.append({"step": i, "action": action, "held_back": True, "vlm_ms": vlm_ms})
                     continue
 
-            here = [k for k, (old_sig, before) in enumerate(done_before) if sig == old_sig and not _differs(before, work)]
-            if here and reviews < _MAX_REVIEWS:
-                reviews += 1
-                name = _name(action)
-                advice = _look_back(
-                    i, f"you are going in circles: {name} was already done on exactly this screen and led back here", enc["data_base64"], name
-                )
-                extra_warning = f"{name} on this screen led back here before. Choose another control that is visible now."
-                done_before = [d for k, d in enumerate(done_before) if k not in here]  # if the model still wants it, let it
-                history.append(f"{name} not repeated: it led back to this screen before")
-                continue
-
             step_dict = _map_action_to_step(action, ox, oy, ww, wh)
             label = beside = ""
             if op == "click" and ocr_mode != "0":
                 label, beside = _label_at(work, step_dict["x"] - ox, step_dict["y"] - oy)
+            what = _what(action, label, beside)
+
+            here = [k for k, (old_sig, before) in enumerate(done_before) if sig == old_sig and not _differs(before, work)]
+            if here and reviews < _MAX_REVIEWS:
+                reviews += 1
+                advice = _look_back(
+                    i, f"you are going in circles: {what} was already done on exactly this screen and led back here", enc["data_base64"], _name(action)
+                )
+                extra_warning = f"{what} on this screen led back here before. Choose another control that is visible now."
+                done_before = [d for k, d in enumerate(done_before) if k not in here]  # if the model still wants it, let it
+                history.append(f"{what} not repeated: it led back to this screen before")
+                continue
+
             button = label or str(action.get("text", ""))
             risky = op in ("click", "click_text") and policy.is_risky(button)
             worked = any(sig == old_sig for old_sig, _before in done_before)
@@ -863,7 +878,7 @@ def run_local_goal(
                     return {
                         "ok": False,
                         "status": "stuck",
-                        "reason": f"{_name(action)} ({button}{f', beside {beside}' if beside else ''}) was about to repeat something that worked already, "
+                        "reason": f"{what} was about to repeat something that worked already, "
                         "and could hit something else. Check the screen: the goal may be reached. If it has to be done several times, start again for the rest.",
                         "steps_run": i + 1,
                         "trace": trace,
@@ -871,7 +886,7 @@ def run_local_goal(
                     }
                 repeat_held.add(sig)
                 trace.append({"step": i, "action": action, "held_back": True, "vlm_ms": vlm_ms})
-                extra_warning = f"{_name(action)}{f' ({button})' if button else ''} worked already. " + (
+                extra_warning = f"{what} worked already{f': {last_effect}' if last_effect else ''}. " + (
                     "Once more could hit something else. Reply done if the goal is reached."
                     if risky
                     else "Look at the screen: repeat it only if the goal needs it once more. Otherwise do the next step, or reply done."
@@ -892,10 +907,8 @@ def run_local_goal(
 
             acted_at = time.monotonic()
             react_until = acted_at + (_REACT_S if res.get("ok") else 0.0)  # a refused or failed action has no effect to wait for
-            acted_name = _name(action)
+            acted_name = what
             acted_place = clicked_at = (step_dict["x"] - ox, step_dict["y"] - oy) if op == "click" and res.get("ok") else None
-            if label:
-                acted_name += f" ({label}, beside {beside})" if beside else f" ({label})"
             need_words = op == "click_text" and not res.get("ok")
             # Brief reactive wait for a changed frame before the next VLM call
             changed = _wait_for_change(rt, work, seen_seq, eff_roi, max(0.05, float(settle_timeout_ms) / 1000.0), _stopped)
@@ -910,7 +923,6 @@ def run_local_goal(
             repeat_count = 0 if changed else tries
             last_sig = None if changed else sig
             unanswered = None if changed else work
-            typed = changed and op == "type" and not action.get("submit")
             if changed:
                 advice = ""
                 done_before = [*done_before, (sig, work)][-_CIRCLE_STEPS:]
@@ -938,9 +950,11 @@ def run_local_goal(
                     "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
                 }
 
-            if res.get("ok"):
-                history.append(f"{acted_name} {'changed the screen' if changed else 'had no visible effect so far'}")
-            else:
+            if op == "scroll":
+                scroll_is_useless = not changed
+            if res.get("ok") and changed:
+                history.append(f"{acted_name} changed the screen")
+            elif not res.get("ok"):
                 history.append(f"{acted_name} FAILED: {str(res.get('error') or 'refused')[:120]}")
             trace.append(
                 {

@@ -2685,7 +2685,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             lambda rt, _step: rt.capture.inject_frame(_picture("Cart: Lamp")) and None,
             first=_picture("Cart: empty"),
         )
-        self.assertIn("click 275 230 (Add)", prompts[1])
+        self.assertIn('click on "Add"', prompts[1])
         self.assertIn("new on the screen: Cart: Lamp", prompts[1])
 
     def test_goal_types_after_a_click_into_a_field(self):
@@ -2753,7 +2753,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         with patch("fast_cu.agent_loop._label_at", side_effect=_label):
             res, steps, _, _ = self._run_goal(lambda _image: next(actions), _delete, first=_list(), goal="Delete the report")
         self.assertEqual((res["status"], len(steps), rows), ("stuck", 1, ["Milk", "Stamps"]))
-        self.assertIn("beside Milk", res["reason"])
+        self.assertIn('beside "Milk"', res["reason"])
 
     def test_goal_sees_a_small_change(self):
         def _tick(rt, _step):
@@ -2771,7 +2771,8 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             replies = iter([{"op": "click", "x": 80, "y": 130}, {"op": "done"}])
             res, _, prompts, _ = self._run_goal(lambda _image, replies=replies: next(replies), program, screen=(800, 1280))
             self.assertEqual(res["trace"][0]["changed"], changed)
-            self.assertIn("click 80 130", prompts[1])
+            self.assertIn("click on a spot without text", prompts[1])
+            self.assertNotIn("80 130", prompts[1])  # small models would click there again
 
     def test_goal_notices_that_it_goes_in_circles(self):
         def _toggle(rt, _step):
