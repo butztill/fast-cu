@@ -198,7 +198,11 @@ class StepMixin:
         return {**cond, "roi": [rect["x"], rect["y"], rect["w"], rect["h"]]} if rect else cond
 
     def execute_step(self, step: dict) -> dict:
-        """Run a step; optional `expect` waits for the resulting state, `effect` reports what changed on screen."""
+        """Run a step, and remember it for cu_skill_save."""
+        return self.recorder.run(step, lambda: self._execute_step(step))
+
+    def _execute_step(self, step: dict) -> dict:
+        """Optional `expect` waits for the resulting state, `effect` reports what changed on screen."""
         exp = step.get("expect") if isinstance(step.get("expect"), dict) else None
         want_effect = bool(step.get("effect", False) or getattr(self, "_batch_effects", False))
         if not exp and not want_effect:

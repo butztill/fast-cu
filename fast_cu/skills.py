@@ -1,4 +1,4 @@
-"""Self-healing semantic skill compiler & runner.
+"""Skills: saved workflows. Written by the agent (run here), or recorded (`recorded`, see recorder.py and runtime_replay.py).
 
 Stores parameterized workflows built from semantic AT-SPI selectors and action
 steps. Runs locally in milliseconds with 0 LLM tokens; if any step or verify
@@ -59,11 +59,11 @@ class SkillStore:
         description: str = "",
         keep: bool = False,
         triggers: Optional[list[str]] = None,
+        recorded: Optional[dict] = None,
     ) -> dict:
         if not isinstance(steps, list) or not steps:
             return {"ok": False, "error": "steps must be a non-empty list"}
         safe = _safe_name(name)
-        self._dir.mkdir(parents=True, exist_ok=True)
         clean_triggers = [str(t).strip().lower() for t in (triggers or []) if str(t).strip()]
         payload = {
             "name": safe,
@@ -73,10 +73,24 @@ class SkillStore:
             "keep": bool(keep),
             "last_used": time.time(),  # saving counts as use, so a fresh skill gets the full TTL
             "uses": 0,
+            **({"recorded": True, **recorded} if recorded is not None else {}),
         }
-        path = self._dir / f"{safe}.json"
-        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        path = self._write(safe, payload)
         return {"ok": True, "name": safe, "step_count": len(steps), "triggers": clean_triggers, "path": str(path)}
+
+    def _write(self, safe: str, payload: dict) -> Path:
+        """Only the user may read it (a recorded skill contains small pictures of their screen); never half a file."""
+        self._dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = self._dir / f"{safe}.json"
+        tmp = self._dir / f".{safe}.{os.getpid()}.tmp"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+        return path
+
+    def mark_used(self, name: str) -> None:
+        if (skill := self.load(name)) is not None:
+            self._write(_safe_name(name), {**skill, "last_used": time.time(), "uses": int(skill.get("uses", 0)) + 1})
 
     def match_trigger(self, text: str, app_id: str = "") -> Optional[dict]:
         """Return the best matching saved skill for an incoming input/context trigger (0 LLM tokens)."""
@@ -153,6 +167,7 @@ class SkillStore:
                         "step_count": len(data.get("steps", [])),
                         "uses": data.get("uses", 0),
                         "keep": bool(data.get("keep", False)),
+                        **({"params": data["params"]} if data.get("params") else {}),
                     }
                 )
             except Exception:
@@ -190,9 +205,7 @@ class SkillStore:
                     "completed": results[:-1],
                     "hint": "UI state diverged; observe current state, adapt live, and re-save updated skill if needed.",
                 }
-        skill["last_used"] = time.time()
-        skill["uses"] = int(skill.get("uses", 0)) + 1
-        self._path_for(name).write_text(json.dumps(skill, indent=2, ensure_ascii=False), encoding="utf-8")
+        self.mark_used(name)
         return {
             "ok": True,
             "skill": skill["name"],

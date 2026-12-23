@@ -8,7 +8,7 @@ from typing import Optional
 from . import deps
 from .batch_helpers import expand_repeat, is_step_read_only, window_hit
 from .policy import Denied
-from .schema import _GUARDED_TOOLS, _READ_ONLY_OPS
+from .schema import _BATCH_COVERED, _GUARDED_TOOLS, _READ_ONLY_OPS
 
 
 class ToolMixin:
@@ -58,6 +58,8 @@ class ToolMixin:
                 return None
             return {"ok": False, "error": 'require_window:false needs a non-empty "unguarded_reason" explaining why input may go to any window'}
         want = str(rw or "").strip()
+        if not want and name == "cu_skill_run" and (self.skills.load(str(args.get("name", ""))) or {}).get("recorded"):
+            return None  # its steps name their windows
         if not want:
             return {
                 "ok": False,
@@ -81,6 +83,8 @@ class ToolMixin:
         if name in _GUARDED_TOOLS:  # not cancel and pause, which run next to another call
             self._call_require_window = want.strip() if isinstance(want, str) else ""
         try:
+            if name in _BATCH_COVERED:  # one step on its own, named like the step
+                return self.recorder.run({**args, "op": name.removeprefix("cu_")}, lambda: self._handle_tool(name, args))
             return self._handle_tool(name, args)
         except Denied as exc:
             self.uinput.release_all()
@@ -254,16 +258,7 @@ class ToolMixin:
                     return blocked, None
             return deps.dbus_action(action, args.get("value")), None
         if name == "cu_skill_save":
-            return (
-                self.skills.save(
-                    str(args.get("name", "")),
-                    args.get("steps", []),
-                    str(args.get("description", "")),
-                    bool(args.get("keep", False)),
-                    triggers=args.get("triggers"),
-                ),
-                None,
-            )
+            return self._save_skill(args), None
         if name == "cu_skill_run":
             rw = args.get("require_window")
             self._batch_require_window = rw.strip() if isinstance(rw, str) else ""
@@ -271,7 +266,7 @@ class ToolMixin:
             prev_epoch = self._active_epoch
             self._active_epoch = self.epoch.ensure_epoch(args.get("epoch"))
             try:
-                return self.skills.run(str(args.get("name", "")), args.get("params"), self.execute_step), None
+                return self._run_skill(args), None
             finally:
                 self._active_epoch = prev_epoch
                 self._batch_require_window = ""
