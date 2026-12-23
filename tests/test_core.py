@@ -2837,6 +2837,55 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             res, _, _, _ = self._run_goal(lambda _image: next(clicks), _program, first=_list(), goal='Stop sharing "plan.pdf"')
         self.assertEqual((res["status"], files), ("stuck", ["song.mp3", "photo.png", "list.txt"]))
 
+    def _run_goal_with_switches(self, clicks, on, goal="Turn on Wi-Fi", **kwargs):
+        """Two switches in one window; the program tells their names, places and states."""
+        from unittest.mock import patch
+
+        from fast_cu.controls import Control
+
+        def _screen():
+            img = np.zeros((400, 800, 3), dtype=np.uint8)
+            for k, value in enumerate(on.values()):
+                img[100 + 100 * k : 120 + 100 * k, 100:120] = 255 if value else 90
+            return img
+
+        def _program(rt, step):
+            for k, name in enumerate(on):
+                if 100 <= step["x"] <= 120 and 100 + 100 * k <= step["y"] <= 120 + 100 * k:
+                    on[name] = not on[name]
+            rt.capture.inject_frame(_screen())
+
+        def _controls(_rt):
+            return [Control("check box", name, (100, 100 + 100 * k, 20, 20), value) for k, (name, value) in enumerate(on.items())]
+
+        with patch.object(FastCuRuntime, "visible_controls", _controls):
+            return self._run_goal(lambda _image: next(clicks), _program, first=_screen(), goal=goal, **kwargs)
+
+    def test_goal_hits_the_real_control_and_knows_its_state(self):
+        on = {"Wi-Fi": False, "Bluetooth": True}
+        clicks = iter([{"op": "click", "x": 162, "y": 275}, {"op": "stuck"}])  # 10 pixels beside the switch
+        _, steps, prompts, _ = self._run_goal_with_switches(clicks, on)
+        self.assertEqual((steps[0]["x"], steps[0]["y"]), (110, 110))
+        self.assertIn('Switches now: On: "Bluetooth". Off: "Wi-Fi".', prompts[0])
+        self.assertIn('"Wi-Fi" is now on', prompts[1])
+
+    def test_goal_does_not_turn_a_switch_back(self):
+        on = {"Wi-Fi": False, "Bluetooth": True}
+        click = {"op": "click", "x": 137, "y": 275}
+        res, steps, prompts, _ = self._run_goal_with_switches(iter([click] * 5), on)
+        self.assertEqual((res["status"], len(steps), on["Wi-Fi"]), ("stuck", 1, True))
+        self.assertIn("one more click would change it back", prompts[2])
+
+    def test_a_click_goes_to_a_close_control_only_if_it_is_clear_which(self):
+        from fast_cu.controls import Control, at
+
+        a, b = Control("button", "A", (100, 100, 50, 20)), Control("button", "B", (100, 126, 50, 20))
+        row = Control("list item", "Row", (0, 90, 400, 40))
+        self.assertEqual(at([a, b], 120, 92), a)
+        self.assertIsNone(at([a, b], 120, 123))  # between the two
+        self.assertIsNone(at([a, b], 120, 70))
+        self.assertEqual(at([row, a], 110, 110), a)
+
     def test_goal_understands_a_number_as_a_name(self):
         from fast_cu.agent_loop import parse_agent_action
 

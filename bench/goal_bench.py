@@ -41,6 +41,16 @@ class Screen:
         return self.last
 
 
+# What a browser tells accessibility tools about a page, in short.
+_CONTROLS_JS = """() => [...document.querySelectorAll('button,input,select,textarea,a,[onclick]')].map(e => {
+  const r = e.getBoundingClientRect(), t = e.type || '', tag = e.tagName;
+  const role = t == 'checkbox' ? 'check box' : t == 'radio' ? 'radio button' : tag == 'SELECT' ? 'combo box' : tag == 'A' ? 'link'
+    : tag == 'INPUT' || tag == 'TEXTAREA' ? 'entry' : 'push button';
+  const name = e.closest('label')?.innerText || e.placeholder || (tag == 'SELECT' ? '' : e.innerText) || '';
+  return {role, name: name.trim(), on: t == 'checkbox' || t == 'radio' ? e.checked : null, box: [r.x, r.y, r.width, r.height].map(Math.round)};
+}).filter(c => c.box[2] > 0 && c.box[3] > 0 && c.box[1] >= 0 && c.box[1] + c.box[3] <= innerHeight)"""
+
+
 def execute(page: Any, screen: Screen, step: dict[str, Any]) -> dict[str, Any]:
     from fast_cu.grounding import find_text_in_image
 
@@ -78,6 +88,7 @@ def main() -> None:
     ap.add_argument("--group", choices=("known", "new", "unseen"), help="only these tasks (default: all)")
     ap.add_argument("--only", help="task names, separated by commas")
     ap.add_argument("--max-side", type=int, help="longest side of the picture the model gets (default: that of cu_goal)")
+    ap.add_argument("--controls", action="store_true", help="tell cu_goal the real controls, like a program with accessibility switched on")
     ap.add_argument("--repo", default=str(HERE.parent), help="fast-cu checkout to test, to compare versions")
     ap.add_argument("--out", help="write all results as JSON to this file")
     args = ap.parse_args()
@@ -103,6 +114,12 @@ def main() -> None:
             rt = MagicMock(epoch=None, capture=screen, user_wants_stop=lambda: False)
             rt.safety.check.return_value = None
             rt.execute_step = lambda step, page=page, screen=screen: execute(page, screen, step)
+            if args.controls:
+                from fast_cu.controls import Control
+
+                rt.visible_controls = lambda page=page: [Control(c["role"], c["name"], tuple(c["box"]), c["on"]) for c in page.evaluate(_CONTROLS_JS)]
+            else:
+                rt.visible_controls = lambda: []
             calls: list[float] = []
 
             def chat(*a: Any, calls: list[float] = calls, **k: Any) -> tuple[dict, float]:

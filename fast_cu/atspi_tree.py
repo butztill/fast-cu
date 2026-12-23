@@ -301,8 +301,13 @@ class AtSpiCache:
         interactive_only: bool = True,
         max_nodes: int = 400,
         max_depth: int = 20,
+        pid: int = 0,
+        max_s: float = 0.0,
     ) -> list[TreeNode]:
-        """Traverse AT-SPI2 tree (scoped to app_filter if given) and update cache."""
+        """Traverse AT-SPI2 tree (scoped to app_filter if given) and update cache.
+
+        `pid` also finds a program that calls itself something else than its window does. After `max_s` seconds the rest is left out.
+        """
         Atspi = self._ensure_atspi()
         if Atspi is None:
             return []
@@ -313,6 +318,8 @@ class AtSpiCache:
 
         nodes: list[TreeNode] = []
         filt = app_filter.casefold().strip() if app_filter else ""
+        wanted_pid = pid
+        until = time.monotonic() + max_s if max_s else float("inf")
 
         def _bounds(obj, role: str, states: list[str], pid: int, toolkit: str, title: str) -> Optional[tuple[int, int, int, int]]:
             """On Wayland a program does not know where its window is, so SCREEN coordinates are wrong for every window
@@ -328,7 +335,7 @@ class AtSpiCache:
             return self._place(pid, title, (int(ext.x), int(ext.y), int(ext.width), int(ext.height)))
 
         def _visit(obj, path: str, depth: int, pid: int, toolkit: str, title: str = "") -> None:
-            if obj is None or len(nodes) >= max_nodes or depth > max_depth:
+            if obj is None or len(nodes) >= max_nodes or depth > max_depth or time.monotonic() > until:
                 return
             try:
                 role = (obj.get_role_name() or "").strip().lower()
@@ -424,9 +431,10 @@ class AtSpiCache:
                 app_name = (app.get_name() or "").strip()
             except Exception:
                 continue
-            if filt and filt not in app_name.casefold():
+            owner = _toolkit(app)
+            if filt and filt not in app_name.casefold() and not (wanted_pid and owner[0] == wanted_pid):
                 continue
-            _visit(app, f"{idx}", 0, *_toolkit(app))
+            _visit(app, f"{idx}", 0, *owner)
 
         self._last_nodes = nodes
         self._last_by_index = {n.index: n for n in nodes}
