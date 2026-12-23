@@ -33,7 +33,7 @@ _POINT = {"x", "y", "rx", "ry", "start_x", "start_y", "anchor", "mark", "element
 _NOT_KEPT = {"require_window", "unguarded_reason", "observe_after", "tree_after", "wait_settled", "effect", "detect_dialog", "epoch", "wx", "wy"}
 _READ_HALF = 12
 _KEEPS_FOCUS = {"ctrl+a", "ctrl+v", "home", "end", "ctrl+home", "ctrl+end", "backspace", "delete", "left", "right"}
-_SCROLL_BAR = 24  # pixels; it may fade out while text is typed
+_SCROLL_BAR = 24  # pixels; it fades in and out by itself
 _ONE_LINE = 48  # pixels; a change this high after typing is the field, a higher one something that opened
 _BRANCHES = ("then", "else", "do", "steps")
 _PLAIN_KEY = re.compile(r"(?:shift\+)?(?:\w|kp\d)$")
@@ -252,7 +252,7 @@ def window_of(image: np.ndarray, rect: dict) -> np.ndarray:
 def changed_pixels(before: np.ndarray, after: np.ndarray, rect: dict, tips: Iterable[Optional[tuple[int, int]]] = (), clicked: Optional[tuple[int, int]] = None) -> int:
     """How much did the program react? Every pixel counts, because the thin frame of a selected field is all that changes in a
     large window. `tips`: where the pointer was and is; it does not count,
-    and neither does the button at `clicked`, which lights up."""
+    and neither do a scroll bar and the button at `clicked`, which lights up."""
     if before is after:
         return 0
     if before.shape != after.shape:
@@ -269,7 +269,11 @@ def changed_pixels(before: np.ndarray, after: np.ndarray, rect: dict, tips: Iter
         x, y = clicked[0] - max(0, rect["x"]), clicked[1] - max(0, rect["y"])
         w, h = _BUTTON
         changed[max(0, y - h // 2):max(0, y + h // 2), max(0, x - w // 2):max(0, x + w // 2)] = False
-    return int(np.count_nonzero(changed))
+    if not changed.any():
+        return 0
+    count, _, boxes, _ = cv2.connectedComponentsWithStats(changed.astype(np.uint8))
+    # a scroll bar comes and goes by itself: narrow and tall
+    return sum(int(area) for _, _, w, h, area in boxes[1:count] if w > _SCROLL_BAR or h <= _ONE_LINE)
 
 
 def _typed_places(before: np.ndarray, after: np.ndarray) -> list[landmark.Box]:

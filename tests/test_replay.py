@@ -323,6 +323,8 @@ class TestTheRightField(_ReplayTest):
         self.assertLess(changed_pixels(before, moved, rect, tips), CHANGED // 2)
         moved[309:327, 330] = 0  # the text cursor blinks
         self.assertLess(changed_pixels(before, moved, rect, tips), CHANGED // 2)
+        moved[200:460, 1510:1527] = 200  # a scroll bar fades in
+        self.assertLess(changed_pixels(before, moved, rect, tips), CHANGED // 2)
         moved[301, 321:620] = moved[333, 321:620] = (30, 110, 220)
         self.assertGreater(changed_pixels(before, moved, rect, tips), CHANGED)
 
