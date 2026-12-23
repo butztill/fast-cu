@@ -102,6 +102,16 @@ class TestFindingText(_StepTest):
         self.assertTrue(640 < self.clicks[-1][0] < 800, self.clicks)
         self.assertNotIn(None, seen)
 
+    def test_second_reading_is_limited_to_where_it_can_find_something(self):
+        page = _screen(*(("plain words in a paragraph", 50, y) for y in range(50, 800, 30)))
+        self.assertIsNone(grounding._areas_for_tophat(page))
+        page[400:436, 900:1020] = (33, 120, 220)
+        areas = grounding._areas_for_tophat(page)
+        self.assertTrue((areas[:, :800] == 255).all())
+        self.assertTrue((areas[404:432, 904:1016] == (33, 120, 220)).all())
+        dark = 255 - page
+        self.assertIs(grounding._areas_for_tophat(dark), dark)
+
     @unittest.skipUnless(Path(_FONT).exists(), "needs DejaVu Sans")
     def test_light_menu_on_a_dark_screen(self):
         font = ImageFont.truetype(_FONT, 13)
