@@ -2794,6 +2794,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         try:
             pf, sf = tmp_dir / "PAUSE", tmp_dir / "STATUS"
             g = SafetyGuard(pause_file=pf, status_file=sf)
+            g.agent_pid = 12345
             g.write_status("cu_batch", busy=False)
 
             ev_list = [types.SimpleNamespace(type=2, code=0, value=500)]
@@ -2837,10 +2838,12 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             # a key press counts too, but not while another server is the one acting
             fake_dev.capabilities.return_value = {1: [30]}
             fake_dev.read.return_value = [types.SimpleNamespace(type=1, code=30, value=1)]
-            for acting, signals in ((999, 0), (12345, 1)):
+            other = SafetyGuard(pause_file=pf, status_file=sf)
+            other.agent_pid = 999
+            for mine, others, signals in ((False, True, 0), (True, False, 1), (True, True, 1)):
                 g._side_file("user-active").unlink(missing_ok=True)
-                g.agent_pid = acting
-                g.write_status("cu_batch", busy=True)
+                g.write_status("cu_batch", busy=mine)
+                other.write_status("cu_observe", busy=others)  # overwrites the shared status
                 alive_seq = iter([True, False])
                 with patch.dict("sys.modules", {"evdev": fake_evdev}), \
                      patch.object(safety_watchdog.selectors, "DefaultSelector", _FakeSel), \

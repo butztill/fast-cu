@@ -104,8 +104,7 @@ def run_watchdog(
                 accum = 0.0
             if now - last_check_ts >= 0.02:
                 last_check_ts = now
-                status = guard.read_status()
-                busy = not guard.is_paused() and bool(status.get("busy")) and status.get("pid") in (None, parent_pid)
+                busy = not guard.is_paused() and guard.acting(parent_pid)
                 waiting = not busy and guard.user_active()
             for key, _mask in events:
                 dev_path, dev = key.data

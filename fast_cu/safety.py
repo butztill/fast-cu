@@ -59,8 +59,15 @@ class SafetyGuard:
             )
             tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self._status_file)
+            if self.agent_pid:  # the status is shared, so another server may overwrite it while this one acts
+                mine = self._side_file(f"busy-{self.agent_pid}")
+                mine.touch() if busy else mine.unlink(missing_ok=True)
         except Exception:
             pass
+
+    def acting(self, pid: int) -> bool:
+        """Is this server sending input right now?"""
+        return self._side_file(f"busy-{pid}").exists()
 
     def read_status(self) -> dict:
         if not self._status_file.exists():
