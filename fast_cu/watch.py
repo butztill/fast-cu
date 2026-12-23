@@ -284,7 +284,8 @@ class Watchers:
             busy, rt._busy = rt._busy, True  # so moving the physical mouse still takes over
             rt.safety.write_status("watch", name, busy=True)
             try:
-                res = rt.handle_tool("cu_batch", {"steps": w["then"], "require_window": w["window"], "wait_settled": False})[0]
+                with rt.recorder:  # a reaction, not part of the task at hand
+                    res = rt.handle_tool("cu_batch", {"steps": w["then"], "require_window": w["window"], "wait_settled": False})[0]
             finally:
                 rt._busy = busy
                 rt.safety.write_status("watch", name, busy=busy)

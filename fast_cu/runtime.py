@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from . import __version__, deps, grounding, kwin_bridge
+from . import __version__, deps, grounding, kwin_bridge, look
 from .atspi_tree import AtSpiCache
 from .batch_helpers import window_hit
 from .capture import PipeWireFrameCache
@@ -22,9 +22,11 @@ from .fast_start import EpochController, PrefetchManager
 from .icons import IconStore
 from .input_ctrl import UInputController
 from .policy import MODIFIERS, Denied, Policy, is_browser, is_enter, key_names
+from .recorder import Recorder, read
 from .runtime_batch import BatchMixin
 from .runtime_click import ClickMixin
 from .runtime_observe import ObserveMixin
+from .runtime_replay import ReplayMixin
 from .runtime_steps import StepMixin
 from .runtime_text import TextMixin
 from .runtime_tools import ToolMixin
@@ -38,11 +40,12 @@ _SEARCH_LABEL = r"\W*(?:\w\s)?(?:search|such(?:e|en|begriff)|durchsuchen)\b"
 _FOCUS_SEARCH = [key_names(c) for c in ("ctrl+l", "alt+d", "ctrl+t", "ctrl+k", "ctrl+f")]
 _EDIT_KEYS = [key_names(c) for c in ("ctrl+a", "ctrl+v", "backspace", "delete", "home", "end")]
 _SEARCH_FIELD_TTL_S = 30.0
-_READ_W, _READ_H = 180, 36  # around the pointer, to recognise the button under it
+_LOWER = 14  # pixels; the tip is then below a line of text and still inside its button
+_READ_W, _READ_H = look.SIZE  # around the pointer, to recognise the button under it
 _USER_WAIT_S = 20.0  # then the call returns, because MCP clients give up on calls that take too long
 
 
-class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, BatchMixin):
+class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, BatchMixin, ReplayMixin):
     """Shared runtime state across MCP tool calls."""
 
     def __init__(self) -> None:
@@ -60,10 +63,12 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         self.policy = Policy.load()
         self.uinput.gate = self._gate
         self._approved = False
+        self._under_pointer: Optional[tuple[int, int, np.ndarray, tuple[int, int]]] = None  # where the pointer went, and how it looked there before
         self._search_field: Optional[tuple[str, float]] = None  # browser app_id, when its address/search field got focus
         self.call_lock = threading.Lock()  # one source of input at a time: a tool call or a watcher
         self.watchers = Watchers(self, lambda: deps.active_window_kwin())
         self.skills = SkillStore()
+        self.recorder = Recorder(self)
         self.icons = IconStore()
         self.ui_map = UiMapStore()
         self.safety = SafetyGuard()
@@ -192,13 +197,86 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         cached = self.capture.get_latest()
         if cached is None or not (0 <= x < cached.image.shape[1] and 0 <= y < cached.image.shape[0]):
             return ""
-        return str(grounding.ocr_read_text(cached.image, roi=[x - _READ_W // 2, y - _READ_H // 2, _READ_W, _READ_H]).get("text", ""))
+        text = str(grounding.ocr_read_text(cached.image, roi=[x - _READ_W // 2, y - _READ_H // 2, _READ_W, _READ_H]).get("text", ""))
+        return text if text.strip() else grounding.read_label(*look.cut(cached.image, x, y))[2]
+
+    def _remember_place(self, kind: str, x: Optional[int], y: Optional[int], dx: int, dy: int) -> None:
+        """Keep how a place looks before the pointer covers what is written there."""
+        cached, tip = self.capture.get_latest(), self.pointer_at()
+        if kind == "move" and x is None and tip is not None:
+            x, y = tip[0] + int(dx), tip[1] + int(dy)
+        if kind not in ("move", "click") or x is None or y is None or cached is None:
+            return
+        x, y = int(x), int(y)
+        if self.pointer_near(x, y) is not None or self._still_remembered(x, y):
+            return
+        try:
+            picture, at = look.cut(cached.image, x, y)
+        except Exception:  # only an extra look; the action is judged by the picture of the moment anyway
+            return
+        if picture is not None:
+            self._under_pointer = (x, y, picture, at)
+
+    def _still_remembered(self, x: int, y: int) -> bool:
+        """Is this about the remembered place, and does it look as before, apart from the pointer?"""
+        cached = self.capture.get_latest()
+        if self._under_pointer is None or cached is None:
+            return False
+        px, py, picture, at = self._under_pointer
+        if abs(px - x) > _READ_W // 4 or abs(py - y) > _READ_H // 2:
+            return False
+        return look.is_there(cached.image, picture, at, px, py, (None, self.pointer_near(px, py))) or look.alike(cached.image, picture, at, px, py, 0.7)
+
+    def _read_under_pointer(self, x: int, y: int) -> str:
+        """The text that the pointer hides at (x, y), from the picture before it came."""
+        _, _, picture, at = self._under_pointer
+        return f"{read(picture)}\n{grounding.read_label(picture, at)[2]}"
+
+    def _read_uncovered(self, x: int, y: int) -> str:
+        """Nobody saw what the pointer hides, for example because the user put it there. Lower it a little, which leaves
+        it on the same button or menu entry, read, and put it back."""
+        tip, cached = self.pointer_at(), self.capture.get_latest()
+        if tip is None or cached is None or self.uinput._held_rel_btns or self.pointer_near(x, y) is None or tip[1] >= y + _LOWER:
+            return ""
+        down = min(y + _LOWER, cached.image.shape[0] - 1)
+        with self.recorder.unnoticed():
+            self.uinput.move_to(tip[0], down)
+            try:
+                deadline = time.monotonic() + 0.25
+                while (now := self.capture.get_latest()) is cached and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                time.sleep(0.05)  # the button may light up
+                now = self.capture.get_latest() or now
+                picture, at = look.cut(now.image, x, y)
+                text = f"{self._read_at(x, y)}\n{grounding.read_label(picture, at)[2]}"
+                self._under_pointer = (x, y, picture, at)
+            finally:
+                self.uinput.move_to(*tip)
+        return text
+
+    def pointer_at(self) -> Optional[tuple[int, int]]:
+        """The pointer's tip in the picture of the screen."""
+        spot = self.uinput.cursor()
+        if spot is None:
+            return None
+        x, y = self.uinput.to_capture(*spot)
+        return int(x), int(y)
+
+    def pointer_near(self, x: int, y: int, size: tuple[int, int] = look.SIZE) -> Optional[tuple[int, int]]:
+        """The pointer's tip, counted from (x, y), if it is in the picture that `look.cut` takes there."""
+        tip = self.pointer_at()
+        if tip is None:
+            return None
+        dx, dy = tip[0] - x, tip[1] - y
+        w, h = size
+        return (dx, dy) if -w // 2 - look.POINTER < dx < w // 2 + 6 and -h // 2 - look.POINTER < dy < h // 2 + 6 else None
 
     def _gate(self, kind: str, *args: Any, **target: Any) -> None:
         """Every input passes here; raises Denied."""
         self._check_input(kind, *args, **target)
         if kind == "key" or self.uinput._held_ui_keys:
             self.safety.mark_agent_key()
+        self.recorder.on_input(kind, *args, **target)
 
     def _check_input(self, kind: str, x: Optional[int] = None, y: Optional[int] = None, dx: int = 0, dy: int = 0, combo: str = "",
                      button: str = "left", label: str = "", node: Any = None, nested: bool = False) -> None:
@@ -227,6 +305,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
                 self._refuse_other_window(landed, win)
                 win = landed or win
         app, desktop = str(win.get("app_id") or ""), str(win.get("desktop") or "")
+        self._remember_place(kind, x, y, dx, dy)
         if nested or self._approved or not self.policy.asks(app, desktop):
             return
         risk = None
@@ -237,15 +316,30 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         elif button == "left" and (kind == "click" or kind == "drag" and abs(dx) <= _READ_W // 2 and abs(dy) <= _READ_H // 2):
             # a drag this short may start and end on the same button, which is a click
             if not label and spot is not None:
-                label = self._read_at(*(int(v) for v in ((x, y) if x is not None and y is not None else self.uinput.to_capture(*spot))))
-            risk = self.policy.text_risk(label)
+                place = tuple(int(v) for v in ((x, y) if x is not None and y is not None else self.uinput.to_capture(*spot)))
+                label = self._read_at(*place)
+                risk = self.policy.text_risk(label)
+                if not risk and self._still_remembered(*place):
+                    risk = self.policy.text_risk(self._read_under_pointer(*place))
+                elif not risk:
+                    risk = self.policy.text_risk(self._read_uncovered(*place))
+            else:
+                risk = self.policy.text_risk(label)
         if kind == "click":
             is_search = button == "left" and is_browser(app) and re.match(_SEARCH_LABEL, label, re.IGNORECASE)
             self._search_field = (app, time.monotonic()) if is_search else None
         if risk:
+            if spot is None:
+                self._confirm(risk, app)
+                return
+            at = tuple(int(v) for v in ((x, y) if x is not None and y is not None else self.uinput.to_capture(*spot)))
+            asked_about = self._picture_of(*at)
             self._confirm(risk, app)
-            if spot is not None:
-                self._still_there(spot, dx, dy, app)
+            self._still_there(spot, dx, dy, app)
+            self._still_looks(at, asked_about)
+            if x is None and (tip := self.pointer_at()) is not None and max(abs(tip[0] - at[0]), abs(tip[1] - at[1])) > 2:
+                with self.recorder.unnoticed():  # the user's hand took it to the question
+                    self.uinput.move_to(*at)
 
     def _refuse_at(self, spot: tuple[float, float], dx: int = 0, dy: int = 0) -> Optional[dict]:
         """Refuse a pointer action that starts, or drops something, where the agent may not go. Returns the window at the start, if known."""
@@ -274,6 +368,28 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         while (now := self._refuse_at(spot, dx, dy)) is not None and str(now.get("app_id") or "") != app:
             if time.monotonic() > deadline:
                 raise Denied(f"another window lies there now ({now.get('app_id')}); nothing was sent")
+            time.sleep(0.02)
+
+    def _picture_of(self, x: int, y: int) -> Optional[tuple[np.ndarray, tuple[int, int], Optional[tuple[int, int]]]]:
+        """(picture, where the point lies in it, the pointer's tip counted from the point)"""
+        cached = self.capture.get_latest()
+        if cached is None:
+            return None
+        picture, at = look.cut(cached.image, x, y)
+        return None if picture is None else (picture, at, self.pointer_near(x, y))
+
+    def _still_looks(self, place: tuple[int, int], asked_about: Optional[tuple]) -> None:
+        """A question takes the focus, which closes an open menu; the click would hit what lies behind it."""
+        if asked_about is None:
+            return
+        picture, at, tip = asked_about
+        deadline = time.monotonic() + 1.0
+        while (cached := self.capture.get_latest()) is not None:
+            if look.is_there(cached.image, picture, at, *place, (tip, self.pointer_near(*place))) or look.alike(cached.image, picture, at, *place, 0.7):
+                return
+            if time.monotonic() > deadline:
+                raise Denied("the user said yes, but the place looks different now (a menu closes when the question opens); nothing was sent. "
+                             "Do not repeat it the same way: use a button or a key for it, or ask the user to do this step")
             time.sleep(0.02)
 
     def _track_focus_key(self, combo: str, app: str) -> None:

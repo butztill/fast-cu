@@ -15,8 +15,9 @@ Fast, token-efficient, universal live computer-use MCP server for **KDE Plasma 6
 - **Your policy, not the agent's** (`fast_cu/policy.py`, since 1.6.0): limits in `~/.config/fast-cu/policy.toml` that no tool argument can switch off, and a confirmation dialog for risky input. See [Policy and confirmation](#policy-and-confirmation).
 - **Waiting and watching** (`fast_cu/watch.py`): conditions without a `roi` are read in the target window only (measured on a 3968x1152 desktop: about 50 ms per OCR check instead of 2.6 s). `changed` compares pixels, so without a `roi`/`wroi` a title bar that changes colour when you activate the window counts as a change. The `wait_any` batch step returns on the first of several conditions; `cu_watch` registers "when this appears in that window, run these steps", checked locally without the model. Watchers run only between tool calls and report as `watch_events` on the next tool result. One without steps only reports: it also watches while you work in another window, as long as the watched part is visible (nothing covers it, not minimized, on the current desktop; `state` says why it is not watching). One with steps acts only while its window is active. They end after `ttl_s` (`0` = until removed) or `max_fires` (`0` = no limit, report-only), and you can end them all with the button in the overlay or `./fast-cu-toggle stop-rules`. An agent that should react itself calls `cu_watch` with `action: "wait"`: the call returns as soon as a watcher reports, or after `timeout_s` (default 25, max 300; keep it below your client's tool timeout), and is then repeated. This is a plain tool call, so it works in any MCP client; other calls queue while it waits, except `cu_cancel` and `cu_pause`.
 - **Immediate-start orchestration (`v1.5.0`)** (`fast_cu/fast_start.py`, `fast_cu/skills.py`): Monotone `epoch` IDs with instant `cu_cancel` abort across `cu_batch`, `cu_goal`, `cu_plan`, `repeat_until`, and `servo_*` loops (also triggered on `SIGUSR1` physical-mouse takeover and `cu_resume`); strictly read-only speculative `cu_prefetch` validated by `epoch` + `app_id` + `win_rect` + `frame_sig` content hash (`15 s` TTL); two-speed `cu_start` (local hot-path skill triggers + `highlight`); and an opt-in `optimistic` guard (see below).
+- **Save and replay** (`fast_cu/recorder.py`, `fast_cu/runtime_replay.py`, `fast_cu/look.py`, `fast_cu/landmark.py`): `cu_skill_save` with only a name keeps the task that was just done, `cu_skill_run` repeats it locally, with a look at the screen before each click. See [Save and replay a task](#save-and-replay-a-task).
 - **`optimistic` guard** (`optimistic: true` in `cu_batch`, on by default in `cu_start`): allows read-only ops, `highlight`, `scroll`, `servo_scroll_to`, `move`, `focus_window` and navigation keys, after expanding `repeat` templates. Everything else is blocked, including every click, because the guard cannot verify what is under the pointer. It is not a sandbox: `cu_batch` runs without it unless requested, the agent can set `optimistic: false`, `scroll` can change a slider or combo box, and `esc` can discard a dialog.
-- **Token-lean MCP server** (`fast_cu/rpc.py`, `fast_cu/runtime_batch.py`, `fast_cu/schema.py`): Filters `27` internal tools down to `16` visible tools (`14.1 KiB` JSON) and omits successful `sleep_ms` / `wait_for_dirty` / `wait_settled` / `wait_for_text` entries from non-verbose `cu_batch` responses.
+- **Token-lean MCP server** (`fast_cu/rpc.py`, `fast_cu/runtime_batch.py`, `fast_cu/schema.py`): Filters `27` internal tools down to `16` visible tools (`15.9 KiB` JSON) and omits successful `sleep_ms` / `wait_for_dirty` / `wait_settled` / `wait_for_text` entries from non-verbose `cu_batch` responses.
 
 ## Requirements
 
@@ -120,6 +121,24 @@ A `zenity` dialog with "Deny" preselected appears for: Enter (or typing that sub
 Reading the text under the pointer takes up to about 80 ms where the picture changes with every click, as in games; "Frei" skips it.
 
 Limits: icon-only buttons are not recognised, nor are risky buttons scrolled out of view, Space on a focused button, or Enter in other apps outside `confirm_apps`. This governs fast-cu only: an agent that also has a shell can edit the file or send input by other means.
+
+## Save and replay a task
+
+When a task is done, the agent calls `cu_skill_save` with a name. fast-cu remembered the steps, so nothing has to be written down:
+
+```json
+{"name": "new contact", "params": {"city": "Berlin"}, "check": {"text": "Contact saved"}}
+```
+
+`cu_skill_run` with `{"name": "new contact", "params": {"city": "Paris"}}` then repeats it without asking a model.
+
+- **It looks before it clicks.** The place has to look as recorded, including what is written there. fast-cu waits up to 6 seconds for it and finds it again if the window or the button moved. If two places look alike, or something else is written there, it sends nothing and reports the step. The agent repairs that step, continues with `from_step`, and saves under the same name again.
+- **It checks whether the click did something**, by how much of the window changed. That is a guess, so give `check` a text that only the finished task shows; saving without it warns about the last step.
+- **It knows which field it is.** Empty fields, checkboxes and buttons that appear several times look the same, so the text next to them decides: the label, or the row they are in. If that text moved, fast-cu follows it; if it is gone, it stops.
+- **What it cannot check:** where the keyboard is. Text typed without a click first, for example after Tab, is only sent if the text next to that field is where it was. If fast-cu could not see which field it went to, saving warns about it and a replay stops there. Keys go to the window they were recorded in, after the previous step had an effect; `move`, `scroll`, `stroke` and the positions in `set_fields` with a `label` are not compared with a picture. Games and other pictures that never look the same twice cannot be replayed.
+- **Passwords are not stored.** Typed text is kept only if fast-cu could read it on the screen afterwards. Everything else becomes a parameter that each run has to supply. A password that the program shows in plain text counts as readable, and so do clicks on an on-screen keypad.
+- **Your limits apply every time**: permissions per app, questions before risky actions, pause and cancel. An earlier "yes" is not remembered. A question closes an open menu, so a risky entry in a menu is not clicked even after a yes; use a button or a key for it.
+- **Where it is kept:** the recording is in memory only and starts over after a save, a `cu_start` or 15 minutes without a step. Saved tasks are in `~/.local/share/fast-cu/skills/`, readable only by you. They contain small pictures and nearby texts of the places that were clicked, and expire after 30 days without use unless saved with `keep`.
 
 ## Environment Variables
 
