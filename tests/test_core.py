@@ -2538,7 +2538,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         # Ensure lazy full-frame conversion was NOT triggered
         self.assertIsNone(fr._image)
 
-    def _run_goal(self, model, on_step=None, review="", reviews=None, screen=(100, 120), goal_reached=None, **kwargs):
+    def _run_goal(self, model, on_step=None, review="", reviews=None, screen=(100, 120), goal_reached=None, first=None, **kwargs):
         """Run cu_goal on a black screen. model(image) gives the next action, on_step(rt, step) plays the program.
 
         `review` is the model's reply whenever it checks its work; those questions are collected in `reviews`.
@@ -2550,7 +2550,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         from fast_cu.agent_loop import run_local_goal
 
         rt = FastCuRuntime()
-        rt.capture.inject_frame(np.zeros((*screen, 3), dtype=np.uint8))
+        rt.capture.inject_frame(np.zeros((*screen, 3), dtype=np.uint8) if first is None else first)
         steps: list[dict] = []
         prompts: list[str] = []
         reviews = [] if reviews is None else reviews
@@ -2654,6 +2654,39 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         self.assertEqual((res["status"], res["verified"], steps), ("done", True, []))
         res, steps, _, _ = self._run_goal(lambda _image: {"op": "done"}, goal_reached=lambda _image: False)
         self.assertEqual((res["ok"], steps), (False, []))
+
+    def test_goal_notices_that_it_is_done_when_nothing_works_any_more(self):
+        def _open(rt, _step):
+            rt.capture.inject_frame(np.full((100, 120, 3), 255, dtype=np.uint8))
+
+        click = {"op": "click", "x": 500, "y": 500}
+        res, steps, _, _ = self._run_goal(lambda _image: click, _open, goal_reached=lambda image: image.mean() > 100)
+        self.assertEqual((res["status"], res.get("verified")), ("done", True), res)
+        self.assertLessEqual(len(steps), 4)
+        # Without any effect so far, nothing can be done unnoticed.
+        res, _, _, _ = self._run_goal(lambda _image: click, goal_reached=lambda _image: True)
+        self.assertEqual(res["status"], "stuck")
+
+    def test_goal_tells_the_model_what_it_clicked_and_which_text_appeared(self):
+        from fast_cu.grounding import tesseract_available
+
+        if not tesseract_available():
+            self.skipTest("tesseract is not installed")
+
+        def _picture(cart):
+            img = np.full((400, 800, 3), 255, dtype=np.uint8)
+            for text, at in (("Add", (200, 100)), (cart, (60, 300))):
+                cv2.putText(img, text, at, cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+            return img
+
+        actions = iter([{"op": "click", "x": 275, "y": 230}, {"op": "stuck"}])
+        _, _, prompts, _ = self._run_goal(
+            lambda _image: next(actions),
+            lambda rt, _step: rt.capture.inject_frame(_picture("Cart: Lamp")) and None,
+            first=_picture("Cart: empty"),
+        )
+        self.assertIn("click 275 230 (Add)", prompts[1])
+        self.assertIn("new on the screen: Cart: Lamp", prompts[1])
 
     def test_goal_sees_a_small_change(self):
         def _tick(rt, _step):

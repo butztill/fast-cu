@@ -38,6 +38,7 @@ _WAIT_S = 2.0  # one "wait" ends at the first change, or after this
 _WAIT_MIN_S = 0.3  # a spinner or blinking cursor must not use up all steps within a second
 _MAX_IDLE_WAITS = 3
 _CHANGED_PIXELS = 40  # a ticked box is about 100 pixels, a blinking text cursor up to 40
+_UNNOTICED = "nothing is left to do, found by checking the screen"
 _MAX_REVIEWS = 3  # looks back when the model is stuck or goes in circles; a rejected "done" has its own limit
 _MAX_READ_AREA = 0.4  # part of the picture that is read after a change; a whole new page takes too long and is seen anyway
 _LINE_PAD = 250
@@ -362,6 +363,7 @@ def run_local_goal(
     reviews = 0
     done_before: list[tuple[tuple, np.ndarray]] = []  # recent actions that changed the screen, with the picture before
     checked: Optional[tuple[np.ndarray, bool]] = None  # last picture checked against the goal, and the answer
+    unnoticed: Optional[tuple[np.ndarray, bool]] = None  # the same for _done_unnoticed
     ocr_mode = os.environ.get("FAST_CU_GOAL_OCR", "").strip()
     need_words = False  # a click_text missed: show the model which words are readable
     previous: Optional[np.ndarray] = None  # picture of the last decision
@@ -409,24 +411,43 @@ def run_local_goal(
         msg = data["choices"][0]["message"]
         return str(msg.get("content") or msg.get("reasoning_content") or "").strip(), ms
 
+    def _yes(question: str, jpeg_b64: str) -> bool:
+        """Anything but a clear yes is a no."""
+        try:
+            answer, _ms = _ask(question, jpeg_b64, 8, min(timeout_s, 10.0))
+        except Exception:
+            return False
+        answer = answer.lower()
+        return re.search(r"\b(yes|ja|true)\b", answer) is not None and re.search(r"\b(no|nein|false)\b", answer) is None
+
+    def _done_unnoticed(picture: np.ndarray, jpeg_b64: str) -> bool:
+        """Small models often go on after the goal is reached. Asked when nothing works any more, once per picture.
+
+        Nobody claimed to be done here, so the question names what is easily forgotten, and the actions help to answer it.
+        """
+        nonlocal unnoticed
+        if not verify_done or not done_before or _stopped():
+            return False
+        if unnoticed is None or _differs(unnoticed[0], picture):
+            done_so_far = "\n".join(f"- {h}" for h in history[-8:])
+            question = (
+                f"Do not act now. Goal: {goal_text}\nActions so far:\n{done_so_far}\n"
+                "Be strictly honest. If the goal is completely reached, reply YES. If any action is still missing, "
+                "for example a button that must be pressed, reply NO. Reply ONLY YES or NO:"
+            )
+            unnoticed = (picture, _yes(question, jpeg_b64))
+        return unnoticed[1]
+
     def _goal_reached(picture: np.ndarray, jpeg_b64: str) -> bool:
         """Strict yes/no question about the goal; anything unclear is a no. Asked once per picture."""
         nonlocal checked
         if checked is None or _differs(checked[0], picture):
-            try:
-                answer, _ms = _ask(
-                    "Do not act now. Be strictly honest and judge ONLY from pixels visible in this screenshot. "
-                    f"Is this goal genuinely and visibly completed? Goal: {goal_text}\n"
-                    "Reply ONLY YES or NO:",
-                    jpeg_b64,
-                    8,
-                    min(timeout_s, 10.0),
-                )
-            except Exception:
-                return False
-            answer = answer.lower()
-            yes = re.search(r"\b(yes|ja|true)\b", answer) is not None and re.search(r"\b(no|nein|false)\b", answer) is None
-            checked = (picture, yes)
+            question = (
+                "Do not act now. Be strictly honest and judge ONLY from pixels visible in this screenshot. "
+                f"Is this goal genuinely and visibly completed? Goal: {goal_text}\n"
+                "Reply ONLY YES or NO:"
+            )
+            checked = (picture, _yes(question, jpeg_b64))
         return checked[1]
 
     def _finished(step: int, reason: str, ms: float) -> dict[str, Any]:
@@ -541,6 +562,8 @@ def run_local_goal(
                         f"No visible effect of {acted_name} yet, only {since_s:.1f} s later. The program may still be reacting: "
                         'reply wait to look again. Do not repeat the action yet.'
                     )
+                elif time.monotonic() >= react_until and _done_unnoticed(work, enc["data_base64"]):
+                    return _finished(i, _UNNOTICED, 0.0)
                 elif not extra_warning and history and "FAILED" in history[-1]:
                     extra_warning = f"{history[-1]}. Do NOT repeat it — choose a different command, for example click with coordinates."
                 elif not extra_warning and acted_name.startswith("type "):
@@ -616,6 +639,8 @@ def run_local_goal(
                     advice = _look_back(i, "you said done, but a check of the screen says the goal is not completed", enc["data_base64"])
                     continue
                 return _finished(i, str(action.get("reason", "")), vlm_ms)
+            if op == "stuck" and _done_unnoticed(work, enc["data_base64"]):
+                return _finished(i, _UNNOTICED, vlm_ms)
             if op == "stuck" and reviews < _MAX_REVIEWS:
                 reviews += 1
                 advice = _look_back(i, f"you gave up: {action.get('reason', '')}", enc["data_base64"])
@@ -642,6 +667,8 @@ def run_local_goal(
                 waited_ms = round((time.monotonic() - t_wait) * 1000.0, 1)
                 trace.append({"step": i, "op": "wait", "changed": changed, "waited_ms": waited_ms, "vlm_ms": vlm_ms})
                 idle_waits = 0 if changed or _stopped() else idle_waits + 1
+                if idle_waits >= _MAX_IDLE_WAITS and _done_unnoticed(work, enc["data_base64"]):
+                    return _finished(i, _UNNOTICED, vlm_ms)
                 if idle_waits >= _MAX_IDLE_WAITS and reviews < _MAX_REVIEWS:
                     reviews += 1
                     advice = _look_back(i, "you keep waiting, but nothing changes any more", enc["data_base64"])
@@ -718,6 +745,9 @@ def run_local_goal(
             if changed:
                 advice = ""
                 done_before = [*done_before, (sig, work)][-_CIRCLE_STEPS:]
+            if repeat_count >= 3 and _done_unnoticed(work, enc["data_base64"]):
+                trace.append({"step": i, "action": action, "ok": bool(res.get("ok")), "changed": False, "vlm_ms": vlm_ms})
+                return _finished(i, _UNNOTICED, 0.0)
             if repeat_count >= 3 and reviews < _MAX_REVIEWS:
                 reviews += 1
                 history.append(f"{acted_name} 3x without any effect")
@@ -751,6 +781,11 @@ def run_local_goal(
                 }
             )
 
+        if (fr := rt.capture.get_latest()) is not None:
+            work, _, _ = local_vlm._crop_roi(fr.image, eff_roi)
+            enc = local_vlm._encode_aligned_cached(work, eff_roi, max_side=max_side, align=28, quality=75)
+            if _done_unnoticed(work, enc["data_base64"]):
+                return _finished(max_n - 1, _UNNOTICED, 0.0)
         return {
             "ok": False,
             "status": "max_steps",
