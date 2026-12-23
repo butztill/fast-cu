@@ -2538,6 +2538,96 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         # Ensure lazy full-frame conversion was NOT triggered
         self.assertIsNone(fr._image)
 
+    def _run_goal(self, model, on_step=None, **kwargs):
+        """Run cu_goal on a black screen. model(image) gives the next action, on_step(rt, step) plays the program."""
+        import json
+        import time
+        from unittest.mock import patch
+
+        from fast_cu.agent_loop import run_local_goal
+
+        rt = FastCuRuntime()
+        rt.capture.inject_frame(np.zeros((100, 120, 3), dtype=np.uint8))
+        steps: list[dict] = []
+        prompts: list[str] = []
+
+        def _execute(step):
+            steps.append(step)
+            return (on_step(rt, step) if on_step else None) or {"ok": True}
+
+        def _chat(_url, payload, **_kw):
+            prompts.append(payload["messages"][-1]["content"][1]["text"])
+            action = model(rt.capture.get_latest().image)
+            return {"choices": [{"message": {"content": json.dumps(action)}}]}, 1.0
+
+        t0 = time.monotonic()
+        with patch.object(rt.safety, "check", return_value=None), patch.object(rt, "execute_step", side_effect=_execute):
+            res = run_local_goal(
+                rt, goal="Open the launcher", verify_done=False, post_chat_fn=_chat, **{"settle_timeout_ms": 50, **kwargs}
+            )
+        return res, steps, prompts, time.monotonic() - t0
+
+    @staticmethod
+    def _show_after(delay_s):
+        """A program that shows its window (a white screen) delay_s after an action."""
+        import threading
+
+        def _on_step(rt, _step):
+            threading.Timer(delay_s, rt.capture.inject_frame, [np.full((100, 120, 3), 255, dtype=np.uint8)]).start()
+
+        return _on_step
+
+    def test_goal_holds_back_a_repeat_while_the_program_reacts(self):
+        def _impatient(image):
+            return {"op": "done"} if image.mean() > 100 else {"op": "key", "combo": "meta"}
+
+        res, steps, prompts, _ = self._run_goal(_impatient, self._show_after(0.6))
+        self.assertEqual(res["status"], "done")
+        self.assertEqual(len(steps), 1)  # a second press would close the launcher again
+        self.assertTrue(res["trace"][1]["held_back"])
+        self.assertIn('{"op":"wait"}', prompts[1])
+        self.assertIn("after key(meta)", prompts[2])
+        self.assertNotIn("IMPORTANT", prompts[2])
+
+    def test_goal_wait_action_ends_at_the_change(self):
+        replies = iter([{"op": "key", "combo": "meta"}, {"op": "wait"}, {"op": "done"}])
+        res, steps, _, took = self._run_goal(lambda _image: next(replies), self._show_after(0.6))
+        self.assertEqual(res["status"], "done")
+        self.assertEqual(len(steps), 1)
+        self.assertTrue(res["trace"][1]["changed"])
+        self.assertLess(took, 1.5)  # not the full 2 s of a wait
+
+    def test_goal_still_stops_when_nothing_ever_happens(self):
+        from unittest.mock import patch
+
+        from fast_cu import agent_loop
+
+        with patch.object(agent_loop, "_REACT_S", 0.15), patch.object(agent_loop, "_WAIT_S", 0.05), patch.object(agent_loop, "_WAIT_MIN_S", 0.0):
+            res, steps, _, took = self._run_goal(lambda _image: {"op": "key", "combo": "meta"})
+            self.assertEqual((res["status"], len(steps)), ("stuck", 3))
+            self.assertGreaterEqual(took, 0.45)  # every try got its time
+            res, steps, _, _ = self._run_goal(lambda _image: {"op": "wait"})
+            self.assertEqual((res["status"], res["steps_run"], steps), ("stuck", 4, []))
+
+    def test_goal_does_not_wait_for_an_action_that_failed(self):
+        res, steps, prompts, took = self._run_goal(
+            lambda _image: {"op": "click_text", "text": "OK"}, lambda _rt, _step: {"ok": False, "error": "not found"}
+        )
+        self.assertEqual((res["status"], len(steps)), ("stuck", 3))
+        self.assertLess(took, 1.0)
+        self.assertNotIn("may still be reacting", prompts[1])
+
+    def test_goal_cancel_ends_a_wait_at_once(self):
+        import threading
+
+        def _cancel_soon(rt, _step):
+            threading.Timer(0.1, rt.epoch.cancel, ["test"]).start()
+
+        replies = iter([{"op": "key", "combo": "meta"}, {"op": "wait"}])
+        res, _, _, took = self._run_goal(lambda _image: next(replies), _cancel_soon)
+        self.assertTrue(res["epoch_mismatch"])
+        self.assertLess(took, 1.0)
+
     def test_agent_loop_goal_and_parser(self):
         from unittest.mock import patch
 
