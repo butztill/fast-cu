@@ -3775,6 +3775,31 @@ class TestWaitAndWatch(unittest.TestCase):
         res, _ = rt.handle_tool("cu_watch", {"action": "wait", "timeout_s": 0.1})
         self.assertIn("gone", res["warning"])
 
+    def test_ocr_stays_on_one_thread(self):
+        from fast_cu.tess_ffi import _one_openmp_thread, get_tess_engine
+
+        eng = get_tess_engine("eng")
+        if eng is None or not hasattr(eng._lib, "omp_get_max_active_levels"):
+            self.skipTest("no libtesseract with OpenMP")
+        before = eng._lib.omp_get_max_active_levels()
+        with _one_openmp_thread(eng._lib):
+            self.assertEqual(eng._lib.omp_get_max_active_levels(), 0)
+        self.assertEqual(eng._lib.omp_get_max_active_levels(), before)
+
+        lib, seen = eng._lib, []
+
+        class Spy:
+            def __getattr__(self, name):
+                return getattr(lib, name)
+
+            def TessBaseAPIRecognize(self, *args):
+                seen.append(lib.omp_get_max_active_levels())
+                return lib.TessBaseAPIRecognize(*args)
+
+        with patch.object(eng, "_lib", Spy()):
+            eng.recognize_gray(np.full((60, 200), 255, np.uint8))
+        self.assertEqual(seen, [0])
+
     def test_small_text_changes_are_not_read_from_the_cache(self):
         from PIL import Image, ImageDraw, ImageFont
         from fast_cu import grounding, local_vlm

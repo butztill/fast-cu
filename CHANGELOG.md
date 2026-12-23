@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Reading text no longer stalls while the computer is busy**: Tesseract split its work over 4 threads that blocked each other when all cores were in use, so one read could take minutes instead of under a second. It now uses one thread: as fast on an idle machine, with about a third of the CPU time.
+
 ## 1.9.0 — Talk to the agent while it works, and a permission for each app
 
 - **Settings window with a permission per app**: the menu button in the overlay (or `./fast-cu-toggle settings`) sets each app to never touch, always ask, free, or the standard rules, and how long the agent waits after you used the mouse. Changes apply at once. The agent cannot reach that window or the overlay, and a settings file changed by anything else refuses all input.
