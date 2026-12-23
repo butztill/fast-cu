@@ -51,7 +51,7 @@ def _not_now(runtime: FastCuRuntime) -> Optional[dict]:
         # A model needs longer than this to answer, a script does not, so its remaining calls fail quickly.
         runtime.note_read_after = time.monotonic() + _NOTE_READ_S
         return {"user_note": runtime.last_note, "ok": False, "not_run": True,
-                "error": "this call sent nothing, because the user just wrote to you. Read user_note, adjust your plan, then carry on and finish the task from here."}
+                "error": "nothing was sent, because the user just wrote to you. Read user_note, adjust your plan, then send this action again and finish the task."}
     why = runtime.wait_for_user()
     if runtime.safety.notes_waiting():
         return {"ok": False, "not_run": True, "error": "nothing was sent: read user_note first"}
