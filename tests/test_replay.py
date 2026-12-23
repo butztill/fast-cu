@@ -337,14 +337,19 @@ class TestTheRightField(_ReplayTest):
             image = self.rt.capture.get_latest().image.copy()
             if abs(px - x) <= 70 and abs(py - y) <= 18:
                 image[y - 18:y + 18, x - 70:x + 70] = np.clip(image[y - 18:y + 18, x - 70:x + 70].astype(int) - 25, 0, 255)
+                if self.app.log[-1:] == ["dead"] and time.monotonic() - pressed[-1] < 0.1:
+                    image[y - 18:y + 18, x - 70:x + 70] //= 2
+                    threading.Timer(0.12, lit).start()
             self.rt.capture.inject_frame(image)
 
+        pressed: list[float] = []
         self.app.draw = lit
         real = self.app.move_and_click
 
         def click(x, y, *a, **kw) -> bool:
             if y > self.app.y + 400:
                 self.app.log.append("dead")
+                pressed.append(time.monotonic())
                 self.app.pointer = int(x), int(y)
                 self.app._later()
                 return True
@@ -475,6 +480,20 @@ class TestLimitsStillApply(_ReplayTest):
             self.app.draw()
             self.batch({"op": "click", **self.app.spot("Close")})
         self.assertEqual(len(asked), 1)
+
+    def test_the_user_is_asked_when_nobody_saw_the_text_without_the_pointer(self):
+        self.app.buttons = ["Delete", "Discard"]
+        self.rt.policy.confirm = True
+        x, y = self.app.spot("Delete").values()
+        asked = []
+        with patch("fast_cu.deps.ask_user", side_effect=lambda text, _t: bool(asked.append(text))), patch.object(self.rt, "pointer_at", lambda: self.app.pointer):
+            for n, dx in enumerate((0, -14, 9), 1):
+                self.app.pointer, self.rt._under_pointer = (x + dx, y), None  # as if the user had put it there
+                self.app.draw()
+                self.batch({"op": "click", "x": x + dx, "y": y}, ok=False)
+                self.assertEqual(len(asked), n)
+                self.assertEqual(self.app.pointer, (x + dx, y))
+        self.assertNotIn("Delete", self.app.log)
 
     def test_an_app_that_was_forbidden_meanwhile_stays_untouched(self):
         self.fill_form()

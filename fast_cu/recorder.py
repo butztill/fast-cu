@@ -10,6 +10,7 @@ import base64
 import difflib
 import re
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator, Optional
 
@@ -87,6 +88,15 @@ class Recorder:
 
     def __exit__(self, *_exc: Any) -> None:
         self._off -= 1
+
+    @contextmanager
+    def unnoticed(self) -> Iterator[None]:
+        """Pointer moves in here are not part of the step that is running."""
+        now, self._now = self._now, None
+        try:
+            yield
+        finally:
+            self._now = now
 
     def run(self, step: dict, do: Callable[[], Any]) -> Any:
         """Run a step and remember it. Steps inside a step belong to it."""

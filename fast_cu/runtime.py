@@ -40,6 +40,7 @@ _SEARCH_LABEL = r"\W*(?:\w\s)?(?:search|such(?:e|en|begriff)|durchsuchen)\b"
 _FOCUS_SEARCH = [key_names(c) for c in ("ctrl+l", "alt+d", "ctrl+t", "ctrl+k", "ctrl+f")]
 _EDIT_KEYS = [key_names(c) for c in ("ctrl+a", "ctrl+v", "backspace", "delete", "home", "end")]
 _SEARCH_FIELD_TTL_S = 30.0
+_LOWER = 14  # pixels; the tip is then below a line of text and still inside its button
 _READ_W, _READ_H = look.SIZE  # around the pointer, to recognise the button under it
 _USER_WAIT_S = 20.0  # then the call returns, because MCP clients give up on calls that take too long
 
@@ -227,11 +228,31 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         return look.is_there(cached.image, picture, at, px, py, (None, self.pointer_near(px, py))) or look.alike(cached.image, picture, at, px, py, 0.7)
 
     def _read_under_pointer(self, x: int, y: int) -> str:
-        """The text that the pointer hides at (x, y)."""
-        if not self._still_remembered(x, y):
-            return ""
+        """The text that the pointer hides at (x, y), from the picture before it came."""
         _, _, picture, at = self._under_pointer
         return f"{read(picture)}\n{grounding.read_label(picture, at)[2]}"
+
+    def _read_uncovered(self, x: int, y: int) -> str:
+        """Nobody saw what the pointer hides, for example because the user put it there. Lower it a little, which leaves
+        it on the same button or menu entry, read, and put it back."""
+        tip, cached = self.pointer_at(), self.capture.get_latest()
+        if tip is None or cached is None or self.uinput._held_rel_btns or self.pointer_near(x, y) is None or tip[1] >= y + _LOWER:
+            return ""
+        down = min(y + _LOWER, cached.image.shape[0] - 1)
+        with self.recorder.unnoticed():
+            self.uinput.move_to(tip[0], down)
+            try:
+                deadline = time.monotonic() + 0.25
+                while (now := self.capture.get_latest()) is cached and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                time.sleep(0.05)  # the button may light up
+                now = self.capture.get_latest() or now
+                picture, at = look.cut(now.image, x, y)
+                text = f"{self._read_at(x, y)}\n{grounding.read_label(picture, at)[2]}"
+                self._under_pointer = (x, y, picture, at)
+            finally:
+                self.uinput.move_to(*tip)
+        return text
 
     def pointer_at(self) -> Optional[tuple[int, int]]:
         """The pointer's tip in the picture of the screen."""
@@ -297,7 +318,11 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
             if not label and spot is not None:
                 place = tuple(int(v) for v in ((x, y) if x is not None and y is not None else self.uinput.to_capture(*spot)))
                 label = self._read_at(*place)
-                risk = self.policy.text_risk(label) or self.policy.text_risk(self._read_under_pointer(*place))
+                risk = self.policy.text_risk(label)
+                if not risk and self._still_remembered(*place):
+                    risk = self.policy.text_risk(self._read_under_pointer(*place))
+                elif not risk:
+                    risk = self.policy.text_risk(self._read_uncovered(*place))
             else:
                 risk = self.policy.text_risk(label)
         if kind == "click":

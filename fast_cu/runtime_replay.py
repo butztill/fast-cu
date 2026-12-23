@@ -19,6 +19,8 @@ _REACT_S = 6.0  # for a window to open, a page to load, a button to appear
 _RAISE_AFTER_S = 1.0  # a window that the last step opened comes by itself
 _ELSE_AFTER_S = 1.5  # then look for the text instead of the picture
 _CHECK_S = 10.0
+_STILL_S = 0.2
+_STILL_AFTER_S = 1.5  # do not wait longer than this for something that keeps moving
 _REACTION = 0.25  # of the pixels that a click changed when it was recorded
 _CONDITIONS = {"text", "gone", "window", "vlm", "color"}
 _SAVE_AGAIN = " When the task is done, cu_skill_save with the same name and without steps stores the repaired version."
@@ -195,7 +197,7 @@ class ReplayMixin:
         proof = int(note.get("changes") or 0) if "look" not in ((following or {}).get(NOTE) or {}) else 0
         if proof and point is not None and note.get("same") != "field":  # what the pointer lights up is no reaction to the click
             self.uinput.move_to(*point)
-            self._let_settle()
+            self._wait_until_still()
         before, cursor = self.capture.get_latest(), self.pointer_at()
         rect = self._active_app_and_rect({})[1]
         res = self.execute_step(step)
@@ -203,6 +205,13 @@ class ReplayMixin:
             enough = _REACTION * proof if point is not None and note.get("same") != "field" else 0
 
             def _unchanged() -> str:
+                why = _too_little()
+                if not why and enough:  # a pressed button looks different too, but only for a moment
+                    self._wait_until_still()
+                    why = _too_little()
+                return why
+
+            def _too_little() -> str:
                 now = self.capture.get_latest()
                 count = changed_pixels(before.image, now.image, rect, (cursor, self.pointer_at())) if now is not None else 0
                 if count >= max(CHANGED // 2, enough):
@@ -226,6 +235,18 @@ class ReplayMixin:
             return f"needs a window of '{app or want}', active is '{(active or {}).get('app_id')}'; open it first"
 
         return self._wait_for(_elsewhere, _REACT_S)
+
+    def _wait_until_still(self) -> None:
+        """No more changes in the window, however small: a fading button is a small part of a large screen."""
+        deadline = time.monotonic() + _STILL_AFTER_S
+        last, since = self.capture.get_latest(), time.monotonic()
+        while time.monotonic() < min(deadline, since + _STILL_S):
+            time.sleep(0.02)
+            now, rect = self.capture.get_latest(), self._active_app_and_rect({})[1]
+            if now is None or last is None or rect is None:
+                last = now
+            elif now is not last and changed_pixels(last.image, now.image, rect) >= CHANGED // 2:
+                last, since = now, time.monotonic()
 
     def _let_settle(self) -> None:
         def _picture() -> Any:
