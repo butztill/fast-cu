@@ -2876,6 +2876,21 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         self.assertEqual((res["status"], len(steps), on["Wi-Fi"]), ("stuck", 1, True))
         self.assertIn("one more click would change it back", prompts[2])
 
+    def test_goal_does_not_turn_a_switch_back_by_its_name(self):
+        on = {"Wi-Fi": False, "Bluetooth": True}
+        by_name = {"op": "click_text", "text": "wi-fi"}
+        res, steps, _, _ = self._run_goal_with_switches(iter([{"op": "click", "x": 137, "y": 275}, *[by_name] * 4]), on)
+        self.assertEqual((res["status"], len(steps), on["Wi-Fi"]), ("stuck", 1, True))
+        self.assertEqual(steps[0]["op"], "click")
+
+    def test_a_click_on_a_label_is_meant_for_its_field(self):
+        from fast_cu.controls import Control, field_beside
+
+        place, save = Control("entry", "", (100, 100, 200, 24)), Control("button", "Save", (100, 140, 60, 24))
+        self.assertEqual(field_beside([place, save], 40, 110), place)
+        self.assertIsNone(field_beside([place, save], 40, 150))  # a button is not named by the text beside it
+        self.assertIsNone(field_beside([place, save], 40, 60))
+
     def test_a_click_goes_to_a_close_control_only_if_it_is_clear_which(self):
         from fast_cu.controls import Control, at
 

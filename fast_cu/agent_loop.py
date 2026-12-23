@@ -457,6 +457,12 @@ def _only_moved_focus(before: np.ndarray, after: np.ndarray) -> bool:
     return 0 < len(boxes) <= 4 and all(is_frame(*box) for box in boxes)
 
 
+def _switch_key(control: controls.Control, shown: list[controls.Control]) -> tuple:
+    """Recognises a switch again: by its name, or by its place too if others have the same name."""
+    alone = control.name and controls.named(shown, control.name) is not None
+    return (control.role, control.name) if alone else (control.role, control.name, control.box)
+
+
 def _label_at(image: np.ndarray, x: int, y: int) -> tuple[str, str]:
     """The words at a point, and those to the left of them, which tell rows with equal buttons apart. "" where there are none."""
     texts = _texts_near(image, x, y, 24)
@@ -540,6 +546,7 @@ def run_local_goal(
     misses = 0  # clicks in a row that did nothing
     achieved: list[str] = []  # names of all actions that had an effect
     repeat_held: set[tuple] = set()  # actions that were already held back once because they had worked before
+    flipped: set[tuple] = set()  # switches that this run has already set
     wrong_row: set[str] = set()  # risky clicks held back because the goal names something else
     risky_done: list[tuple[str, np.ndarray]] = []  # delete, send and similar buttons that had an effect, with the picture before
     same_in_a_row = 0  # also counts actions that had an effect
@@ -968,7 +975,8 @@ def run_local_goal(
             label = beside = ""
             control = None
             if op == "click":
-                if (control := controls.at(_controls(work), step_dict["x"], step_dict["y"])) is not None:
+                shown, x, y = _controls(work), step_dict["x"], step_dict["y"]
+                if (control := controls.at(shown, x, y) or controls.field_beside(shown, x, y)) is not None:
                     left, top, cw, ch = control.box
                     if not (left <= step_dict["x"] <= left + cw and top <= step_dict["y"] <= top + ch):
                         step_dict["x"], step_dict["y"] = control.center  # just missed
@@ -980,6 +988,15 @@ def run_local_goal(
                 beside = str(action["beside"])
                 spot = _find_in_row(work, str(action.get("text", "")), beside)
                 step_dict = {"op": "click", "x": ox + spot[0], "y": oy + spot[1], "button": "left", "count": 1} if spot else {}
+            elif op == "click_text" and (shown := _controls(work)):
+                text = str(action.get("text", ""))
+                control = controls.named(shown, text)
+                if control is None and (found := grounding.find_text_in_image(work, text)):
+                    x, y = found[0].center[0] + ox, found[0].center[1] + oy
+                    control = controls.at(shown, x, y) or controls.field_beside(shown, x, y)
+                if control is not None:
+                    x, y = control.center
+                    step_dict = {"op": "click", "x": x, "y": y, "button": "left", "count": 1}
             what = _what(action, label, beside)
 
             here = [k for k, (old_sig, before) in enumerate(done_before) if sig == old_sig and not _differs(before, work)]
@@ -1029,11 +1046,12 @@ def run_local_goal(
                     )
                     continue
             # One lamp was asked for unless the goal gives a number.
-            flips_back = control is not None and control.flips and control.name and what in achieved
+            switch = _switch_key(control, _controls(work)) if control is not None and control.flips else None
+            flips_back = switch is not None and switch in flipped
             if flips_back:
-                key = (what,)
+                key = (switch,)
                 worked = True
-            too_often = len(key) == 1 and what in achieved and not re.search(r"\b\d{1,3}\b", re.sub(_QUOTED, "", goal_text))
+            too_often = len(key) == 1 and (flips_back or what in achieved) and not re.search(r"\b\d{1,3}\b", re.sub(_QUOTED, "", goal_text))
             if (worked or next_row or sent_before) and (key not in repeat_held or risky or too_often):
                 if key in repeat_held:
                     trace.append({"step": i, "op": "stuck", "reason": "risky repeat", "vlm_ms": vlm_ms})
@@ -1076,7 +1094,7 @@ def run_local_goal(
             acted_name = what
             pressed_control = control if res.get("ok") else None
             typed = op == "type" and bool(res.get("ok"))
-            acted_place = clicked_at = (step_dict["x"] - ox, step_dict["y"] - oy) if op == "click" and res.get("ok") else None
+            acted_place = clicked_at = (step_dict["x"] - ox, step_dict["y"] - oy) if step_dict.get("op") == "click" and res.get("ok") else None
             need_words = op == "click_text" and not res.get("ok")
             # Brief reactive wait for a changed frame before the next VLM call
             changed = _wait_for_change(rt, work, seen_seq, eff_roi, max(0.05, float(settle_timeout_ms) / 1000.0), _stopped)
@@ -1095,6 +1113,8 @@ def run_local_goal(
                 advice = ""
                 done_before = [*done_before, (sig, work)][-_CIRCLE_STEPS:]
                 achieved.append(what)
+                if switch is not None:
+                    flipped.add(switch)
                 misses = int(op == "scroll")  # looking further down, one more miss is enough to go on
                 if risky:
                     risky_done.append((button.casefold(), work))

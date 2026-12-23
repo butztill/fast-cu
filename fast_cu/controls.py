@@ -10,6 +10,7 @@ _FIELDS = {"entry", "text", "password text", "spin button", "combo box"}
 _CLICKABLE = _SWITCHES | _FIELDS | {"push button", "button", "menu item", "menu", "link", "page tab", "list item", "tree item", "slider"}
 _NEAR = 16  # small models miss by about this many pixels
 _CLEARER = 8  # the next control must be this much farther away
+_LABEL_REACH = 150  # from the middle of a label to its field
 _MAX_LISTED = 12
 
 
@@ -61,6 +62,20 @@ def at(controls: list[Control], x: int, y: int) -> Optional[Control]:
     if not near or near[0][0] > _NEAR or len(near) > 1 and near[1][0] - near[0][0] < _CLEARER:
         return None
     return controls[near[0][1]]
+
+
+def named(controls: list[Control], name: str) -> Optional[Control]:
+    """The control with this name, None if there is none or more than one."""
+    wanted = " ".join(name.split()).casefold()
+    found = [c for c in controls if wanted and c.name.casefold() == wanted]
+    return found[0] if len(found) == 1 else None
+
+
+def field_beside(controls: list[Control], x: int, y: int) -> Optional[Control]:
+    """The input field right of a point in the same line: what a click on its label "City" is meant for."""
+    line = [c for c in controls if c.box[1] <= y <= c.box[1] + c.box[3] and c.box[0] + c.box[2] > x]
+    first = min(line, key=lambda c: c.box[0], default=None)
+    return first if first is not None and first.is_field and 0 < first.box[0] - x <= _LABEL_REACH else None
 
 
 def same(controls: list[Control], wanted: Control) -> Optional[Control]:
