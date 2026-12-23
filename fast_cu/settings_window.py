@@ -105,8 +105,11 @@ class SettingsWindow(Gtk.ApplicationWindow):
         page.pack_start(wait, False, False, 0)
         page.pack_start(Gtk.Separator(), False, False, 4)
 
-        page.pack_start(_label("Was der Agent in jeder App darf"), False, False, 0)
-        self._search = Gtk.SearchEntry(placeholder_text="App suchen, auch nicht geöffnete")
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        text.pack_start(_label("Was der Agent in jeder App darf"), False, False, 0)
+        text.pack_start(_label("Hier stehen die geöffneten Apps. Die Suche findet auch die anderen.", "detail"), False, False, 0)
+        page.pack_start(text, False, False, 0)
+        self._search = Gtk.SearchEntry(placeholder_text="App suchen")
         self._search.connect("search-changed", lambda _w: self._list.invalidate_filter())
         page.pack_start(self._search, False, False, 0)
         self._list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
@@ -127,6 +130,7 @@ class SettingsWindow(Gtk.ApplicationWindow):
 
         self._fill()
         self._show_problem()
+        self._search.grab_focus()
         self.add_events(Gdk.EventMask.POINTER_MOTION_MASK)
         self.connect("event", self._on_event)
         self.connect("destroy", lambda _w: self._guard.hold(False, "settings"))
@@ -164,6 +168,7 @@ class SettingsWindow(Gtk.ApplicationWindow):
         row.app, row.name = app, name
         box = Gtk.Box(spacing=10, margin=8)
         image = Gtk.Image.new_from_gicon(icon, Gtk.IconSize.LARGE_TOOLBAR) if icon else Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.LARGE_TOOLBAR)
+        image.set_pixel_size(24)  # some themes only have larger ones
         box.pack_start(image, False, False, 0)
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
         text.pack_start(_label(name), False, False, 0)

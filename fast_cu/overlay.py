@@ -72,6 +72,7 @@ window {
 }
 #close-btn, #settings-btn {
     background: transparent;
+    box-shadow: none;
     color: rgba(255, 255, 255, 0.65);
     border: none;
     padding: 0 3px;
