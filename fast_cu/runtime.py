@@ -191,9 +191,15 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
             return ""
         return str(grounding.ocr_read_text(cached.image, roi=[x - _READ_W // 2, y - _READ_H // 2, _READ_W, _READ_H]).get("text", ""))
 
-    def _gate(self, kind: str, x: Optional[int] = None, y: Optional[int] = None, dx: int = 0, dy: int = 0, combo: str = "",
-              button: str = "left", label: str = "", node: Any = None, nested: bool = False) -> None:
-        """Every input passes here; raises Denied. Rules come from the user's policy and settings, never from tool arguments.
+    def _gate(self, kind: str, *args: Any, **target: Any) -> None:
+        """Every input passes here; raises Denied."""
+        self._check_input(kind, *args, **target)
+        if kind == "key" or self.uinput._held_ui_keys:
+            self.safety.mark_agent_key()
+
+    def _check_input(self, kind: str, x: Optional[int] = None, y: Optional[int] = None, dx: int = 0, dy: int = 0, combo: str = "",
+                     button: str = "left", label: str = "", node: Any = None, nested: bool = False) -> None:
+        """Raises Denied. Rules come from the user's policy and settings, never from tool arguments.
 
         x/y/dx/dy as in input_ctrl._gated; `node` is an accessibility element that is pressed without the pointer.
         """

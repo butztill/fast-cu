@@ -7,6 +7,8 @@
 - **Clicks without coordinates ask like clicks with them**: `cu_click` with only a button, held clicks, and strokes or drags short enough to be a click used to press "Delete" or "Send" without a question.
 - **Fewer needless questions on the `/dev/uinput` path**: a click on a browser's search field was forgotten at once, so the next Enter asked although it should not.
 - **Messages to the agent while it works**: a text field in the overlay (button "Nachricht", or `./fast-cu-toggle note` on a shortcut). A running action or `cu_watch` wait ends, and its result carries the text as `user_note`. Works with any MCP client.
+- **Speaking to the agent** (optional): `python3 -m fast_cu.voice install`, then the button "Sprechen" or `./fast-cu-toggle voice`. Speech is recognised on your own CPU, and you see the text before it is sent.
+- With several fast-cu servers there is one overlay, not one per server on top of each other.
 - **Waiting instead of pausing**: when you use the mouse while the agent acts, it stops, waits until you have been quiet for 3 seconds and carries on. Before, everything stayed paused until "Weiter". Mouse buttons count now too, and the keyboard where your account may read it (most systems do not allow that), and `cu_start` is covered. The pause button and shortcut work as before.
 - **Steps with `expect` stop at once** on cancel, pause, takeover or a message; they used to run to their `within_ms` limit.
 - With several fast-cu servers, a takeover only stops the one that is acting.

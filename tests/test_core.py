@@ -8,7 +8,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import cv2
 import numpy as np
@@ -2951,6 +2951,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         rt._active_epoch = ep
 
         class _FakeUi:
+            _held_ui_keys = ()
             def __init__(self):
                 self._error = ""
                 self._held_rel_btns = set()
@@ -3421,10 +3422,117 @@ class TestUserSteersWhileWorking(unittest.TestCase):
         self._batch({"op": "move", "x": 5, "y": 5})
         self.assertTrue(self._result()["paused"])
 
+    def test_a_spoken_note_says_so(self):
+        self._send("cu_status")
+        self._result()
+        self.rt.safety.write_status("cu_status")
+        self.overlay.send_note("typed")
+        self.overlay.send_note("said", spoken=True)
+        self._send("cu_status", 2)
+        typed, said = self._result()["user_note"]["messages"]
+        self.assertNotIn("spoken", typed)
+        self.assertIn("misheard", said["spoken"])
+
+    def test_the_agent_cannot_press_the_voice_shortcut(self):
+        import time
+
+        with patch("fast_cu.deps.active_window_kwin", return_value={"app_id": "kwrite"}):
+            self.rt._gate("click", x=5, y=5, label="ok")
+            self.assertFalse(self.overlay.maybe_agent(time.time()))  # clicks press no shortcut
+            self.rt._gate("key", combo="ctrl+alt+v")
+        self.assertTrue(self.overlay.maybe_agent(time.time()))
+        self.assertFalse(self.overlay.maybe_agent(time.time() + 1.5))
+        self.overlay.mark_user_active()  # the agent stands still, so this is the user
+        self.assertFalse(self.overlay.maybe_agent(time.time()))
+
     def test_note_needs_a_running_agent(self):
         self.assertIsNone(self.overlay.send_note("  "))
         self.overlay._status_file.write_text('{"pid": 999999999}')
         self.assertIsNone(self.overlay.send_note("hi"))
+
+
+class TestVoiceInput(unittest.TestCase):
+    def setUp(self):
+        import fast_cu.voice as voice
+
+        self.voice = voice
+        p = patch.object(voice, "TAIL_S", 0.0)
+        p.start()
+        self.addCleanup(p.stop)
+        self.mic = MagicMock()
+        self.mic.failed.return_value = False
+        self.mic.close.return_value = bytes(2 * voice.RATE)
+        self.engine = MagicMock()
+        self.v = voice.VoiceInput(self.mic, self.engine)
+
+    def _poll(self):
+        import time
+
+        end = time.monotonic() + 3
+        while (r := self.v.poll()) is None and time.monotonic() < end:
+            time.sleep(0.01)
+        return r
+
+    def test_speak_and_get_the_text(self):
+        self.engine.transcribe.return_value = " stop "
+        self.assertTrue(self.v.start())
+        self.assertIsNone(self.v.poll())
+        self.mic.close.assert_not_called()
+        self.v.finish()
+        self.assertEqual(self._poll(), ("text", "stop"))
+        self.mic.close.assert_called_once()
+        self.assertEqual(self.v.state, "idle")
+
+    def test_the_microphone_goes_off_by_itself(self):
+        self.engine.transcribe.return_value = "x"
+        with patch.object(self.voice, "MAX_SPEECH_S", 0.0):
+            self.v.start()
+            self.v.poll()
+        self.mic.close.assert_called_once()
+
+    def test_a_cancelled_recording_never_answers(self):
+        import threading
+
+        go = threading.Event()
+        self.engine.transcribe.side_effect = lambda _a: go.wait(3) and "old"
+        self.v.start()
+        self.v.finish()
+        self.v.poll()
+        self.assertEqual(self.v.state, "recognizing")
+        self.v.cancel()
+        self.engine.transcribe.side_effect = None
+        self.engine.transcribe.return_value = "new"
+        self.v.start()
+        go.set()
+        self.v.finish()
+        self.assertEqual(self._poll(), ("text", "new"))
+        self.assertIsNone(self.v.poll())
+
+    def test_problems_are_reported(self):
+        self.mic.open.side_effect = OSError
+        self.assertFalse(self.v.start())
+        self.mic.open.side_effect = None
+        for audio, said in ((b"", None), (bytes(2 * self.voice.RATE), ""), (bytes(2 * self.voice.RATE), OSError())):
+            self.mic.close.return_value = audio
+            self.engine.transcribe.side_effect = [said]
+            self.v.start()
+            self.v.finish()
+            self.assertEqual(self._poll()[0], "error")
+            self.assertEqual(self.v.state, "idle")
+        self.v.start()
+        self.mic.failed.return_value = True
+        self.assertEqual(self._poll()[0], "error")
+
+    def test_a_changed_model_file_is_not_installed(self):
+        import io
+
+        tmp = Path(tempfile.mkdtemp(prefix="fast_cu_voice_"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "model").mkdir()
+        with patch.object(self.voice, "VOICE_DIR", tmp), patch("urllib.request.urlopen", return_value=io.BytesIO(b"other")):
+            with self.assertRaises(SystemExit):
+                self.voice._download("tokens.txt", "0" * 64)
+        self.assertEqual(list((tmp / "model").iterdir()), [])
 
 
 if __name__ == "__main__":
