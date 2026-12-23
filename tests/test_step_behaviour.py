@@ -109,6 +109,9 @@ class TestFindingText(_StepTest):
         areas = grounding._areas_for_tophat(page)
         self.assertTrue((areas[:, :800] == 255).all())
         self.assertTrue((areas[404:432, 904:1016] == (33, 120, 220)).all())
+        page[600:615, 900:990] = (200, 60, 50)  # a small button that touches a frame line
+        page[600, 700:1500] = 40
+        self.assertTrue((grounding._areas_for_tophat(page)[602:613, 904:986] == (200, 60, 50)).all())
         dark = 255 - page
         self.assertIs(grounding._areas_for_tophat(dark), dark)
 

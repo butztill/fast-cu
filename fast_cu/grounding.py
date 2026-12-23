@@ -325,8 +325,18 @@ def _light_areas(image: np.ndarray) -> Optional[np.ndarray]:
 def _areas_for_tophat(image: np.ndarray) -> Optional[np.ndarray]:
     """The part of a picture where light text may stand on something darker, which is all that a top-hat can find.
     On a light page that is a few buttons, and reading the rest again takes four times as long as the first read."""
-    small = _quarter_gray(image)
-    return image if float(np.mean(small)) < _DARK_BELOW else _only_areas(image, small < 200)
+    half = cv2.resize(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY), None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    if float(np.mean(half)) < _DARK_BELOW:
+        return image
+    # the median is the color behind the text: dark on a button, light in a paragraph, and thin lines vanish in it
+    behind = (cv2.medianBlur(half, 7) < 200).astype(np.uint8)
+    behind = cv2.morphologyEx(behind, cv2.MORPH_OPEN, np.ones((3, 12), np.uint8))  # single letters of large text
+    behind = cv2.dilate(behind, np.ones((7, 7), np.uint8))
+    if not behind.any():
+        return None
+    out = image.copy()
+    out[cv2.resize(behind, (image.shape[1], image.shape[0]), interpolation=cv2.INTER_NEAREST) == 0] = 255
+    return out
 
 
 def _run_tesseract_tophat_cached(
