@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **Messages to the agent while it works**: a text field in the overlay (button "Nachricht", or `./fast-cu-toggle note` on a shortcut). A running action or `cu_watch` wait ends, and its result carries the text as `user_note`. Works with any MCP client.
-- **Waiting instead of pausing**: when you use the mouse while the agent acts, it stops, waits until you have been quiet for 3 seconds and carries on. Before, everything stayed paused until "Weiter". The keyboard and mouse buttons count now too, and `cu_start` is covered. The pause button and shortcut work as before.
+- **Waiting instead of pausing**: when you use the mouse while the agent acts, it stops, waits until you have been quiet for 3 seconds and carries on. Before, everything stayed paused until "Weiter". Mouse buttons count now too, and the keyboard where your account may read it (most systems do not allow that), and `cu_start` is covered. The pause button and shortcut work as before.
 - **Steps with `expect` stop at once** on cancel, pause, takeover or a message; they used to run to their `within_ms` limit.
 - With several fast-cu servers, a takeover only stops the one that is acting.
 

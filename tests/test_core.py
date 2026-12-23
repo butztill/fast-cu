@@ -3285,6 +3285,7 @@ class TestUserSteersWhileWorking(unittest.TestCase):
         move = {"op": "move", "x": 5, "y": 5}
         with patch.object(type(self.rt), "_expect_met", return_value=(False, "missing")):
             for steps in ([{"op": "sleep_ms", "ms": 4000}, move], [{**move, "expect": {"text": "x", "within_ms": 4000}}, move]):
+                self.rt.note_read_after = 0.0
                 self._batch(*steps)
                 self._running()
                 t0 = time.monotonic()
@@ -3340,6 +3341,37 @@ class TestUserSteersWhileWorking(unittest.TestCase):
             __import__("time").sleep(0.5)
         self._send("cu_status", 8)
         self.assertEqual(self._result()["user_note"]["messages"][0]["text"], "hello")
+
+    def test_a_script_of_calls_stops_after_a_note(self):
+        import time
+        import fast_cu.rpc as rpc
+
+        self._send("cu_status")
+        self._result()
+        self.rt.safety.write_status("cu_status")
+        self.overlay.send_note("capitals")
+        with patch.object(rpc, "_NOTE_READ_S", 0.4), patch.object(self.rt, "handle_tool", return_value=({"ok": True}, None)) as run:
+            for _ in range(4):  # sent back to back, as a script does
+                self._batch({"op": "move", "x": 5, "y": 5})
+                res = self._result()
+                self.assertTrue(res["not_run"])
+                self.assertEqual(res["user_note"]["messages"][0]["text"], "capitals")
+            run.assert_not_called()
+            time.sleep(0.5)  # the model thinks
+            self._batch({"op": "move", "x": 5, "y": 5})
+            self.assertTrue(self._result()["ok"])
+
+    def test_the_guard_does_not_take_the_keyboard_from_the_note_field(self):
+        self.rt._busy = True
+        with patch("fast_cu.deps.list_windows_kwin", return_value=[{"app_id": "fast-cu", "active": True}]), \
+             patch("fast_cu.deps.focus_window_kwin") as focus:
+            self.overlay.hold()
+            self.assertFalse(self.rt._active_matches("kwrite")[0])
+            self.assertIn("writing", self.rt._execute_step_core({"op": "focus_window", "query": "kwrite"})["error"])
+            focus.assert_not_called()
+            self.overlay.hold(False)
+            self.rt._active_matches("kwrite")
+            focus.assert_called()
 
     def test_waits_for_the_user_and_then_reports_the_interruption(self):
         import time

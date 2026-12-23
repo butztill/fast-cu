@@ -24,7 +24,7 @@ class ToolMixin:
             return window_hit(want, truth), truth
         ok, aw = _check()
         for attempt in range(3 if refocus else 0):  # the chat app grabs focus back within ms: raise again, check at once
-            if ok:
+            if ok or self.user_wants_stop():  # the user is typing in the overlay: do not take the keyboard away
                 break
             if want.lower().startswith("title:"):
                 deps.focus_window_kwin(want[6:].strip(), force=True)

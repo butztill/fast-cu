@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import threading
+import time
 from typing import Any, Optional
 
 try:
@@ -38,10 +39,19 @@ def build_instructions() -> str:
     return text
 
 
+_NOTE_READ_S = 1.0
+
+
 def _not_now(runtime: FastCuRuntime) -> Optional[dict]:
     """Before sending input: wait for the user. A result if the call must not run any more."""
     if runtime.safety.is_paused():
         return None  # refused with the reason further down
+    if time.monotonic() < runtime.note_read_after:
+        # Some agents run many calls from one script, and the model reads the results only when the script ends.
+        # A model needs longer than this to answer, a script does not, so its remaining calls fail quickly.
+        runtime.note_read_after = time.monotonic() + _NOTE_READ_S
+        return {"user_note": runtime.last_note, "ok": False, "not_run": True,
+                "error": "nothing was sent: the user just wrote to you. Stop this sequence, read user_note, then decide what to do."}
     why = runtime.wait_for_user()
     if runtime.safety.notes_waiting():
         return {"ok": False, "not_run": True, "error": "nothing was sent: read user_note first"}
@@ -56,13 +66,16 @@ def _with_user(runtime: FastCuRuntime, payload: dict, img: Optional[dict], mutat
         why = runtime.wait_for_user()
         payload = {k: v for k, v in payload.items() if k != "observation"}  # from before the user changed things
         img = None
-        payload["interrupted_by_user"] = (
-            f"the action stopped part-way: {why}. Your next action waits for them."
-            if why else "the action stopped part-way because the user used the mouse or keyboard. They are done: look at the screen again, then continue."
-        )
+        if not runtime.safety.notes_waiting():  # a note says it all
+            payload["interrupted_by_user"] = (
+                f"the action stopped part-way: {why}. Your next action waits for them."
+                if why else "the action stopped part-way because the user used the mouse or keyboard. They are done: look at the screen again, then continue."
+            )
     runtime.delivered_notes = runtime.safety.take_notes()
     if runtime.delivered_notes:
-        payload = {"user_note": {"from": "the user, typed into the fast-cu bar for you", "messages": runtime.delivered_notes}, **payload}
+        runtime.last_note = {"from": "the user, typed into the fast-cu bar for you", "messages": runtime.delivered_notes}
+        runtime.note_read_after = time.monotonic() + _NOTE_READ_S
+        payload = {"user_note": runtime.last_note, **payload}
     return payload, img
 
 

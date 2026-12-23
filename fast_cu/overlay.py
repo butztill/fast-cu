@@ -26,7 +26,8 @@ from .capture import CACHE_DIR
 from .safety import SafetyGuard
 
 POS_FILE = CACHE_DIR / "overlay_pos.json"
-NOTE_IDLE_S = 20.0  # an empty note field closes by itself after this long
+NOTE_IDLE_S = 20.0  # an untouched empty note field closes by itself after this long, or it would hold the agent forever
+NOTE_IDLE_TEXT_S = 60.0  # with text in it; the text is kept
 
 CSS = b"""
 window {
@@ -188,7 +189,7 @@ class FastCuLayerOverlay(Gtk.Window):
         self._note_btn = Gtk.Button(label="Nachricht")
         self._note_btn.set_name("toggle-btn")
         self._note_btn.set_can_focus(False)
-        self._note_btn.connect("clicked", lambda _w: self._close_note() if self._note_open else self._open_note())
+        self._note_btn.connect("clicked", lambda _w: self._cancel_note() if self._note_open else self._open_note())
         pill.pack_start(self._note_btn, False, False, 0)
 
         close_btn = Gtk.Button(label="×")
@@ -289,6 +290,10 @@ class FastCuLayerOverlay(Gtk.Window):
         self._note_btn.set_label("Nachricht")
         self._guard.hold(False)
 
+    def _cancel_note(self) -> None:
+        self._note_entry.set_text("")
+        self._close_note()
+
     def _on_note_send(self, _entry) -> None:
         if not self._note_entry.get_text().strip():
             return self._close_note()
@@ -305,7 +310,7 @@ class FastCuLayerOverlay(Gtk.Window):
 
     def _on_note_key(self, _entry, event) -> bool:
         if event.keyval == Gdk.KEY_Escape:
-            self._close_note()
+            self._cancel_note()
             return True
         return False
 
@@ -316,8 +321,9 @@ class FastCuLayerOverlay(Gtk.Window):
             if not self._note_open:
                 self._open_note()
         if self._note_open:
-            if not self._note_entry.get_text() and time.monotonic() - self._note_last_key > NOTE_IDLE_S:
-                self._close_note()  # opened by accident: do not hold the agent forever
+            limit = NOTE_IDLE_TEXT_S if self._note_entry.get_text() else NOTE_IDLE_S
+            if time.monotonic() - self._note_last_key > limit:
+                self._close_note()
             else:
                 self._guard.hold()
         if self._note_sent is not None and not self._note_sent.exists():

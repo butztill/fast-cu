@@ -72,6 +72,8 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         self._busy = False
         self._call_running = False  # a tool call that a note may stop
         self.delivered_notes: list[dict] = []
+        self.last_note: Optional[dict] = None  # as sent to the agent
+        self.note_read_after = 0.0  # no input before this moment, see rpc._not_now
         self._last_sent_frame: Optional[np.ndarray] = None
         self._last_obs_meta: dict[str, Any] = {"offset": (0, 0), "scale": 1.0}
         self._anchors: dict[str, tuple[int, int]] = {}
