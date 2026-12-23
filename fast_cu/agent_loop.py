@@ -120,6 +120,8 @@ def _parse_command(line: str) -> Optional[dict[str, Any]]:
         text, beside, in_brackets = named.groups()
         text = re.sub(r"\\(.)", r"\1", text)
         return {"op": "click_text", "text": text, **({"beside": beside or in_brackets} if beside or in_brackets else {})}
+    if (number := re.fullmatch(r"click(?:_text)?\s+(?:on\s+)?(\d{4,})", line, re.IGNORECASE)) is not None:  # longer than a coordinate: a folder named 2025
+        return {"op": "click_text", "text": number.group(1)}
     for pattern, keys in _COMMANDS:
         if (m := pattern.fullmatch(line)) is None:
             continue
@@ -973,8 +975,10 @@ def run_local_goal(
             sent_before = risky and not beside and any(old == button.casefold() and _is_same_button(before, work, button) for old, before in risky_done)
             if sent_before:
                 key = (button.casefold(),)
-            if risky and not any(old == button.casefold() for old, _before in risky_done):
-                by_name_only = op == "click_text" and not beside
+            pressed = [before for old, before in risky_done if old == button.casefold()]
+            by_name_only = op == "click_text" and not beside
+            # After the first press, one more such button is the one in the dialog that asks whether to go on.
+            if risky and (not pressed or not by_name_only and _is_same_button(pressed[-1], work, button)):
                 target, visible = _other_target(work, button, beside, goal_text, by_name_only)
                 if target and (what not in wrong_row or not visible or by_name_only):
                     if what in wrong_row:

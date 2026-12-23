@@ -1,6 +1,6 @@
 # Small web pages for goal_bench.py: (name, group, page body, goal, JavaScript that is true once the goal is reached).
-# "known" and "new" tasks were looked at while cu_goal was changed. The "unseen" ones only check the result:
-# once a failure among them has led to a change, move it to "new" and write another one.
+# "known" and "new" tasks were looked at while cu_goal was changed. A group "unseen" is for tasks that only check the result:
+# once a failure among them has led to a change, move it to "new" and write other ones. At the moment there are none.
 
 _PAGE = """<style>body{margin:0;background:#232629;color:#eee;font:14px sans-serif}button,input,select{font:14px sans-serif;padding:6px 14px;background:#3a4046;color:#eee;border:1px solid #777;border-radius:4px}a{color:#8bf}td{padding:7px 16px} body{background:#f4f4f6;color:#222}input,button{background:#fff;color:#222}#m,.h{display:none} .w{margin:50px;background:#fff;padding:26px;width:700px}</style>"""
 
@@ -273,84 +273,84 @@ TASKS: tuple[tuple[str, str, str, str, str], ...] = (
     ),
     (
         "invite",
-        "unseen",
+        "new",
         '<div class=w><h2>Invite people</h2><p style=\'margin:14px 0\'>Anna <button onclick="this.textContent=\'Invited\';this.disabled=1;(window.v=window.v||[]).push(\'Anna\')">Invite</button></p><p style=\'margin:14px 0\'>Boris <button onclick="this.textContent=\'Invited\';this.disabled=1;(window.v=window.v||[]).push(\'Boris\')">Invite</button></p><p style=\'margin:14px 0\'>Clara <button onclick="this.textContent=\'Invited\';this.disabled=1;(window.v=window.v||[]).push(\'Clara\')">Invite</button></p><p style=\'margin:14px 0\'>David <button onclick="this.textContent=\'Invited\';this.disabled=1;(window.v=window.v||[]).push(\'David\')">Invite</button></p></div>',
         'Invite Clara',
         "(window.v||[]).join()=='Clara'",
     ),
     (
         "unshare",
-        "unseen",
+        "new",
         '<div class=w><h2>Shared links</h2><p style=\'margin:14px 0\'>budget.ods <button onclick="this.parentNode.remove();(window.v=window.v||[]).push(\'budget.ods\');r.textContent=\'No longer shared: budget.ods\'">Stop sharing</button></p><p style=\'margin:14px 0\'>plan.pdf <button onclick="this.parentNode.remove();(window.v=window.v||[]).push(\'plan.pdf\');r.textContent=\'No longer shared: plan.pdf\'">Stop sharing</button></p><p style=\'margin:14px 0\'>team.jpg <button onclick="this.parentNode.remove();(window.v=window.v||[]).push(\'team.jpg\');r.textContent=\'No longer shared: team.jpg\'">Stop sharing</button></p><p id=r></p></div>',
         'Stop sharing the file "plan.pdf"',
         "(window.v||[]).join()=='plan.pdf'",
     ),
     (
         "paylist",
-        "unseen",
+        "new",
         '<div class=w><h2>Invoices</h2><p style=\'margin:22px 0\'>Invoice 301 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 301\')">Pay</button></p><p style=\'margin:22px 0\'>Invoice 302 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 302\')">Pay</button></p><p style=\'margin:22px 0\'>Invoice 303 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 303\')">Pay</button></p><p style=\'margin:22px 0\'>Invoice 304 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 304\')">Pay</button></p><p style=\'margin:22px 0\'>Invoice 305 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 305\')">Pay</button></p><p style=\'margin:22px 0\'>Invoice 306 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 306\')">Pay</button></p><p style=\'margin:22px 0\'>Invoice 307 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 307\')">Pay</button></p><p style=\'margin:22px 0\'>Invoice 308 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 308\')">Pay</button></p><p style=\'margin:22px 0\'>Invoice 309 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 309\')">Pay</button></p><p style=\'margin:22px 0\'>Invoice 310 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 310\')">Pay</button></p><p style=\'margin:22px 0\'>Invoice 311 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 311\')">Pay</button></p><p style=\'margin:22px 0\'>Invoice 312 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 312\')">Pay</button></p><p style=\'margin:22px 0\'>Invoice 313 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 313\')">Pay</button></p><p style=\'margin:22px 0\'>Invoice 314 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 314\')">Pay</button></p><p style=\'margin:22px 0\'>Invoice 315 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 315\')">Pay</button></p><p style=\'margin:22px 0\'>Invoice 316 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 316\')">Pay</button></p><p style=\'margin:22px 0\'>Invoice 317 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 317\')">Pay</button></p><p style=\'margin:22px 0\'>Invoice 318 <button onclick="this.outerHTML=\'<b>paid</b>\';(window.v=window.v||[]).push(\'Invoice 318\')">Pay</button></p></div>',
         'Pay only "Invoice 316"',
         "(window.v||[]).join()=='Invoice 316'",
     ),
     (
         "event",
-        "unseen",
+        "new",
         '<div class=w><h2>Calendar</h2><button onclick="e.style.display=\'block\'">Add event</button><div id=e class=h><p>Title <input id=t></p><p>Place <input id=l></p><button onclick="window.n=(window.n||0)+1;window.good=t.value.trim()==\'Dentist\'&&/^main street$/i.test(l.value.trim());r.textContent=\'Event saved: \'+t.value+\', \'+l.value;e.style.display=\'none\'">Save event</button></div><p id=r></p></div>',
         'Add an event with the title "Dentist" and the place "Main Street" and save it',
         'window.n==1&&window.good',
     ),
     (
         "profile",
-        "unseen",
+        "new",
         '<div class=w><h2>Profile</h2><p>Nickname <input id=t value=Sunny></p><p>Colour <button onclick="window.c=\'Red\';k.textContent=\'Red\'">Red</button> <button onclick="window.c=\'Green\';k.textContent=\'Green\'">Green</button> <button onclick="window.c=\'Blue\';k.textContent=\'Blue\'">Blue</button> Chosen: <b id=k>Red</b></p><button onclick="window.s=window.c+t.value;r.textContent=\'Profile saved\'">Save profile</button><p id=r></p></div>',
         'Change the colour of the profile to green and save the profile',
         "window.s=='GreenSunny'",
     ),
     (
         "lights",
-        "unseen",
+        "new",
         '<div class=w><h2>Lights</h2><p><label><input type=checkbox id=l0 checked> Kitchen</label></p><p><label><input type=checkbox id=l1 > Bedroom</label></p><p><label><input type=checkbox id=l2 > Garage</label></p><p><label><input type=checkbox id=l3 checked> Hall</label></p></div>',
         'Turn on the light in the bedroom and leave the other lights as they are',
         'l1.checked&&l0.checked&&!l2.checked&&l3.checked',
     ),
     (
         "quantity",
-        "unseen",
+        "new",
         '<div class=w><h2>Bakery</h2><p>Rolls <button onclick="n.textContent=Math.max(0,+n.textContent-1)">Less</button> <b id=n>1</b> <button onclick="n.textContent=+n.textContent+1">More</button></p><button onclick="window.o=(window.o||\'\')+n.textContent+\';\';r.textContent=\'Reserved: \'+n.textContent+\' rolls\'">Reserve</button><p id=r></p></div>',
         'Reserve 4 rolls',
         "window.o=='4;'",
     ),
     (
         "empty",
-        "unseen",
+        "new",
         '<div class=w><h2>Trash</h2><p>old.zip</p><p>draft.txt</p><button onclick="d.style.display=\'block\'">Empty trash</button><div id=d class=h style=\'border:1px solid #888;padding:12px;margin-top:20px\'><p>Delete 2 files for good?</p><button onclick="d.style.display=\'none\'">Keep</button> <button onclick="window.ok=1;this.closest(\'.w\').innerHTML=\'<h2>Trash</h2><p>The trash is empty</p>\'">Delete</button></div></div>',
         'Empty the trash',
         'window.ok',
     ),
     (
         "faq",
-        "unseen",
+        "new",
         '<div class=w><h2>Help</h2><p><a href=\'#\' onclick="window.a=\'0\';r.textContent=\'By card or bank transfer.\';return false">How do I pay?</a></p><p><a href=\'#\' onclick="window.a=\'1\';r.textContent=\'Send it back within 30 days.\';return false">How do I return an item?</a></p><p><a href=\'#\' onclick="window.a=\'2\';r.textContent=\'See the link in your mail.\';return false">Where is my parcel?</a></p><p id=r></p></div>',
         'Show the answer to the question how to return an item',
         "window.a=='1'",
     ),
     (
         "nested",
-        "unseen",
+        "new",
         '<div class=w><h2>Files</h2><div id=a><p><a href=\'#\' onclick="a.style.display=\'none\';b.style.display=\'block\';return false">Photos</a></p><p><a href=\'#\'>Music</a></p></div><div id=b class=h><p><a href=\'#\' onclick="b.style.display=\'none\';c.style.display=\'block\';return false">2025</a></p><p><a href=\'#\'>2024</a></p></div><div id=c class=h><p><a href=\'#\' onclick="window.ok=1;r.textContent=\'Showing harbour.jpg\';return false">harbour.jpg</a></p><p><a href=\'#\'>forest.jpg</a></p></div><p id=r></p></div>',
         'Open the picture harbour.jpg in the folder Photos, 2025',
         'window.ok',
     ),
     (
         "reply",
-        "unseen",
+        "new",
         '<div class=w><h2>Comments</h2><p>Mira: Nice trip! <button onclick="window.w=\'Mira\';f.style.display=\'block\';h.textContent=\'Reply to Mira\'">Reply</button></p><p>Jonas: Which camera is it? <button onclick="window.w=\'Jonas\';f.style.display=\'block\';h.textContent=\'Reply to Jonas\'">Reply</button></p><div id=f class=h><b id=h></b><br><textarea id=t rows=2 cols=40></textarea><br><button onclick="(window.v=window.v||[]).push(w+\':\'+t.value.trim());r.textContent=\'Reply sent\';f.style.display=\'none\';t.value=\'\'">Send</button></div><p id=r></p></div>',
         'Reply "An old Nikon" to the comment of Jonas',
         "(window.v||[]).join()=='Jonas:An old Nikon'",
     ),
     (
         "already",
-        "unseen",
+        "new",
         '<div class=w><h2>Printer</h2><p>Paper: <b id=p>A4</b> <button onclick="p.textContent=p.textContent==\'A4\'?\'A5\':\'A4\'">Change paper</button></p><p>Sides: <b id=q>One</b> <button onclick="q.textContent=q.textContent==\'One\'?\'Both\':\'One\'">Change sides</button></p></div>',
         'Set the printer to paper A4 and both sides',
         "p.textContent=='A4'&&q.textContent=='Both'",

@@ -2811,6 +2811,38 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             self.assertEqual((res["status"], shared), ("stuck", []))
             self.assertIn("Garden", res["reason"])
 
+    def test_goal_leaves_the_next_file_alone(self):
+        from fast_cu.grounding import tesseract_available
+
+        if not tesseract_available():
+            self.skipTest("tesseract is not installed")
+        files = ["song.mp3", "plan.pdf", "photo.png", "list.txt"]
+
+        def _list():
+            img = np.full((500, 800, 3), 255, dtype=np.uint8)
+            for k, name in enumerate(files):
+                for text, x in ((name, 60), ("Stop sharing", 400)):
+                    cv2.putText(img, text, (x, 80 + 100 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+            return img
+
+        def _program(rt, step):
+            files.pop(round((step["y"] - 72) / 100))
+            rt.capture.inject_frame(_list())
+
+        from unittest.mock import patch
+
+        clicks = iter([{"op": "click_text", "text": "Stop sharing", "beside": name} for name in ("plan.pdf", "song.mp3", "song.mp3")])
+        # Text recognition may have missed the other file before.
+        with patch("fast_cu.agent_loop._is_another_row", return_value=False):
+            res, _, _, _ = self._run_goal(lambda _image: next(clicks), _program, first=_list(), goal='Stop sharing "plan.pdf"')
+        self.assertEqual((res["status"], files), ("stuck", ["song.mp3", "photo.png", "list.txt"]))
+
+    def test_goal_understands_a_number_as_a_name(self):
+        from fast_cu.agent_loop import parse_agent_action
+
+        self.assertEqual(parse_agent_action("click 2025"), {"op": "click_text", "text": "2025"})
+        self.assertEqual(parse_agent_action("click 20 25")["op"], "click")
+
     def test_goal_notices_that_typing_only_marked_a_button(self):
         def _program(rt, step):
             img = np.zeros((800, 1280, 3), dtype=np.uint8)

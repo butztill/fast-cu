@@ -48,7 +48,7 @@ _RISKY_BUTTON = (
 # Risky to click, but as text elsewhere on a page (cart, mail folder list) it says nothing about Enter.
 _RISKY_TEXT = _RISKY_BUTTON + r"|remove|trash|checkout|entfern\w*|bestell\w*"
 # Harmless enough for Enter, but a second one, or one in the wrong row, is hard to take back.
-_ONE_ROW_ONLY = r"share|restore|teilen|freigeben|wiederherstell\w*"
+_ONE_ROW_ONLY = r"shar(?:e|ing)|restore|teilen|freigeben|wiederherstell\w*"
 _BUTTON_MAX_WORDS = 4
 
 
