@@ -10,6 +10,8 @@ from . import deps, kwin_bridge
 from .batch_helpers import window_hit
 from .servo import servo_drag, servo_hold_until, servo_scroll_to
 
+_SURE_SCORE = 0.85  # what the text finder gives when the text itself is there, perhaps with more around it
+
 
 class ClickMixin:
     """Part of FastCuRuntime; relies on the state set up in runtime.py."""
@@ -52,12 +54,16 @@ class ClickMixin:
         prefer_window: bool = True,
     ) -> tuple[list[Any], Optional[str]]:
         """Without a roi, look in the active window first: the same word may also stand in another window.
-        The rest of the screen comes second, for menus and dialogs that reach out of the window."""
+        The rest of the screen comes second, for menus and dialogs that reach out of the window. It also wins
+        when the window only has something similar ("Zebra Hold") and the menu has the text itself ("Zebra tools")."""
+        in_window: list[Any] = []
         if not roi and prefer_window and (win_roi := self._resolve_vlm_roi({}, image)):
-            matches = deps.find_text_in_image(image, query, lang=lang, min_score=min_score, roi=win_roi)
-            if matches:
-                return matches, None
+            in_window = deps.find_text_in_image(image, query, lang=lang, min_score=min_score, roi=win_roi)
+            if in_window and in_window[0].score >= _SURE_SCORE:
+                return in_window, None
         matches = deps.find_text_in_image(image, query, lang=lang, min_score=min_score, roi=roi)
+        if in_window and not (matches and matches[0].score >= _SURE_SCORE):
+            return in_window, None
         if matches or not roi:
             return matches, None
         win_roi = self._resolve_vlm_roi({}, image)

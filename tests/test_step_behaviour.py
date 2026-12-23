@@ -79,6 +79,16 @@ class TestFindingText(_StepTest):
             self.rt.click_text({"text": "Save", "occurrence": 0})
             self.assertLess(self.clicks[-1][0], 800)
 
+    def test_exact_text_in_a_menu_wins_over_similar_text_in_the_window(self):
+        with patch("fast_cu.deps.active_window_kwin", return_value=_RIGHT_HALF):
+            self.show(("Zebra", 900, 100), ("Hold", 960, 100), ("Zebra tools", 300, 400))
+            self.assertTrue(self.rt.click_text({"text": "Zebra tools", "dx": 1})["ok"])
+            self.assertLess(self.clicks[-1][0], 800)
+            # something similar elsewhere is no reason to leave the window
+            self.show(("Zebra", 900, 100), ("Hold", 960, 100), ("Zebra", 300, 400), ("Hold", 360, 400))
+            self.assertTrue(self.rt.click_text({"text": "Zebra tools", "dx": 1})["ok"])
+            self.assertGreater(self.clicks[-1][0], 800)
+
     def test_smart_click_offset_is_added_once(self):
         self.show(("Width", 100, 100), ("120", 300, 100))
         for _ in range(4):  # the spot counts as learned after two clicks
@@ -213,6 +223,33 @@ class TestWaitingAndRetries(unittest.TestCase):
         res = servo_scroll_to(Capture(), types.SimpleNamespace(scroll=scroll), find_text_fn=find, text="Row")
         self.assertTrue(res["ok"])
         self.assertAlmostEqual(res["match"]["cy"], 59, delta=1)
+
+    def test_scrolling_does_not_run_past_the_target(self):
+        moves = []  # the page glides 200 px per wheel step, in view are 300 px
+
+        def position():
+            return sum(200 * min(1.0, (time.monotonic() - t) / 0.2) for t in moves)
+
+        class Capture:
+            def get_latest(self):
+                img = np.zeros((300, 100, 3), np.uint8)
+                img[:, 90, 0] = (np.arange(300) + int(position())) % 251
+                y = 450 - int(position())
+                if 0 <= y < 280:
+                    img[y : y + 20, 20:80] = 255
+                return types.SimpleNamespace(image=img, seq=int(time.monotonic() * 1000))
+
+        def scroll(**_kw):
+            moves.append(time.monotonic())
+            return {"ok": True}
+
+        def find(img, *_a, **_kw):
+            ys = np.flatnonzero(img[:, 50, 0])
+            return [types.SimpleNamespace(text="Row", score=1.0, center=(50, int(ys.mean())))] if ys.size else []
+
+        res = servo_scroll_to(Capture(), types.SimpleNamespace(scroll=scroll), find_text_fn=find, text="Row")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((res["scrolls"], res["match"]["cy"]), (1, 259))
 
     def test_local_model_timeout_is_not_doubled(self):
         with socket.socket() as srv:

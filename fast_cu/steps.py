@@ -1003,7 +1003,7 @@ def _op_servo_scroll_to(rt: Any, step: dict, deps: Any) -> dict:
         roi=step.get("roi"),
         lang=str(step.get("lang", "auto")),
         min_score=float(step.get("min_score", 0.65)),
-        settle_ms=float(step.get("settle_ms", 90.0)),
+        settle_ms=float(step.get("settle_ms", 250.0)),
         min_diff_ratio=float(step.get("min_diff_ratio", 0.001)),
     )
 

@@ -341,7 +341,7 @@ def servo_scroll_to(
     roi: Optional[list[int]] = None,
     lang: str = "auto",
     min_score: float = 0.65,
-    settle_ms: float = 90.0,
+    settle_ms: float = 250.0,  # only spent in full at the end of the page
     min_diff_ratio: float = 0.001,
     cancel_check: Optional[Callable[[], bool]] = None,
     correlator: Optional[CausalCorrelator] = None,
@@ -361,12 +361,9 @@ def servo_scroll_to(
         img, seq_before = _grab_roi(capture, roi)
         if img is None:
             return {"ok": False, "error": "no PipeWire frame cached"}
+        if i > 0:  # search only once smooth scrolling has stopped: text seen on the way may not be there any more
+            img = _wait_still(capture, roi, img, cancel_check if callable(cancel_check) else lambda: False)
         hits = find_text_fn(img, query, lang=lang, min_score=min_score, roi=None)
-        if hits and i > 0:  # found while still scrolling: the position is only good once the picture stands still
-            still = _wait_still(capture, roi, img, cancel_check if callable(cancel_check) else lambda: False)
-            if still is not img:
-                img = still
-                hits = find_text_fn(img, query, lang=lang, min_score=min_score, roi=None)
         if hits:
             best = hits[0]
             ox, oy = (int(roi[0]), int(roi[1])) if roi and len(roi) == 4 else (0, 0)
