@@ -28,9 +28,16 @@ _ALLOWED_OPS = {
     "move_rel",
     "mouse_hold",
     "scroll",
+    "wait",
     "done",
     "stuck",
 }
+
+_REACT_S = 1.5  # how long a program may take to show the effect of an action before the action counts as failed
+_WAIT_S = 2.0  # one "wait" ends at the first change, or after this
+_WAIT_MIN_S = 0.3  # a spinner or blinking cursor must not use up all steps within a second
+_MAX_IDLE_WAITS = 4
+_CHANGED_RATIO = 0.0005
 
 _SYSTEM_PROMPT = (
     "You are a fast local desktop control agent. "
@@ -46,8 +53,11 @@ _SYSTEM_PROMPT = (
     '{"op":"move_rel","dx":120,"dy":0}\n'
     '{"op":"mouse_hold","button":"left","hold_ms":40}\n'
     '{"op":"scroll","direction":"down","count":3}\n'
+    '{"op":"wait"}\n'
     '{"op":"done","reason":"short reason"}\n'
-    '{"op":"stuck","reason":"short reason"}'
+    '{"op":"stuck","reason":"short reason"}\n'
+    "Programs can take a second or more to react. If the effect of your last action is not visible yet, "
+    "or something is still loading, reply wait to look again instead of repeating the action."
 )
 
 
@@ -169,6 +179,31 @@ def _ocr_labels_hint(image: np.ndarray, max_labels: int = 20) -> str:
         return ""
 
 
+def _wait_for_change(
+    rt: Any,
+    seen: np.ndarray,
+    seen_seq: int,
+    roi: Optional[list[int]],
+    timeout_s: float,
+    stopped: Callable[[], bool],
+) -> bool:
+    """Wait until the region differs from `seen`, the picture the model decided on. False on timeout or stop."""
+    deadline = time.monotonic() + timeout_s
+    seq = seen_seq
+    while not stopped():
+        fr = rt.capture.get_latest()
+        if fr is not None and int(getattr(fr, "seq", -1)) != seq:
+            seq = int(getattr(fr, "seq", -1))
+            now_img, _, _ = local_vlm._crop_roi(fr.image, roi)
+            if vision.compute_frame_diff_ratio(seen, now_img) >= _CHANGED_RATIO:
+                return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.015, remaining))
+    return False
+
+
 def run_local_goal(
     rt: Any,
     *,
@@ -210,7 +245,17 @@ def run_local_goal(
     last_sig: Optional[tuple] = None
     repeat_count = 0
     done_rejects = 0
+    idle_waits = 0
     extra_warning = ""
+    acted_at: Optional[float] = None
+    acted_name = ""
+    react_until = 0.0  # until then the last action may still show its effect
+    unanswered: Optional[np.ndarray] = None  # picture before the last action, while that action shows no effect
+
+    def _stopped() -> bool:
+        if epoch_ctrl is not None and epoch_ctrl.is_stale(active_epoch):
+            return True
+        return rt.safety.check() is not None or bool(getattr(rt, "user_wants_stop", lambda: False)())
 
     def _action_sig(act: dict[str, Any]) -> tuple:
         op_n = act["op"]
@@ -267,6 +312,24 @@ def run_local_goal(
             work, ox, oy = local_vlm._crop_roi(fr.image, eff_roi)
             wh, ww = work.shape[:2]
             enc = local_vlm._encode_aligned_cached(work, eff_roi, max_side=max_side, align=28, quality=75)
+
+            since_s = time.monotonic() - acted_at if acted_at is not None else 0.0
+            if unanswered is not None:
+                if vision.compute_frame_diff_ratio(unanswered, work) >= _CHANGED_RATIO:
+                    history.append(f"screen changed within {since_s:.1f} s after {acted_name}")
+                    unanswered = None
+                    last_sig = None
+                    repeat_count = 0
+                elif not extra_warning and time.monotonic() < react_until:
+                    extra_warning = (
+                        f"No visible effect of {acted_name} yet, only {since_s:.1f} s later. The program may still be reacting: "
+                        'reply {"op":"wait"} to look again. Do not repeat the action yet.'
+                    )
+                elif not extra_warning:
+                    extra_warning = (
+                        f"{acted_name} caused NO visible change within {since_s:.1f} s. "
+                        "Do NOT repeat it — switch to a different tool (e.g. key shortcut like f3/esc/tab, click_text, type, or move_rel) or return 'stuck'."
+                    )
 
             hist_txt = "\n".join(f"- {h}" for h in history[-5:]) if history else "(none yet)"
             labels_txt = _ocr_labels_hint(work) if os.environ.get("FAST_CU_GOAL_OCR", "1") != "0" else ""
@@ -396,8 +459,37 @@ def run_local_goal(
                     "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
                 }
 
+            seen_seq = int(getattr(fr, "seq", -1))
+            if op == "wait":
+                t_wait = time.monotonic()
+                changed = _wait_for_change(rt, work, seen_seq, eff_roi, _WAIT_S, _stopped)
+                while not _stopped() and (left := t_wait + _WAIT_MIN_S - time.monotonic()) > 0:
+                    time.sleep(min(0.015, left))
+                waited_ms = round((time.monotonic() - t_wait) * 1000.0, 1)
+                trace.append({"step": i, "op": "wait", "changed": changed, "waited_ms": waited_ms, "vlm_ms": vlm_ms})
+                idle_waits = 0 if changed or _stopped() else idle_waits + 1
+                if idle_waits >= _MAX_IDLE_WAITS:
+                    return {
+                        "ok": False,
+                        "status": "stuck",
+                        "reason": f"waited {idle_waits}x in a row and nothing changed on screen",
+                        "steps_run": i + 1,
+                        "trace": trace,
+                        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                    }
+                continue
+            idle_waits = 0
+
+            sig = _action_sig(action)
+            if unanswered is not None and sig == last_sig:
+                # The same action again before the program had time to react would often undo the first one
+                # (a second press of the launcher key closes the launcher), so give it that time first.
+                left = react_until - time.monotonic()
+                if left > 0 and (_wait_for_change(rt, work, seen_seq, eff_roi, left, _stopped) or _stopped()):
+                    trace.append({"step": i, "action": action, "held_back": True, "vlm_ms": vlm_ms})
+                    continue
+
             step_dict = _map_action_to_step(action, ox, oy, ww, wh)
-            seq_before = int(getattr(fr, "seq", -1))
             res = rt.execute_step(step_dict)
             if res.get("paused"):
                 trace.append({"step": i, "action": action, "result": res, "vlm_ms": vlm_ms})
@@ -409,33 +501,24 @@ def run_local_goal(
                     "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
                 }
 
+            acted_at = time.monotonic()
+            react_until = acted_at + (_REACT_S if res.get("ok") else 0.0)  # a refused or failed action has no effect to wait for
+            shown = action.get("text") or action.get("combo") or ""
+            acted_name = f"{op}({shown})" if shown and op in ("click_text", "type", "key", "key_hold") else op
             # Brief reactive wait for a changed frame before the next VLM call
-            changed = False
-            deadline = time.monotonic() + max(0.05, float(settle_timeout_ms) / 1000.0)
-            while time.monotonic() < deadline:
-                fr2 = rt.capture.get_latest()
-                if fr2 is not None and int(getattr(fr2, "seq", -1)) != seq_before:
-                    w2, _, _ = local_vlm._crop_roi(fr2.image, eff_roi)
-                    if w2.shape == work.shape and vision.compute_frame_diff_ratio(work, w2) >= 0.0005:
-                        changed = True
-                        break
-                time.sleep(0.015)
+            changed = _wait_for_change(rt, work, seen_seq, eff_roi, max(0.05, float(settle_timeout_ms) / 1000.0), _stopped)
 
-            sig = _action_sig(action)
-            if changed:
-                last_sig = None
-                repeat_count = 0
-            elif sig == last_sig:
-                repeat_count += 1
-            else:
-                last_sig = sig
-                repeat_count = 1
-            if not changed or repeat_count >= 2:
-                extra_warning = (
-                    f"Action '{op}' was repeated ({repeat_count}x) or caused NO visible change. "
-                    "Do NOT repeat it — switch to a different tool (e.g. key shortcut like f3/esc/tab, click_text, type, or move_rel) or return 'stuck'."
-                )
-            if repeat_count >= 3 and not changed:
+            tries = repeat_count + 1 if sig == last_sig else 1
+            if not changed and tries >= 3:  # the last try gets its full time too
+                left = react_until - time.monotonic()
+                changed = left > 0 and _wait_for_change(rt, work, seen_seq, eff_roi, left, _stopped)
+                if not changed and _stopped():
+                    trace.append({"step": i, "action": action, "ok": bool(res.get("ok")), "changed": False, "vlm_ms": vlm_ms})
+                    continue
+            repeat_count = 0 if changed else tries
+            last_sig = None if changed else sig
+            unanswered = None if changed else work
+            if repeat_count >= 3:
                 trace.append({"step": i, "action": action, "ok": False, "changed": changed, "vlm_ms": vlm_ms, "auto_stuck": True})
                 return {
                     "ok": False,
@@ -446,12 +529,7 @@ def run_local_goal(
                     "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
                 }
 
-            summary = f"{op} ok={bool(res.get('ok'))} changed={changed}"
-            if op in ("click_text", "type", "key", "key_hold"):
-                val = action.get("text") or action.get("combo") or ""
-                if val:
-                    summary = f"{op}({val}) ok={bool(res.get('ok'))} changed={changed}"
-            history.append(summary)
+            history.append(f"{acted_name} ok={bool(res.get('ok'))} changed={changed}")
             trace.append(
                 {
                     "step": i,

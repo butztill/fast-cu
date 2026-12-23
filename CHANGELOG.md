@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`cu_goal` waits for slow programs**: it gave a program 250 ms to react, told the model not to repeat the action, and gave up after three tries, before many programs open a window. The model can now answer `wait` (ends at the first change on the screen, after 2 seconds at most) and is told how long ago its last action was. Repeating an action that shows no effect yet is held back for up to 1.5 seconds, because a second press often undoes the first. If nothing happens at all, `cu_goal` still stops as `stuck`, now after about 5 seconds instead of 1, plus the model's own time.
+
 ## 1.9.0 — Talk to the agent while it works, and a permission for each app
 
 - **Settings window with a permission per app**: the menu button in the overlay (or `./fast-cu-toggle settings`) sets each app to never touch, always ask, free, or the standard rules, and how long the agent waits after you used the mouse. Changes apply at once. The agent cannot reach that window or the overlay, and a settings file changed by anything else refuses all input.
