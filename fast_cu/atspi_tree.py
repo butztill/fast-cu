@@ -209,6 +209,20 @@ class AtSpiCache:
             return True
         return False
 
+    @staticmethod
+    def owner(node: TreeNode) -> tuple[int, str]:
+        """Process id and name of the application an element belongs to, as far as it tells."""
+        pid, name = 0, ""
+        try:
+            pid = int(node.raw_obj.get_process_id())
+        except Exception:
+            pass
+        try:
+            name = str(node.raw_obj.get_application().get_name() or "")
+        except Exception:
+            pass
+        return pid, name
+
     def invoke_action(self, node: TreeNode, preferred: tuple[str, ...] = ("click", "press", "toggle", "activate")) -> dict:
         """Invoke a native AT-SPI action on a cached node."""
         obj = node.raw_obj

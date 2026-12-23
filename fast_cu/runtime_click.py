@@ -116,7 +116,7 @@ class ClickMixin:
             hits = self.atspi.find_semantic(text=query, nodes=nodes) if nodes else []
             if hits:
                 node = hits[0]
-                self._gate("click", label=str(node.name or ""))
+                self._gate("click", label=str(node.name or ""), node=node)
                 act = self.atspi.invoke_action(node)
                 if act.get("ok"):
                     return {"ok": True, "matched": node.name, "role": node.role, **act}
@@ -192,7 +192,7 @@ class ClickMixin:
             hits = self.atspi.find_semantic(text=text, nodes=nodes) if nodes else []
             if hits:
                 node = hits[0]
-                self._gate("click", label=str(node.name or ""))
+                self._gate("click", label=str(node.name or ""), node=node)
                 act = self.atspi.invoke_action(node)
                 if act.get("ok"):
                     return {"ok": True, "source": "atspi_action", "matched": node.name, "role": node.role, **act}
@@ -336,7 +336,7 @@ class ClickMixin:
         return None
 
     def servo_drag(self, **kwargs: Any) -> dict:
-        self._gate("input")  # servo_drag writes to the device directly
+        self._gate("drag", dx=int(kwargs.get("dx", 0)), dy=int(kwargs.get("dy", 0)), button=str(kwargs.get("button", "left")))  # writes to the device directly
         app_id, _ = self._active_app_and_rect({})
         eff_epoch = self._active_epoch
         res = servo_drag(
@@ -421,7 +421,7 @@ class ClickMixin:
             node = self.atspi.get_by_index(int(args["element_index"]))
             if node is None:
                 return {"ok": False, "error": f"element_index {args['element_index']} not found"}, None
-            self._gate("click", label=str(node.name or ""))
+            self._gate("click", label=str(node.name or ""), node=node)
             act = self.atspi.invoke_action(node)
             if act.get("ok"):
                 res = {"ok": True, "element": node.name, **act}

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Settings window with a permission per app**: the menu button in the overlay (or `./fast-cu-toggle settings`) sets each app to never touch, always ask, free, or the standard rules, and how long the agent waits after you used the mouse. Changes apply at once. The agent cannot reach that window or the overlay, and a settings file changed by anything else refuses all input.
+- **Blocked apps are out of reach even when another window is active**: clicks, scrolls and both ends of a drag are now judged by the window they land in. Before, a click into a visible password manager went through while the browser was active. Menus and dialogs count as the window that opened them; accessibility actions and `focus_window` are covered too.
+- **Clicks without coordinates ask like clicks with them**: `cu_click` with only a button, held clicks, and strokes or drags short enough to be a click used to press "Delete" or "Send" without a question.
+- **Fewer needless questions on the `/dev/uinput` path**: a click on a browser's search field was forgotten at once, so the next Enter asked although it should not.
 - **Messages to the agent while it works**: a text field in the overlay (button "Nachricht", or `./fast-cu-toggle note` on a shortcut). A running action or `cu_watch` wait ends, and its result carries the text as `user_note`. Works with any MCP client.
 - **Waiting instead of pausing**: when you use the mouse while the agent acts, it stops, waits until you have been quiet for 3 seconds and carries on. Before, everything stayed paused until "Weiter". Mouse buttons count now too, and the keyboard where your account may read it (most systems do not allow that), and `cu_start` is covered. The pause button and shortcut work as before.
 - **Steps with `expect` stop at once** on cancel, pause, takeover or a message; they used to run to their `within_ms` limit.

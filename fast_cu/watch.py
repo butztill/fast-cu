@@ -193,9 +193,9 @@ class Watchers:
         if not win["active"]:
             x, y, width, height = when["roi"]
             for other in table:
-                if other["shown"] and other["stack"] > win["stack"] and (o := rect_of(other)) and (
+                if other["shown"] and other["stack"] > win["stack"] and not other.get("panel") and (o := rect_of(other)) and (
                     min(x + width, o[0] + o[2]) - max(x, o[0]) > 2 and min(y + height, o[1] + o[3]) - max(y, o[1]) > 2
-                ):
+                ) and not deps.is_fast_cu_window(other):
                     return None, f"covered by {other['app_id'] or 'another window'}"
         return when, "watching" if win["active"] else "watching in the background"
 

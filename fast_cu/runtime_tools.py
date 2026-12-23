@@ -23,6 +23,8 @@ class ToolMixin:
             truth = live or deps.active_window_kwin()
             return window_hit(want, truth), truth
         ok, aw = _check()
+        if refocus and not ok:
+            self._refuse_raising(want)
         for attempt in range(3 if refocus else 0):  # the chat app grabs focus back within ms: raise again, check at once
             if ok or self.user_wants_stop():  # the user is typing in the overlay: do not take the keyboard away
                 break
@@ -43,8 +45,9 @@ class ToolMixin:
             return None
         if name == "cu_start" and not bool(args.get("run_skill", True)) and not bool(args.get("plan", False)):
             return None
-        if self.policy.error:
-            return {"ok": False, "denied": True, "error": self.policy.blocked("")}
+        self.policy.refresh()
+        if why := self.policy.broken():
+            return {"ok": False, "denied": True, "error": why}
         rw = args.get("require_window")
         if rw is True:
             return {"ok": False, "error": 'require_window must be a window name (e.g. "blender") or false with unguarded_reason, not true'}
@@ -125,8 +128,9 @@ class ToolMixin:
                 return self.watchers.wait(timeout_s, self._cancel_check(self.epoch.current_epoch)), None
             if action != "add":
                 return {"ok": False, "error": "action must be add, wait, remove or list"}, None
-            if self.policy.error:
-                return {"ok": False, "denied": True, "error": self.policy.blocked("")}, None
+            self.policy.refresh()
+            if why := self.policy.broken():
+                return {"ok": False, "denied": True, "error": why}, None
             self._maybe_autostart_stream()
             return self.watchers.add(args), None
         if name == "cu_resume":

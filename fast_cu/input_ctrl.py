@@ -139,18 +139,34 @@ class _EisKbd:
 
 
 def _gated(kind: str):
-    """Ask UInputController.gate (set by the server) before producing input; it raises to refuse."""
+    """Ask UInputController.gate (set by the server) before producing input; it raises to refuse.
+
+    x/y is where a pointer action starts (None: at the pointer), dx/dy how far it drags, all in capture pixels.
+    An input made of others asks again for each (`nested`), because windows can move before the button goes down.
+    """
     def deco(fn):
         sig = inspect.signature(fn)
 
         @functools.wraps(fn)
         def wrapper(self, *a, **k):
-            if self.gate is not None:
-                args = sig.bind(self, *a, **k)
-                args.apply_defaults()
-                v = args.arguments
-                self.gate(kind, x=v.get("x"), y=v.get("y"), combo=str(v.get("combo", "")), button=str(v.get("button", "left")))
-            return fn(self, *a, **k)
+            if self.gate is None:
+                return fn(self, *a, **k)
+            args = sig.bind(self, *a, **k)
+            args.apply_defaults()
+            v = args.arguments
+            x, y, dx, dy = v.get("x", v.get("start_x")), v.get("y", v.get("start_y")), 0, 0
+            if kind == "drag":
+                dx, dy = v.get("dx", 0), v.get("dy", 0)
+                if points := v.get("points"):
+                    x, y = points[0]
+                    dx, dy = points[-1][0] - x, points[-1][1] - y
+            outer, me = self._gated_in, threading.get_ident()
+            self.gate(kind, x=x, y=y, dx=dx, dy=dy, combo=str(v.get("combo", "")), button=str(v.get("button", "left")).lower(), nested=outer == me)
+            self._gated_in = me
+            try:
+                return fn(self, *a, **k)
+            finally:
+                self._gated_in = outer
         return wrapper
     return deco
 
@@ -185,6 +201,8 @@ class UInputController:
         self._wait_cursor_pos = None
         self._get_cursor_seq = None
         self._eis = None
+        self._gated_in: Optional[int] = None  # thread inside a gated method
+        self._last_move: Optional[tuple[int, int, float]] = None  # logical target and time of the last pointer move
 
     def set_cursor_provider(self, get_fn, wait_fn=None) -> None:
         """Register a live desktop cursorPos reader so dual-monitor moves use closed-loop EV_REL."""
@@ -444,7 +462,7 @@ class UInputController:
         self.last_click_ts = time.monotonic()
         return {"ok": True, "x": x, "y": y, "count": count, "method": "uinput_pen"}
 
-    @_gated("input")
+    @_gated("drag")
     def pen_stroke(
         self,
         points: list[tuple[int, int]],
@@ -525,6 +543,23 @@ class UInputController:
             int(round(max(0.0, min(float(self._screen_h - 1), ly)))),
         )
 
+    def to_capture(self, lx: float, ly: float) -> tuple[int, int]:
+        """Logical desktop position as a pixel of the captured picture (may lie outside it, on another monitor)."""
+        return (
+            int(round((lx - self._offset_x) * self._capture_w / max(1, self._logical_w))),
+            int(round((ly - self._offset_y) * self._capture_h / max(1, self._logical_h))),
+        )
+
+    def cursor(self) -> Optional[tuple[int, int]]:
+        """Logical pointer position. KWin reports a move a few ms late, so right after one wait for the report."""
+        pos = self._get_cursor_pos() if callable(self._get_cursor_pos) else None
+        if pos is not None and self._last_move is not None:
+            tx, ty, at = self._last_move
+            while time.monotonic() - at < 0.05 and max(abs(pos[0] - tx), abs(pos[1] - ty)) > 2:
+                time.sleep(0.002)
+                pos = self._get_cursor_pos() or pos
+        return pos
+
     def _move_via_rel_closed_loop(self, tx: int, ty: int, tol: int = 2, max_iters: int = 18) -> bool:
         """Move pointer to exact logical desktop (tx, ty) via EV_REL + KWin cursorPos feedback."""
         if not callable(self._get_cursor_pos) or not self._ensure_rel_open():
@@ -592,12 +627,13 @@ class UInputController:
     def set_eis_backend(self, eis_backend) -> None:
         self._eis = eis_backend
 
-    @_gated("input")
+    @_gated("move")
     def move_to(self, x: int, y: int) -> dict:
         """Move pointer without clicking (prefers Wayland EIS <0.1ms when active, else EV_REL/EV_ABS)."""
         if self._eis is not None and self._eis.ready():
             tx, ty = self._to_logical(x, y) if self._layout_detected else (int(x), int(y))
             if self._eis.move_abs(tx, ty):
+                self._last_move = (tx, ty, time.monotonic())
                 return {"ok": True, "x": x, "y": y, "logical": [tx, ty], "method": "eis_abs"}
         if self._layout_detected and callable(self._get_cursor_pos):
             tx, ty = self._to_logical(x, y)
@@ -610,9 +646,10 @@ class UInputController:
         self._ui.write(e.EV_ABS, e.ABS_X, ax)
         self._ui.write(e.EV_ABS, e.ABS_Y, ay)
         self._ui.syn()
+        self._last_move = (*self._to_logical(x, y), time.monotonic())
         return {"ok": True, "x": x, "y": y, "method": "uinput_move"}
 
-    @_gated("input")
+    @_gated("scroll")
     def scroll(self, dy: int = 0, dx: int = 0, x: Optional[int] = None, y: Optional[int] = None) -> dict:
         """Send wheel scroll events (prefers Wayland EIS when active, else dedicated relmouse uinput)."""
         if x is not None and y is not None:
@@ -664,7 +701,7 @@ class UInputController:
                 time.sleep(delay_s)
         return sent_x, sent_y, cancelled
 
-    @_gated("input")
+    @_gated("move")
     def move_relative(
         self,
         dx: int,
@@ -738,7 +775,7 @@ class UInputController:
             return {"ok": False, "paused": True, "cancelled": True, "button": button, "method": "uinput_relmouse"}
         return {"ok": True, "button": button, "count": n, "hold_ms": int(hold_ms), "method": "uinput_relmouse"}
 
-    @_gated("input")
+    @_gated("drag")
     def drag_relative(
         self,
         dx: int,
@@ -963,7 +1000,7 @@ class UInputController:
         self.last_click_ts = time.monotonic()
         return {"ok": True, "x": x, "y": y, "button": button, "count": count, "method": "uinput"}
 
-    @_gated("input")
+    @_gated("drag")
     def stroke(
         self,
         points: list[tuple[int, int]],

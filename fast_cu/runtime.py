@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional
 
@@ -26,7 +27,7 @@ from .runtime_observe import ObserveMixin
 from .runtime_steps import StepMixin
 from .runtime_text import TextMixin
 from .runtime_tools import ToolMixin
-from .safety import SafetyGuard
+from .safety import GHOST_CURSOR_PX, SafetyGuard
 from .servo import CausalCorrelator
 from .skills import SkillStore
 from .ui_map import UiMapStore
@@ -36,6 +37,7 @@ _SEARCH_LABEL = r"\W*(?:\w\s)?(?:search|such(?:e|en|begriff)|durchsuchen)\b"
 _FOCUS_SEARCH = [key_names(c) for c in ("ctrl+l", "alt+d", "ctrl+t", "ctrl+k", "ctrl+f")]
 _EDIT_KEYS = [key_names(c) for c in ("ctrl+a", "ctrl+v", "backspace", "delete", "home", "end")]
 _SEARCH_FIELD_TTL_S = 30.0
+_READ_W, _READ_H = 180, 36  # around the pointer, to recognise the button under it
 _USER_WAIT_S = 20.0  # then the call returns, because MCP clients give up on calls that take too long
 
 
@@ -140,36 +142,118 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         except Exception:
             pass
 
-    def _active_app_id(self) -> str:
+    def _active_window(self) -> dict:
         aw = deps.active_window_kwin() or {}
         if isinstance(aw.get("window"), dict):
             aw = aw["window"]
-        return str(aw.get("app_id") or "")
+        return aw
 
-    def _gate(self, kind: str, x: Optional[int] = None, y: Optional[int] = None, combo: str = "", button: str = "left", label: str = "") -> None:
-        """Every input passes here; raises Denied. Settings come from the user's policy file, never from tool arguments."""
-        app = self._active_app_id()
-        if why := self.policy.blocked(app):
-            raise Denied(why)
+    def _active_names(self) -> tuple[str, str]:
+        aw = self._active_window()
+        return str(aw.get("app_id") or ""), str(aw.get("desktop") or "")
+
+    def _refuse(self, win: dict, where: str = "") -> None:
+        """Raise Denied if the agent may not touch this window, or the window whose dialog or menu it is."""
+        if deps.is_fast_cu_window(win):
+            raise Denied(f"{where}the fast-cu bar and its settings belong to the user; ask them if they are in the way")
+        why = self.policy.blocked(str(win.get("app_id") or ""), str(win.get("desktop") or ""))
+        for parent in win.get("parents") or []:
+            if why or not any(parent.values()):
+                break
+            why = replace(self.policy, allow_apps=[]).blocked(parent["app_id"], parent["desktop"])
+        if why:
+            raise Denied(where + why)
+
+    def _windows_at(self, spot: tuple[float, float]) -> list[dict]:
+        """The window that a click at this logical position lands in. Empty: the desktop, or KWin does not answer."""
+        if (table := deps.window_table_kwin()) is not None:
+            wins = sorted((w for w in table[0] if w["shown"]), key=lambda w: w["stack"], reverse=True)
+        else:  # the stacking order is unknown: take every window there
+            wins = [w for w in deps.list_windows_kwin() if not w.get("minimized")]
+        hits = [w for w in wins if w["x"] <= spot[0] < w["x"] + w["w"] and w["y"] <= spot[1] < w["y"] + w["h"]
+                # the ghost cursor lets clicks through
+                and not ((w["w"], w["h"]) == (GHOST_CURSOR_PX, GHOST_CURSOR_PX) and deps.is_fast_cu_window(w))]
+        return hits[:1] if table is not None else hits
+
+    def _refuse_raising(self, query: str) -> None:
+        """Bringing a never-touch window to the front is touching it. `query` is as for require_window."""
+        table = deps.window_table_kwin()
+        want = query.lower().removeprefix("title:").strip()
+        hits = [w for w in (table[0] if table else []) if w.get("target") and want in f"{w['app_id']} {w['caption']}".lower()]
+        reasons = [self.policy.blocked(w["app_id"], str(w.get("desktop") or "")) for w in hits]
+        if hits and all(reasons):
+            raise Denied(reasons[0])
+
+    def _read_at(self, x: int, y: int) -> str:
+        """The text under a point of the captured picture; icon-only buttons stay unrecognised."""
+        cached = self.capture.get_latest()
+        if cached is None or not (0 <= x < cached.image.shape[1] and 0 <= y < cached.image.shape[0]):
+            return ""
+        return str(grounding.ocr_read_text(cached.image, roi=[x - _READ_W // 2, y - _READ_H // 2, _READ_W, _READ_H]).get("text", ""))
+
+    def _gate(self, kind: str, x: Optional[int] = None, y: Optional[int] = None, dx: int = 0, dy: int = 0, combo: str = "",
+              button: str = "left", label: str = "", node: Any = None, nested: bool = False) -> None:
+        """Every input passes here; raises Denied. Rules come from the user's policy and settings, never from tool arguments.
+
+        x/y/dx/dy as in input_ctrl._gated; `node` is an accessibility element that is pressed without the pointer.
+        """
+        self.policy.refresh()
+        win = self._active_window()
+        self._refuse(win)
         if deps.confirm_pending_elsewhere():
             raise Denied("a confirmation dialog of another fast-cu instance is open")
-        if not self.policy.confirm or self._approved:
+        spot = None
+        if node is not None:
+            pid, name = self.atspi.owner(node)
+            table = deps.window_table_kwin()
+            theirs = [w for w in (table[0] if table else deps.list_windows_kwin()) if pid and w.get("pid") == pid and w.get("target", True)]
+            theirs = theirs or [{**({"app_id": name} if name else win), "pid": pid}]
+            for w in theirs:
+                self._refuse(w)
+            win = theirs[0]
+        elif kind in ("click", "drag", "scroll"):
+            spot = self.uinput._to_logical(x, y) if x is not None and y is not None else self.uinput.cursor()
+            if spot is not None:
+                win = self._refuse_at(spot, dx, dy) or win
+        app, desktop = str(win.get("app_id") or ""), str(win.get("desktop") or "")
+        if nested or self._approved or not self.policy.asks(app, desktop):
             return
         risk = None
         if kind == "key":
             held = {n for n in MODIFIERS if getattr(self.uinput._ecodes, n, None) in self.uinput._held_ui_keys}
-            risk = self.policy.key_risk(combo, app, held) or (self._enter_risk(app) if is_enter(combo) else None)
+            risk = self.policy.key_risk(combo, app, held, desktop) or (self._enter_risk(app) if is_enter(combo) else None)
             self._track_focus_key(combo, app)
-        elif kind == "click" and button == "left":
-            if not label and x is not None and y is not None and (cached := self.capture.get_latest()) is not None:
-                # read what is under the pointer ourselves; icon-only buttons stay unrecognised
-                label = str(grounding.ocr_read_text(cached.image, roi=[int(x) - 90, int(y) - 18, 180, 36]).get("text", ""))
+        elif button == "left" and (kind == "click" or kind == "drag" and abs(dx) <= _READ_W // 2 and abs(dy) <= _READ_H // 2):
+            # a drag this short may start and end on the same button, which is a click
+            if not label and spot is not None:
+                label = self._read_at(*(int(v) for v in ((x, y) if x is not None and y is not None else self.uinput.to_capture(*spot))))
             risk = self.policy.text_risk(label)
         if kind == "click":
             is_search = button == "left" and is_browser(app) and re.match(_SEARCH_LABEL, label, re.IGNORECASE)
             self._search_field = (app, time.monotonic()) if is_search else None
         if risk:
             self._confirm(risk, app)
+            if spot is not None:
+                self._still_there(spot, dx, dy, app)
+
+    def _refuse_at(self, spot: tuple[float, float], dx: int = 0, dy: int = 0) -> Optional[dict]:
+        """Refuse a pointer action that starts, or drops something, where the agent may not go. Returns the window at the start, if known."""
+        first = None
+        stacked = deps.window_table_kwin() is not None
+        ui = self.uinput
+        for end in [spot, (spot[0] + dx * ui._logical_w / ui._capture_w, spot[1] + dy * ui._logical_h / ui._capture_h)][: 2 if dx or dy else 1]:
+            for w in self._windows_at(end):
+                self._refuse(w, "" if w.get("active") else "nothing was sent, another window lies at that position: ")
+                first = first or (w if stacked and end is spot else None)
+        return first
+
+    def _still_there(self, spot: tuple[float, float], dx: int, dy: int, app: str) -> None:
+        """After the user said yes: the same app must still lie there. The dialog itself needs a moment to go."""
+        deadline = time.monotonic() + 1.0
+        while (now := self._refuse_at(spot, dx, dy)) is not None and str(now.get("app_id") or "") != app:
+            if time.monotonic() > deadline:
+                raise Denied(f"another window lies there now ({now.get('app_id')}); nothing was sent")
+            time.sleep(0.02)
 
     def _track_focus_key(self, combo: str, app: str) -> None:
         keys = key_names(combo)
@@ -300,7 +384,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
             "paused": self.safety.is_paused(),
             "pause_file": str(self.safety.pause_file),
             "background_routes": ["atspi", "dbus"],
-            "policy": {"file": self.policy.path or "defaults", "error": self.policy.error, "confirm": self.policy.confirm},
+            "policy": {"file": self.policy.path or "defaults", "error": self.policy.broken() or "", "confirm": self.policy.confirm, "apps_set_by_user": self.policy.apps},
             "pipewire": self.capture.status(),
             "uinput": self.uinput.status(),
             "eis": self.eis.status(),

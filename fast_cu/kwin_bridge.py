@@ -37,6 +37,31 @@ _SEQ_LOCK = threading.Lock()
 _BUS = None
 _SINK_IFACE = None
 
+# KWin names a menu after its program file ("python3.14"), so a menu counts as the window that opened it. Dialogs keep
+# their own name (a file chooser belongs to the desktop portal), and `parents` says whose dialog it is.
+_JS_APP = """
+function appOf(w) {
+    while (w.popupWindow && w.transientFor) w = w.transientFor;
+    return w;
+}
+function describe(w, o) {
+    var g = w.frameGeometry, app = appOf(w), parents = [];
+    for (var p = w.transientFor, i = 0; p && i < 8; p = p.transientFor, i++) {
+        parents.push({app_id: String(p.resourceClass || ""), desktop: String(p.desktopFileName || "")});
+    }
+    o.caption = String(w.caption || "");
+    o.app_id = String(app.resourceClass || "");
+    o.desktop = String(app.desktopFileName || "");
+    o.parents = parents;
+    o.pid = w.pid || 0;
+    o.x = Math.round(g.x);
+    o.y = Math.round(g.y);
+    o.w = Math.round(g.width);
+    o.h = Math.round(g.height);
+    return o;
+}
+"""
+
 _SINK_XML = """
 <node>
   <interface name="dev.fastcu.WindowSink">
@@ -256,25 +281,17 @@ def _ensure_focus_watcher() -> bool:
         # Clean up any stale watcher left from a previous hot-reload
         _unload_script(_WATCH_SCRIPT_NAME)
 
-        js = f"""
+        js = _JS_APP + f"""
 function __fastcuReport(w) {{
     if (!w) {{
         callDBus("{sender}", "{obj_path}", "dev.fastcu.WindowSink", "ReportActive", "null");
         return;
     }}
-    var g = w.frameGeometry;
-    callDBus("{sender}", "{obj_path}", "dev.fastcu.WindowSink", "ReportActive", JSON.stringify({{
-        caption: String(w.caption || ""),
-        app_id: String(w.resourceClass || ""),
-        pid: w.pid || 0,
+    callDBus("{sender}", "{obj_path}", "dev.fastcu.WindowSink", "ReportActive", JSON.stringify(describe(w, {{
         active: true,
         normal: !!w.normalWindow,
-        minimized: !!w.minimized,
-        x: Math.round(g.x),
-        y: Math.round(g.y),
-        w: Math.round(g.width),
-        h: Math.round(g.height)
-    }}));
+        minimized: !!w.minimized
+    }})));
 }}
 function __fastcuCursor() {{
     var p = workspace.cursorPos;
@@ -340,7 +357,7 @@ def _on_table_report(raw: str) -> None:
 
 def window_table_kwin() -> Optional[tuple[list[dict], float]]:
     """Every window that can hold or cover content, with its place in the stack, kept current by a KWin script
-    started on first use. `target` marks normal windows and dialogs; the rest (popups, notifications) only covers.
+    started on first use. `target` marks normal windows and dialogs; the rest (popups, panels, notifications) only covers.
 
     Returns (windows, time of the last layout change), or None where KWin does not answer.
     """
@@ -372,7 +389,7 @@ def _start_window_table() -> bool:
         invocation.return_value(None)
 
     bus.register_object(obj_path, iface_info, _on_method, None, None)
-    js = f"""
+    js = _JS_APP + f"""
 function send(o) {{ callDBus("{sender}", "{obj_path}", "dev.fastcu.WindowSink", "ReportWindow", JSON.stringify(o)); }}
 function onCurrent(list, current) {{
     // an empty list means "on all desktops" (or activities)
@@ -383,27 +400,24 @@ function onCurrent(list, current) {{
     return false;
 }}
 function report(w) {{
-    var g = w.frameGeometry;
-    send({{
+    send(describe(w, {{
         id: String(w.internalId),
-        caption: String(w.caption || ""),
-        app_id: String(w.resourceClass || ""),
         active: !!w.active,
         shown: !w.minimized && !w.hidden && onCurrent(w.desktops, workspace.currentDesktop) && onCurrent(w.activities, workspace.currentActivity),
         target: !!(w.normalWindow || w.dialog),
-        stack: w.stackingOrder,
-        x: Math.round(g.x), y: Math.round(g.y), w: Math.round(g.width), h: Math.round(g.height)
-    }});
+        panel: !!w.dock,
+        stack: w.stackingOrder
+    }}));
 }}
 var tracked = {{}};
 function track(w) {{
-    if (!w || w.deleted || String(w.caption) === "fast-cu") return;
-    if (!(w.normalWindow || w.dialog || w.utility || w.popupWindow || w.notification || w.criticalNotification)) return;
+    if (!w || w.deleted) return;
+    if (!(w.normalWindow || w.dialog || w.utility || w.popupWindow || w.appletPopup || w.notification || w.criticalNotification || w.dock)) return;
     var id = String(w.internalId);
     tracked[id] = w;
     var again = function() {{ if (tracked[id]) report(w); }};
     ["frameGeometryChanged", "stackingOrderChanged", "minimizedChanged", "hiddenChanged", "activeChanged",
-     "captionChanged", "desktopsChanged", "activitiesChanged"].forEach(function(s) {{ if (w[s]) w[s].connect(again); }});
+     "captionChanged", "desktopsChanged", "activitiesChanged", "transientChanged"].forEach(function(s) {{ if (w[s]) w[s].connect(again); }});
     report(w);
 }}
 function reportAll() {{ for (var id in tracked) report(tracked[id]); }}
@@ -427,6 +441,15 @@ send({{ready: true}});
         return True
     _unload_script(_TABLE_SCRIPT_NAME)
     return False
+
+
+def is_fast_cu_window(win: Optional[dict]) -> bool:
+    """The bar, its text field and the settings window belong to the user. KWin knows them only by their process."""
+    try:
+        args = Path(f"/proc/{int((win or {}).get('pid') or 0)}/cmdline").read_bytes().split(b"\0")
+    except (OSError, ValueError):
+        return False
+    return b"fast_cu.overlay" in args or b"fast_cu.settings_window" in args
 
 
 def screen_locked() -> bool:
@@ -490,24 +513,13 @@ def list_windows_kwin(timeout_s: float = 1.5) -> list[dict]:
 
     reg_id = bus.register_object(obj_path, iface_info, _on_method, None, None)
 
-    js = f"""
+    js = _JS_APP + f"""
 var out = [];
 var wins = workspace.windowList();
 for (var i = 0; i < wins.length; i++) {{
     var w = wins[i];
     if (!w.normalWindow) continue;
-    var g = w.frameGeometry;
-    out.push({{
-        caption: String(w.caption || ""),
-        app_id: String(w.resourceClass || ""),
-        pid: w.pid || 0,
-        active: !!w.active,
-        minimized: !!w.minimized,
-        x: Math.round(g.x),
-        y: Math.round(g.y),
-        w: Math.round(g.width),
-        h: Math.round(g.height)
-    }});
+    out.push(describe(w, {{active: !!w.active, minimized: !!w.minimized}}));
 }}
 callDBus("{sender}", "{obj_path}", "dev.fastcu.WindowSink", "Report", JSON.stringify(out));
 """
@@ -546,6 +558,11 @@ callDBus("{sender}", "{obj_path}", "dev.fastcu.WindowSink", "Report", JSON.strin
         return json.loads(raw)
     except Exception:
         return []
+
+
+def main() -> None:
+    """Print the open windows as JSON. The settings window asks this way: a watcher thread would share GTK's main loop."""
+    print(json.dumps(list_windows_kwin()))
 
 
 def active_window_kwin() -> Optional[dict]:
@@ -654,3 +671,7 @@ for (var i = 0; i < wins.length; i++) {{
     if win and win.get("active"):
         return {"ok": True, "window": win}
     return {"ok": win is not None, "window": win}
+
+
+if __name__ == "__main__":
+    main()
