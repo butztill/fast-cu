@@ -400,7 +400,9 @@ function onCurrent(list, current) {{
     return false;
 }}
 function report(w) {{
+    var b = w.bufferGeometry;
     send(describe(w, {{
+        surface: b ? [b.x, b.y] : null,
         id: String(w.internalId),
         active: !!w.active,
         shown: !w.minimized && !w.hidden && onCurrent(w.desktops, workspace.currentDesktop) && onCurrent(w.activities, workspace.currentActivity),

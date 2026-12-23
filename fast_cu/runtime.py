@@ -51,7 +51,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         except ValueError:
             target_fps = 144
         self.capture = PipeWireFrameCache(target_fps=target_fps)
-        self.atspi = AtSpiCache()
+        self.atspi = AtSpiCache(self._element_bounds)
         self.uinput = UInputController()
         self.uinput.set_cursor_provider(deps.cursor_pos_kwin, deps.wait_cursor_pos_update)
         self.uinput._get_cursor_seq = kwin_bridge.cursor_seq
@@ -382,8 +382,21 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
             and self.uinput._capture_h == f.height
         ):
             return
-        if not self.uinput.detect_kde_layout(f.width, f.height):
+        if not self.uinput.detect_kde_layout(f.width, f.height, self.capture.stream_position):
             self.uinput.set_screen_size(f.width, f.height)
+
+    def _element_bounds(self, pid: int, title: str, box: tuple[int, int, int, int]) -> Optional[tuple[int, int, int, int]]:
+        """An element's place in the captured picture. `box` counts from the surface its window is drawn on.
+        None if it is not clear which window that is."""
+        wins = [w for w in (deps.window_table_kwin() or ([], 0.0))[0] if pid and w.get("pid") == pid and w.get("target") and w.get("surface")]
+        if len(wins) > 1:
+            wins = [w for w in wins if title and str(w.get("caption") or "").startswith(title)]
+        if len(wins) != 1:
+            return None
+        self._sync_screen_size()
+        left, top = wins[0]["surface"][0] + box[0], wins[0]["surface"][1] + box[1]
+        (x0, y0), (x1, y1) = self.uinput.to_capture(left, top), self.uinput.to_capture(left + box[2], top + box[3])
+        return x0, y0, x1 - x0, y1 - y0
 
     def _cancel_check(self, epoch: Optional[int] = None):
         """Return a fast cancel predicate True on PAUSE or stale/cancelled epoch."""

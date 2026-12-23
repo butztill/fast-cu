@@ -190,6 +190,7 @@ class PipeWireFrameCache:
         self._thread: Optional[threading.Thread] = None
         self._session_handle: Optional[str] = None
         self._node_id: Optional[int] = None
+        self.stream_position: Optional[tuple[int, int]] = None  # logical top left of the captured screen, if the portal says
         self._frame_cond = threading.Condition(self._lock)
 
     @property
@@ -383,6 +384,8 @@ class PipeWireFrameCache:
                         loop.quit()
                         return
                     node_id = int(streams[0][0])
+                    position = streams[0][1].get("position")
+                    self.stream_position = (int(position[0]), int(position[1])) if position else None
                     state["node_id"] = node_id
                     self._node_id = node_id
                     self._session_handle = state["session"]

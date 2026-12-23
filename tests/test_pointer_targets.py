@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -106,6 +107,65 @@ class TestHeldClick(_PointerTest):
         self.assertTrue(res["ok"])
         self.assertEqual(calls, [("move", 100, 50), ("hold", 300)])
         self.assertFalse(self.rt.click({"text": "Save", "hold_ms": 300})[0]["ok"])
+
+
+class _Element:
+    """The few AT-SPI calls that snapshot() makes, as an app with one button answers them."""
+
+    def __init__(self, role, name, toolkit=("Qt", "6.8"), box=(72, 32, 100, 30), pid=42, children=()):
+        self.role, self.name, self.toolkit, self.box, self.pid, self.children = role, name, toolkit, box, pid, children
+
+    def get_role_name(self): return self.role
+    def get_name(self): return self.name
+    def get_toolkit_name(self): return self.toolkit[0]
+    def get_toolkit_version(self): return self.toolkit[1]
+    def get_process_id(self): return self.pid
+    def get_component_iface(self): return self
+    def get_extents(self, coords): return SimpleNamespace(**dict(zip(("x", "y", "width", "height"), self.box if coords == "window" else (0, 0, 9, 9))))
+    def get_child_count(self): return len(self.children)
+    def get_child_at_index(self, i): return self.children[i]
+
+
+class TestElementPositions(_PointerTest):
+    def bounds(self, toolkit=("Qt", "6.8"), role="button", title="Notes", box=(72, 32, 100, 30), windows=None):
+        button = _Element(role, "Open", toolkit, box)
+        app = _Element("application", "app", toolkit, children=[_Element("frame", title, toolkit, (0, 0, 500, 400), children=[button])])
+        coords = SimpleNamespace(CoordType=SimpleNamespace(WINDOW="window", SCREEN="screen"), get_desktop=lambda _i: _Element("desktop", "", children=[app]))
+        windows = windows or [_win("app", 1417, 91, 500, 400, 1, pid=42, caption="Notes", surface=[1391, 68])]
+        with patch.object(self.rt.atspi, "_ensure_atspi", return_value=coords), \
+             patch("fast_cu.deps.window_table_kwin", return_value=(windows, 0.0)):
+            nodes = self.rt.atspi.snapshot()
+        return next(n.bounds for n in nodes if n.name == "Open")
+
+    def test_position_is_the_window_plus_the_place_in_it(self):
+        self.assertEqual(self.bounds(), (1463, 100, 100, 30))
+        self.assertEqual(self.bounds(("gtk", "3.24.43")), (1463, 100, 100, 30))
+        ui = self.rt.uinput  # the captured monitor starts at 1280 and has 1.5 pixels per logical one
+        ui._offset_x, ui._logical_w, ui._logical_h = 1280, 1600 / 1.5, 600
+        self.assertEqual(self.bounds(), (274, 150, 150, 45))
+
+    def test_no_position_is_better_than_a_wrong_one(self):
+        self.assertIsNone(self.bounds(("GTK", "4.16")))
+        self.assertIsNone(self.bounds(("gtk", "3.24.43"), role="menu item"))
+        self.assertIsNone(self.bounds(box=(0, 0, 100, 30)))
+        two = [_win("app", x, 0, 500, 400, 1, pid=42, caption=c, surface=[x, 0]) for x, c in ((0, "Notes"), (600, "Letters"))]
+        self.assertEqual(self.bounds(windows=two, title="Letters"), (672, 32, 100, 30))
+        self.assertIsNone(self.bounds(windows=two, title="Other"))
+
+
+class TestSameSizeMonitors(unittest.TestCase):
+    def test_the_captured_position_decides(self):
+        outputs = [{"connected": True, "enabled": True, "size": {"width": 1280, "height": 800}, "pos": {"x": x, "y": 0}} for x in (1280, 0)]
+        answer = SimpleNamespace(returncode=0, stdout=json.dumps({"outputs": outputs}))
+        ui = FastCuRuntime().uinput
+        with patch("fast_cu.input_ctrl.shutil.which", return_value="/usr/bin/kscreen-doctor"), \
+             patch("fast_cu.input_ctrl.subprocess.run", return_value=answer):
+            for x in (0, 1280):
+                self.assertTrue(ui.detect_kde_layout(1280, 800, (x, 0)))
+                self.assertEqual(ui._offset_x, x)
+            self.assertNotIn("warning", ui.status())
+            ui.detect_kde_layout(1280, 800)
+            self.assertIn("warning", ui.status())
 
 
 class TestRegions(unittest.TestCase):

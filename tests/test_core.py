@@ -4123,7 +4123,7 @@ class TestPolicy(unittest.TestCase):
         rt.capture.inject_frame(frame)
         win = {"app_id": "firefox", "caption": "Page", "x": 503, "y": 81, "w": 913, "h": 1018}
 
-        def detect(w, h):
+        def detect(w, h, _position=None):
             rt.uinput.set_monitor_mapping(3968, 1152, capture_w=w, capture_h=h)
             return True
 
