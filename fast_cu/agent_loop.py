@@ -54,6 +54,7 @@ _DONE_QUESTION = (
 _DONE_IF_CLAIMED = 0.2  # enough if the model says itself that it is done
 _LIKELY_DONE = 0.3  # enough when nothing works any more, or an action is about to be repeated
 _CLEARLY_DONE = 0.8  # enough to stop although the model has not said that it is done
+_MUST_FLIP = 0.68  # GUI-Owl-1.5-4B, 86 cases: at least 0.74 where a switch had to change, at most 0.62 where not
 _MAX_REVIEWS = 3  # looks back when the model is stuck or goes in circles; a rejected "done" has its own limit
 _MAX_READ_AREA = 0.4  # part of the picture that is read after a change; a whole new page takes too long and is seen anyway
 _MAX_ZOOM_PIXELS = 300_000
@@ -457,12 +458,6 @@ def _only_moved_focus(before: np.ndarray, after: np.ndarray) -> bool:
     return 0 < len(boxes) <= 4 and all(is_frame(*box) for box in boxes)
 
 
-def _switch_key(control: controls.Control, shown: list[controls.Control]) -> tuple:
-    """Recognises a switch again: by its name, or by its place too if others have the same name."""
-    alone = control.name and controls.named(shown, control.name) is not None
-    return (control.role, control.name) if alone else (control.role, control.name, control.box)
-
-
 def _label_at(image: np.ndarray, x: int, y: int) -> tuple[str, str]:
     """The words at a point, and those to the left of them, which tell rows with equal buttons apart. "" where there are none."""
     texts = _texts_near(image, x, y, 24)
@@ -546,7 +541,6 @@ def run_local_goal(
     misses = 0  # clicks in a row that did nothing
     achieved: list[str] = []  # names of all actions that had an effect
     repeat_held: set[tuple] = set()  # actions that were already held back once because they had worked before
-    flipped: set[tuple] = set()  # switches that this run has already set
     wrong_row: set[str] = set()  # risky clicks held back because the goal names something else
     risky_done: list[tuple[str, np.ndarray]] = []  # delete, send and similar buttons that had an effect, with the picture before
     same_in_a_row = 0  # also counts actions that had an effect
@@ -660,6 +654,13 @@ def run_local_goal(
             question = _DONE_QUESTION.format(goal=goal_text, done=done_so_far)
             unnoticed = (picture, _p_yes(question, jpeg_b64))
         return unnoticed[1] >= enough
+
+    def _must_flip(control: controls.Control, jpeg_b64: str) -> bool:
+        """Whether the goal needs a switch changed. The model often clicks a switch that is right already, but knows it when asked."""
+        name = control.name.replace('"', "'")
+        state, other = ("on", "off") if control.on else ("off", "on")
+        question = f'Goal: {goal_text}\nThe switch "{name}" is {state} now. To reach the goal, does it have to be turned {other}? Reply ONLY YES or NO:'
+        return _p_yes(question, jpeg_b64) >= _MUST_FLIP
 
     def _goal_reached(picture: np.ndarray, jpeg_b64: str) -> bool:
         """Strict yes/no question about the goal; anything unclear is a no. Asked once per picture."""
@@ -1050,12 +1051,31 @@ def run_local_goal(
                     )
                     continue
             # One lamp was asked for unless the goal gives a number.
-            switch = _switch_key(control, _controls(work)) if control is not None and control.flips else None
-            flips_back = switch is not None and switch in flipped
-            if flips_back:
-                key = (switch,)
-                worked = True
-            too_often = len(key) == 1 and (flips_back or what in achieved) and not re.search(r"\b\d{1,3}\b", re.sub(_QUOTED, "", goal_text))
+            needed = control is not None and control.flips and bool(control.name) and verify_done and _must_flip(control, enc["data_base64"])
+            if needed:
+                worked = False  # it got into the wrong state, so this click is no repeat
+            elif control is not None and control.flips and control.name and verify_done:
+                state, other = ("on", "off") if control.on else ("off", "on")
+                if _goal_reached(work, enc["data_base64"]):
+                    return _finished(i, _UNNOTICED, vlm_ms)
+                if (held := (control.role, control.name, control.on)) in repeat_held:
+                    trace.append({"step": i, "op": "stuck", "reason": "switch is right", "vlm_ms": vlm_ms})
+                    return {
+                        "ok": False,
+                        "status": "stuck",
+                        "reason": f'"{control.name}" is {state}, which looks right for this goal, so it was not turned {other}. Check the screen: the goal may be reached.',
+                        "steps_run": i + 1,
+                        "trace": trace,
+                        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                    }
+                repeat_held.add(held)
+                trace.append({"step": i, "action": action, "held_back": True, "vlm_ms": vlm_ms})
+                extra_warning = (
+                    f'"{control.name}" is {state} already, and a click would turn it {other}. Leave it as it is. '
+                    "Do the part of the goal that is still missing, or reply done."
+                )
+                continue
+            too_often = not needed and len(key) == 1 and what in achieved and not re.search(r"\b\d{1,3}\b", re.sub(_QUOTED, "", goal_text))
             if (worked or next_row or sent_before) and (key not in repeat_held or risky or too_often):
                 if key in repeat_held:
                     trace.append({"step": i, "op": "stuck", "reason": "risky repeat", "vlm_ms": vlm_ms})
@@ -1073,8 +1093,6 @@ def run_local_goal(
                 extra_warning = f"{what} worked already{f': {last_effect}' if last_effect else ''}. " + (
                     "Once more could hit something else. Reply done if the goal is reached."
                     if risky
-                    else f'It is {"on" if control.on else "off"} now, and one more click would change it back. Do the part of the goal that is still missing, or reply done.'
-                    if flips_back
                     else f'For another row use click_text "{button}" beside the name in that row. Reply done if nothing is missing.'
                     if beside
                     else "Do the part of the goal that is still missing, or reply done. Repeat it only if the goal needs it once more."
@@ -1117,8 +1135,6 @@ def run_local_goal(
                 advice = ""
                 done_before = [*done_before, (sig, work)][-_CIRCLE_STEPS:]
                 achieved.append(what)
-                if switch is not None:
-                    flipped.add(switch)
                 misses = int(op == "scroll")  # looking further down, one more miss is enough to go on
                 if risky:
                     risky_done.append((button.casefold(), work))

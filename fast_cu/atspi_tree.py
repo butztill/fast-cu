@@ -362,6 +362,7 @@ class AtSpiCache:
                 return
 
             states: list[str] = []
+            tells_states = False
             try:
                 st = obj.get_state_set()
                 for st_enum, st_label in [
@@ -377,10 +378,11 @@ class AtSpiCache:
                 ]:
                     if st.contains(st_enum):
                         states.append(st_label)
+                tells_states = True
             except Exception:
                 pass
 
-            if visible_only and depth > 0 and states and "showing" not in states:
+            if visible_only and depth > 0 and tells_states and "showing" not in states:
                 return  # such as closed menus and hidden pages
 
             actions: list[str] = []

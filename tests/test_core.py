@@ -2538,7 +2538,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         # Ensure lazy full-frame conversion was NOT triggered
         self.assertIsNone(fr._image)
 
-    def _run_goal(self, model, on_step=None, review="", reviews=None, screen=(100, 120), goal_reached=None, first=None, **kwargs):
+    def _run_goal(self, model, on_step=None, review="", reviews=None, screen=(100, 120), goal_reached=None, first=None, must_flip=None, **kwargs):
         """Run cu_goal on a black screen. model(image) gives the next action, on_step(rt, step) plays the program.
 
         `review` is the model's reply whenever it checks its work; those questions are collected in `reviews`.
@@ -2561,6 +2561,8 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
 
         def _chat(_url, payload, **_kw):
             text = payload["messages"][-1]["content"][1]["text"]
+            if "have to be turned" in text:
+                return {"choices": [{"message": {"content": "YES" if must_flip(text) else "NO"}}]}, 1.0
             if "YES or NO" in text:
                 return {"choices": [{"message": {"content": "YES" if goal_reached(rt.capture.get_latest().image) else "NO"}}]}, 1.0
             if '"seen"' in text:
@@ -2869,19 +2871,23 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         self.assertIn('Switches now: On: "Bluetooth". Off: "Wi-Fi".', prompts[0])
         self.assertIn('"Wi-Fi" is now on', prompts[1])
 
-    def test_goal_does_not_turn_a_switch_back(self):
-        on = {"Wi-Fi": False, "Bluetooth": True}
-        click = {"op": "click", "x": 137, "y": 275}
-        res, steps, prompts, _ = self._run_goal_with_switches(iter([click] * 5), on)
-        self.assertEqual((res["status"], len(steps), on["Wi-Fi"]), ("stuck", 1, True))
-        self.assertIn("one more click would change it back", prompts[2])
+    def test_goal_leaves_a_switch_alone_that_is_right(self):
+        wifi_off = {"must_flip": lambda question: '"Wi-Fi" is off' in question, "goal_reached": lambda _image: False}
+        by_place, by_name = {"op": "click", "x": 137, "y": 275}, {"op": "click_text", "text": "wi-fi"}
+        for already_on, second in ((False, by_place), (False, by_name), (True, by_place)):
+            on = {"Wi-Fi": already_on, "Bluetooth": True}
+            res, steps, prompts, _ = self._run_goal_with_switches(iter([by_place] + [second] * 4), on, **wifi_off)
+            self.assertEqual((res["status"], len(steps), on["Wi-Fi"]), ("stuck", 0 if already_on else 1, True))
+            self.assertIn("Leave it as it is", prompts[-1])
+        # Nothing to do at all is a finished goal.
+        res, steps, _, _ = self._run_goal_with_switches(iter([by_place]), {"Wi-Fi": True}, **{**wifi_off, "goal_reached": lambda _image: True})
+        self.assertEqual((res["status"], steps), ("done", []))
 
-    def test_goal_does_not_turn_a_switch_back_by_its_name(self):
-        on = {"Wi-Fi": False, "Bluetooth": True}
-        by_name = {"op": "click_text", "text": "wi-fi"}
-        res, steps, _, _ = self._run_goal_with_switches(iter([{"op": "click", "x": 137, "y": 275}, *[by_name] * 4]), on)
-        self.assertEqual((res["status"], len(steps), on["Wi-Fi"]), ("stuck", 1, True))
-        self.assertEqual(steps[0]["op"], "click")
+    def test_goal_may_turn_a_switch_back_that_ended_up_wrong(self):
+        on = {"Wi-Fi": True}
+        clicks = iter([{"op": "click", "x": 137, "y": 275}] * 2 + [{"op": "stuck"}] * 5)
+        self._run_goal_with_switches(clicks, on, must_flip=lambda _question: True, goal_reached=lambda _image: False)
+        self.assertTrue(on["Wi-Fi"])
 
     def test_a_click_on_a_label_is_meant_for_its_field(self):
         from fast_cu.controls import Control, field_beside
