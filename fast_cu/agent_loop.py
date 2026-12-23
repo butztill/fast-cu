@@ -109,8 +109,8 @@ def _parse_command(line: str) -> Optional[dict[str, Any]]:
     line = line.strip().strip("`").strip()
     if (call := re.fullmatch(r"(\w+)\((.*)\)", line)) is not None:
         line = f"{call.group(1)} {call.group(2)}".strip()
-    # Copied from the history, where clicks have names instead of coordinates.
-    line = re.sub(rf"^click\s+(?:on\s+)?({_QUOTED})(?:\s+beside\s+{_QUOTED})?$", r"click_text \1", line, flags=re.IGNORECASE)
+    # Copied from the history, where clicks have names instead of coordinates. With `beside` the text alone could hit another row.
+    line = re.sub(rf"^click\s+(?:on\s+)?({_QUOTED})$", r"click_text \1", line, flags=re.IGNORECASE)
     for pattern, keys in _COMMANDS:
         if (m := pattern.fullmatch(line)) is None:
             continue
@@ -370,8 +370,16 @@ def _way_out(image: np.ndarray, x: int, y: int, goal: str) -> str:
     return general
 
 
-def _is_another_row(before: np.ndarray, beside: str, goal: str) -> bool:
-    """True if a button belongs to something that the goal does not name and that was on the screen before, such as the next file in a list."""
+def _is_another_row(before: np.ndarray, button: str, beside: str, goal: str, by_text: bool) -> bool:
+    """True if a button belongs to something that the goal does not name and that was on the screen before, such as the next file in a list.
+
+    A click by text does not say which row it means, so there it is enough that there were several such buttons.
+    """
+    if by_text:
+        try:
+            return len(grounding.find_text_in_image(before, button)) > 1
+        except Exception:
+            return True
     names = {w.casefold() for w in re.findall(r"\w{3,}", beside)}
     if not names or names & {w.casefold() for w in re.findall(r"\w{3,}", goal)}:
         return False
@@ -871,7 +879,7 @@ def run_local_goal(
             # It worked before. Once more may undo it or hit what has moved into its place, such as the next file.
             if worked and _done_unnoticed(work, enc["data_base64"]):
                 return _finished(i, _UNNOTICED, vlm_ms)
-            next_row = risky and any(old == button.casefold() and _is_another_row(before, beside, goal_text) for old, before in risky_done)
+            next_row = risky and any(old == button.casefold() and _is_another_row(before, button, beside, goal_text, op == "click_text") for old, before in risky_done)
             if (worked or next_row) and (sig not in repeat_held or risky):
                 if sig in repeat_held:
                     trace.append({"step": i, "op": "stuck", "reason": "risky repeat", "vlm_ms": vlm_ms})
