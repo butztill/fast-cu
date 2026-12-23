@@ -366,7 +366,7 @@ def servo_scroll_to(
         hits = find_text_fn(img, query, lang=lang, min_score=min_score, roi=None)
         if hits:
             best = hits[0]
-            ox, oy = (int(roi[0]), int(roi[1])) if roi and len(roi) == 4 else (0, 0)
+            ox, oy = (max(0, int(roi[0])), max(0, int(roi[1]))) if roi and len(roi) == 4 else (0, 0)
             return {
                 "ok": True,
                 "found": True,

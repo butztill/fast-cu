@@ -102,7 +102,16 @@ def _maybe_spawn_watchdog() -> Optional[subprocess.Popen]:
         return None
 
 
+def _load_glib() -> None:
+    """Before any thread starts: two threads that load GLib at the same time can see it half loaded."""
+    try:
+        from gi.repository import Gio, GLib  # noqa: F401
+    except Exception:
+        pass  # without it, capture and AT-SPI say what is missing
+
+
 def main() -> None:
+    _load_glib()
     runtime = FastCuRuntime()
     watchdog_proc = _maybe_spawn_watchdog()
     if os.environ.get("FAST_CU_NO_TAKEOVER") != "1" and watchdog_proc is None:

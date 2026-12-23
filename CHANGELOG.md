@@ -18,6 +18,14 @@
 - **Batches and skills say what already ran** when a step fails or is refused; a refusal always ends the batch. `repeat` works in saved skills, and `highlight` works with `text`.
 - **Cancel ends a held `cu_click` without coordinates.**
 - **Faster**: `find_color` and picture comparisons take a fraction of the time, one OCR pass serves searching, reading and `cu_prefetch`, and a local model timeout is no longer doubled by a retry.
+- **Clicks on accessibility elements land where the element is**: Wayland programs do not know where their window is, so `element_index`, marks and the fallback of `click_text` missed in every window away from the top left of the screen. Positions now come from KWin's window table; GTK 4 programs give none and are read by OCR.
+- **`require_window` also covers where the pointer acts**: a click, scroll, or the start of a drag that lands in another app's visible window is refused. Menus, panels and dialogs of the window still work.
+- **Several monitors of the same size**: the desktop's own position of the captured monitor decides; before, clicks could go to the other one. `cu_status` warns if the desktop gives none.
+- **Searching for a text that is not on the screen is several times faster** on light pages, and `servo_scroll_to` reads only the window under the pointer.
+- `cu_click` with a position and `hold_ms` holds the button; before, it clicked at once.
+- Typing by paste puts a copied image back (needs `wl-clipboard`).
+- **No crash when KDE's accessibility service cannot be reached**: its library ends the whole program then, so the server stopped at the first click on a text. The connection is now tried first; without it, texts are found by OCR, and `cu_status` shows `atspi_error`.
+- `focus_window` says when a window did not come to the front, regions beyond the edge of the screen are cut instead of moved, the screen-share session is closed on every stop, and malformed `params` no longer end the server's reader.
 
 ## 1.8.0 — Watching in the background, for as long as wanted
 

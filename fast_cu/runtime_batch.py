@@ -148,7 +148,7 @@ class BatchMixin:
             self._batch_saved_clip = None
             if saved_clip is not None:
                 time.sleep(0.08)
-                deps.clipboard_set(saved_clip)
+                deps.clipboard_restore(saved_clip)
         if not bool(args.get("verbose", False)):
             # Success on a mutating step carries no information; keep failures, warnings, and data-returning ops.
             kept = [

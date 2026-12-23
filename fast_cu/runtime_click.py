@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, Optional
 
 import numpy as np
@@ -351,9 +352,21 @@ class ClickMixin:
             return {**res, **self.epoch.abort_dict(eff_epoch, kind="servo", detail="servo_drag")}
         return res
 
+    def _scrolled_area(self) -> Optional[list[int]]:
+        """The window under the pointer, which is the one the wheel scrolls. Reading only that is faster than every
+        monitor, and nothing else on the screen passes for the text or for the page still moving."""
+        frame, spot = self.capture.get_latest(), self.uinput.cursor()
+        wins = self._windows_at(spot) if frame is not None and spot is not None else []
+        if len(wins) != 1:  # the desktop, or the stacking order is unknown
+            return None
+        ui = self.uinput
+        return deps.window_rect_in_capture(wins[0], frame.width, frame.height, (ui._offset_x, ui._offset_y), (ui._logical_w, ui._logical_h))
+
     def servo_scroll_to(self, **kwargs: Any) -> dict:
         app_id, _ = self._active_app_and_rect({})
         eff_epoch = self._active_epoch
+        if not kwargs.get("roi"):
+            kwargs["roi"] = self._scrolled_area()
         res = servo_scroll_to(
             self.capture,
             self.uinput,
@@ -404,8 +417,22 @@ class ClickMixin:
                     }, None
         self._sync_screen_size()
 
+        def _hold() -> dict:
+            return self.uinput.rel_button(
+                button=button,
+                count=count,
+                hold_ms=hold_ms,
+                cancel_check=self._cancel_check(self.epoch.current_epoch if self._active_epoch is None else None),
+            )
+
         def _ptr_click(cx: int, cy: int) -> dict:
             self._emit_cursor_event(cx, cy, "click")
+            if hold_ms > 0:
+                moved = self.uinput.move_to(cx, cy)
+                if not moved.get("ok"):
+                    return moved
+                time.sleep(self.uinput.timing.hover_settle)
+                return {**_hold(), "x": cx, "y": cy}
             if delivery == "pen":
                 return self.uinput.pen_tap(cx, cy, count=count)
             return self.uinput.move_and_click(cx, cy, button=button, count=count)
@@ -417,6 +444,8 @@ class ClickMixin:
                 return {"ok": False, "error": f"mark #{mid} not in latest SoM snapshot"}, None
             res = _ptr_click(int(m["cx"]), int(m["cy"]))
             res["mark"] = m
+        elif hold_ms > 0 and (args.get("text") or args.get("element_index") is not None):
+            return {"ok": False, "error": "hold_ms needs x/y, rx/ry or mark (locate_text finds the position of a text)"}, None
         elif "element_index" in args and args["element_index"] is not None:
             node = self.atspi.get_by_index(int(args["element_index"]))
             if node is None:
@@ -440,12 +469,7 @@ class ClickMixin:
             guard_win = require_window or str(getattr(self, "_batch_require_window", "") or "").strip()
             if (cerr := self._check_cursor_in_window(guard_win)) is not None:
                 return cerr, None
-            res = self.uinput.rel_button(
-                button=button,
-                count=count,
-                hold_ms=hold_ms,
-                cancel_check=self._cancel_check(self.epoch.current_epoch if self._active_epoch is None else None),
-            )
+            res = _hold()
         else:
             return {"ok": False, "error": "provide mark, element_index, text, x+y, rx+ry, or button"}, None
 

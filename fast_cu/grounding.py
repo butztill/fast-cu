@@ -17,6 +17,8 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from .vision import roi_edges
+
 # Tiny LRU cache keyed by (blake2b(raw_image_bytes), shape, lang, min_conf).
 # Eliminates repeated ~25ms libtesseract calls when batches run multiple checks on the same frame.
 _OCR_CACHE: "OrderedDict[tuple, list[tuple[str, int, int, int, int, float]]]" = OrderedDict()
@@ -295,13 +297,9 @@ def _preprocess_tophat(image: np.ndarray) -> tuple[np.ndarray, float]:
     return cv2.resize(work, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC), 2.0
 
 
-def _light_areas(image: np.ndarray) -> Optional[np.ndarray]:
-    """On a mostly dark picture, only its light areas (a light menu on a dark desktop) on white; None if there are none.
-    Such a picture is inverted as a whole before it is read, and dark text on a light menu gets lost in that."""
-    small = cv2.resize(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY), None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
-    if float(np.mean(small)) >= _DARK_BELOW:
-        return None
-    _n, labels, stats, _centers = cv2.connectedComponentsWithStats((small > 150).astype(np.uint8))
+def _only_areas(image: np.ndarray, mask: np.ndarray) -> Optional[np.ndarray]:
+    """The picture with everything white except the larger areas in `mask` (a quarter of its size); None if there are none."""
+    _n, _labels, stats, _centers = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
     out = None
     for x, y, w, h, area in stats[1:]:
         if w < 12 or h < 5 or area < 0.5 * w * h:  # text and thin lines are not areas
@@ -310,6 +308,34 @@ def _light_areas(image: np.ndarray) -> Optional[np.ndarray]:
             out = np.full_like(image, 255)
         part = np.s_[y * 4 : (y + h) * 4, x * 4 : (x + w) * 4]
         out[part] = image[part]
+    return out
+
+
+def _quarter_gray(image: np.ndarray) -> np.ndarray:
+    return cv2.resize(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY), None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+
+
+def _light_areas(image: np.ndarray) -> Optional[np.ndarray]:
+    """On a mostly dark picture, only its light areas (a light menu on a dark desktop); None if there are none.
+    Such a picture is inverted as a whole before it is read, and dark text on a light menu gets lost in that."""
+    small = _quarter_gray(image)
+    return None if float(np.mean(small)) >= _DARK_BELOW else _only_areas(image, small > 150)
+
+
+def _areas_for_tophat(image: np.ndarray) -> Optional[np.ndarray]:
+    """The part of a picture where light text may stand on something darker, which is all that a top-hat can find.
+    On a light page that is a few buttons, and reading the rest again takes four times as long as the first read."""
+    half = cv2.resize(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY), None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    if float(np.mean(half)) < _DARK_BELOW:
+        return image
+    # the median is the color behind the text: dark on a button, light in a paragraph, and thin lines vanish in it
+    behind = (cv2.medianBlur(half, 7) < 200).astype(np.uint8)
+    behind = cv2.morphologyEx(behind, cv2.MORPH_OPEN, np.ones((3, 12), np.uint8))  # single letters of large text
+    behind = cv2.dilate(behind, np.ones((7, 7), np.uint8))
+    if not behind.any():
+        return None
+    out = image.copy()
+    out[cv2.resize(behind, (image.shape[1], image.shape[0]), interpolation=cv2.INTER_NEAREST) == 0] = 255
     return out
 
 
@@ -461,12 +487,7 @@ def find_text_in_image(
     work_img = image
     ox, oy = offset
     if roi and len(roi) == 4:
-        rx, ry, rw, rh = [int(v) for v in roi]
-        ih, iw = image.shape[:2]
-        x0 = max(0, min(iw - 1, rx))
-        y0 = max(0, min(ih - 1, ry))
-        x1 = max(x0 + 1, min(iw, x0 + max(1, rw)))
-        y1 = max(y0 + 1, min(ih, y0 + max(1, rh)))
+        x0, y0, x1, y1 = roi_edges(image.shape[1], image.shape[0], roi)
         work_img = image[y0:y1, x0:x1]
         ox += x0
         oy += y0
@@ -480,8 +501,8 @@ def find_text_in_image(
                 work_img, lang=fb_lang, min_conf=20.0, timeout_s=timeout_s, roi_key=(ox, oy), exact_lang=True
             )
             matches = fuzzy_find_boxes(query, fb_boxes, min_score=min_score, offset=(ox, oy))
-    if not matches and allow_tophat:
-        fb_boxes = _run_tesseract_tophat_cached(work_img, lang=lang, min_conf=20.0, timeout_s=timeout_s)
+    if not matches and allow_tophat and (areas := _areas_for_tophat(work_img)) is not None:
+        fb_boxes = _run_tesseract_tophat_cached(areas, lang=lang, min_conf=20.0, timeout_s=timeout_s)
         matches = fuzzy_find_boxes(query, fb_boxes, min_score=min_score, offset=(ox, oy))
     if allow_tophat and (not matches or matches[0].score < SURE_SCORE) and (light := _light_areas(work_img)) is not None:
         fb_boxes = _run_tesseract_cached(light, lang=lang, min_conf=20.0, timeout_s=timeout_s, roi_key=(-1 - ox, -1 - oy))
@@ -547,12 +568,7 @@ def ocr_extract_marks(
     work_img = image
     ox, oy = 0, 0
     if roi and len(roi) == 4:
-        rx, ry, rw, rh = [int(v) for v in roi]
-        ih, iw = image.shape[:2]
-        x0 = max(0, min(iw - 1, rx))
-        y0 = max(0, min(ih - 1, ry))
-        x1 = max(x0 + 1, min(iw, x0 + max(1, rw)))
-        y1 = max(y0 + 1, min(ih, y0 + max(1, rh)))
+        x0, y0, x1, y1 = roi_edges(image.shape[1], image.shape[0], roi)
         work_img = image[y0:y1, x0:x1]
         ox, oy = x0, y0
 
@@ -633,12 +649,7 @@ def ocr_read_text(
     """Read text from an image/ROI in reading order (unlike ocr_extract_marks which sorts by conf)."""
     work_img = image
     if roi and len(roi) == 4:
-        rx, ry, rw, rh = [int(v) for v in roi]
-        ih, iw = image.shape[:2]
-        x0 = max(0, min(iw - 1, rx))
-        y0 = max(0, min(ih - 1, ry))
-        x1 = max(x0 + 1, min(iw, x0 + max(1, rw)))
-        y1 = max(y0 + 1, min(ih, y0 + max(1, rh)))
+        x0, y0, x1, y1 = roi_edges(image.shape[1], image.shape[0], roi)
         work_img = image[y0:y1, x0:x1]
 
     roi_k = (x0, y0) if roi and len(roi) == 4 else (0, 0)

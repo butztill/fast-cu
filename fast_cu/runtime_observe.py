@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 from . import deps, local_vlm
 from .atspi_tree import compute_tree_diff, nodes_to_marks
+from .vision import roi_edges
 
 
 class ObserveMixin:
@@ -110,11 +111,7 @@ class ObserveMixin:
                         raw_roi = [wrect["x"], wrect["y"], wrect["w"], wrect["h"]] if wrect else [0, 0, fw, fh]
                     else:
                         raw_roi = args["roi"]
-                    rx, ry, rw, rh = [int(v) for v in raw_roi]
-                    x0 = max(0, min(fw - 1, rx))
-                    y0 = max(0, min(fh - 1, ry))
-                    x1 = max(x0 + 1, min(fw, x0 + max(1, rw)))
-                    y1 = max(y0 + 1, min(fh, y0 + max(1, rh)))
+                    x0, y0, x1, y1 = roi_edges(fw, fh, raw_roi)
                     rect = deps.Rect(x0, y0, x1 - x0, y1 - y0)
                     payload["roi"] = rect.to_dict()
                     to_encode = deps.crop_rect(frame_img, rect)

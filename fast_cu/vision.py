@@ -162,6 +162,13 @@ def compute_dirty_rect(
     return Rect(x0, y0, x1 - x0, y1 - y0)
 
 
+def roi_edges(width: int, height: int, roi: list | tuple) -> tuple[int, int, int, int]:
+    """The part of [x, y, w, h] inside the picture as (left, top, right, bottom), at least one pixel."""
+    x, y, w, h = (int(v) for v in roi)
+    left, top = max(0, min(width - 1, x)), max(0, min(height - 1, y))
+    return left, top, max(left + 1, min(width, x + w)), max(top + 1, min(height, y + h))
+
+
 def clamp_roi(shape: tuple[int, ...], roi: Optional[list | tuple]) -> Optional[Rect]:
     """Clamp an [x, y, w, h] ROI to frame bounds; return None if missing or invalid/empty."""
     if not roi or len(roi) != 4 or len(shape) < 2:

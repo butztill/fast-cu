@@ -25,6 +25,7 @@ def checks() -> list[tuple[bool, bool, str, str]]:
     out.append((os.environ.get("XDG_SESSION_TYPE") == "wayland", True, "Wayland session", "log into a Plasma (Wayland) session"))
     out.append((shutil.which("kscreen-doctor") is not None, True, "kscreen-doctor", "install libkscreen"))
     out.append((shutil.which("zenity") is not None, False, "zenity (confirmation dialog)", "install zenity; without it risky actions are always refused"))
+    out.append((shutil.which("wl-paste") is not None, False, "wl-clipboard (keeps a copied image)", "install wl-clipboard; without it typing by paste replaces a copied image"))
     shim = Path(__file__).with_name("libfast_cu_eis.so")
     out.append((shim.exists(), False, "EIS shim", "optional, see README 'Build the Wayland EIS Shim'"))
 

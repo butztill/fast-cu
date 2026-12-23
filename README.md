@@ -24,6 +24,7 @@ Fast, token-efficient, universal live computer-use MCP server for **KDE Plasma 6
 - Python `3.11+` with system bindings: `PyGObject` (`gi`, `GLib`, `Gio`, `Gst`, optional `GstVideo`), `numpy`, `opencv-python` (`cv2`), `Pillow`, `evdev`
 - `tesseract` + `tessdata` (`deu`, `eng`)
 - Optional for `FAST_CU_INPUT=eis`: `gcc`, `pkg-config`, `libei-1.0` and `xkbcommon` headers (to build `fast_cu/libfast_cu_eis.so`)
+- Optional: `wl-clipboard`, so that a copied image is still there after fast-cu typed something by paste
 - Optional for fast JSON serialization: `orjson`
 - Optional for local VLM: `llama-server` (`llama.cpp` with Vulkan/ROCm/CUDA) + a compact VLM such as `GUI-Owl-1.5-4B-Instruct` (`i1-Q4_K_M` + `mmproj-Q8_0`)
 

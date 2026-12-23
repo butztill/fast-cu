@@ -15,6 +15,7 @@ import numpy as np
 
 from . import __version__, deps, grounding, kwin_bridge
 from .atspi_tree import AtSpiCache
+from .batch_helpers import window_hit
 from .capture import PipeWireFrameCache
 from .eis_input import EisPointer
 from .fast_start import EpochController, PrefetchManager
@@ -50,7 +51,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         except ValueError:
             target_fps = 144
         self.capture = PipeWireFrameCache(target_fps=target_fps)
-        self.atspi = AtSpiCache()
+        self.atspi = AtSpiCache(self._element_bounds)
         self.uinput = UInputController()
         self.uinput.set_cursor_provider(deps.cursor_pos_kwin, deps.wait_cursor_pos_update)
         self.uinput._get_cursor_seq = kwin_bridge.cursor_seq
@@ -80,9 +81,11 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         self._last_obs_meta: dict[str, Any] = {"offset": (0, 0), "scale": 1.0}
         self._anchors: dict[str, tuple[int, int]] = {}
         self._in_batch_clip: bool = False
-        self._batch_saved_clip: Optional[str] = None
+        self._batch_saved_clip: Any = None
         self._last_marks: dict[int, dict] = {}
         self._prev_tree_nodes: list = []
+        self._batch_require_window = ""
+        self._call_require_window = ""
 
     def user_wants_stop(self) -> bool:
         """The user wrote a note, or is writing one: the running call has to end now."""
@@ -220,7 +223,9 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         elif kind in ("click", "drag", "scroll"):
             spot = self.uinput._to_logical(x, y) if x is not None and y is not None else self.uinput.cursor()
             if spot is not None:
-                win = self._refuse_at(spot, dx, dy) or win
+                landed = self._refuse_at(spot, dx, dy)
+                self._refuse_other_window(landed, win)
+                win = landed or win
         app, desktop = str(win.get("app_id") or ""), str(win.get("desktop") or "")
         if nested or self._approved or not self.policy.asks(app, desktop):
             return
@@ -252,6 +257,16 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
                 self._refuse(w, "" if w.get("active") else "nothing was sent, another window lies at that position: ")
                 first = first or (w if stacked and end is spot else None)
         return first
+
+    def _refuse_other_window(self, landed: Optional[dict], active: dict) -> None:
+        """With require_window, the pointer may not act in another app's window that lies beside or over the required one.
+        Menus count as the window that opened them, and panels, the desktop and dialogs of the active window stay open."""
+        want = self._batch_require_window or self._call_require_window
+        if not want or not landed or not landed.get("target") or landed.get("active") or window_hit(want, landed):
+            return
+        app = str(landed.get("app_id") or "")
+        if app and app != active.get("app_id") and not any(p["app_id"] == active.get("app_id") for p in landed.get("parents") or []):
+            raise Denied(f"nothing was sent: a window of '{app}' lies at that position, not '{want}'. Pass the window you mean as require_window")
 
     def _still_there(self, spot: tuple[float, float], dx: int, dy: int, app: str) -> None:
         """After the user said yes: the same app must still lie there. The dialog itself needs a moment to go."""
@@ -367,8 +382,22 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
             and self.uinput._capture_h == f.height
         ):
             return
-        if not self.uinput.detect_kde_layout(f.width, f.height):
+        if not self.uinput.detect_kde_layout(f.width, f.height, self.capture.stream_position):
             self.uinput.set_screen_size(f.width, f.height)
+
+    def _element_bounds(self, pid: int, title: str, box: tuple[int, int, int, int]) -> Optional[tuple[int, int, int, int]]:
+        """An element's place in the captured picture. `box` counts from the surface its window is drawn on.
+        None if it is not clear which window that is."""
+        wins = [w for w in (deps.window_table_kwin() or ([], 0.0))[0] if pid and w.get("pid") == pid and w.get("target") and w.get("surface")]
+        if len(wins) > 1:
+            title = " ".join(title.split())  # KWin also shortens repeated spaces
+            wins = [w for w in wins if title and " ".join(str(w.get("caption") or "").split()).startswith(title)]
+        if len(wins) != 1:
+            return None
+        self._sync_screen_size()
+        left, top = wins[0]["surface"][0] + box[0], wins[0]["surface"][1] + box[1]
+        (x0, y0), (x1, y1) = self.uinput.to_capture(left, top), self.uinput.to_capture(left + box[2], top + box[3])
+        return x0, y0, x1 - x0, y1 - y0
 
     def _cancel_check(self, epoch: Optional[int] = None):
         """Return a fast cancel predicate True on PAUSE or stale/cancelled epoch."""
@@ -395,6 +424,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
             "uinput": self.uinput.status(),
             "eis": self.eis.status(),
             "atspi_available": self.atspi.available,
+            "atspi_error": self.atspi.error or "",
             "tesseract_available": deps.tesseract_available(),
             "saved_skills": len(self.skills.list_skills()),
             "saved_icons": len(self.icons.list_icons()),

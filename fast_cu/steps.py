@@ -13,6 +13,8 @@ from typing import Any, Callable
 
 import numpy as np
 
+from .vision import roi_edges
+
 
 def _no_frame(msg: str = "no PipeWire frame cached") -> dict:
     return {"ok": False, "error": msg}
@@ -235,12 +237,7 @@ def _op_find_color(rt: Any, step: dict, deps: Any) -> dict:
     ox, oy = 0, 0
     roi = step.get("roi")
     if roi and len(roi) == 4:
-        rx, ry, rw, rh = [int(v) for v in roi]
-        ih, iw = img.shape[:2]
-        ox = max(0, min(iw - 1, rx))
-        oy = max(0, min(ih - 1, ry))
-        x1 = max(ox + 1, min(iw, ox + max(1, rw)))
-        y1 = max(oy + 1, min(ih, oy + max(1, rh)))
+        ox, oy, x1, y1 = roi_edges(img.shape[1], img.shape[0], roi)
         img = img[oy:y1, ox:x1]
     import cv2 as _cv2
 

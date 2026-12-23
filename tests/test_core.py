@@ -69,7 +69,7 @@ def setUpModule():
         patch("fast_cu.hybrid._get_klipper_bus", side_effect=RuntimeError("no D-Bus in tests")),
         patch("fast_cu.hybrid._qdbus_bin", return_value=None),
         patch("fast_cu.server.FastCuRuntime._emit_cursor_event"),
-        patch("shutil.which", side_effect=lambda c, *a, **k: None if c == "kscreen-doctor" else real_which(c, *a, **k)),
+        patch("shutil.which", side_effect=lambda c, *a, **k: None if c in {"kscreen-doctor", "wl-copy", "wl-paste"} else real_which(c, *a, **k)),
         patch("fast_cu.fast_start.HIGHLIGHT_FILE", tmp_highlight),
     ])
     from evdev import ecodes
@@ -849,7 +849,7 @@ class TestServerJsonRpc(unittest.TestCase):
         ctrl._ui = FakeUI()
         server_sleeps = []
         with patch("fast_cu.deps.clipboard_set", return_value={"ok": True}) as mock_clip_set, \
-             patch("fast_cu.deps.clipboard_get", return_value={"ok": True, "output": "old"}), \
+             patch("fast_cu.deps.clipboard_save", return_value="old"), patch("fast_cu.deps.clipboard_restore"), \
              patch("time.sleep", side_effect=server_sleeps.append):
             auto_res = rt.type_text({"text": "-0.55", "method": "auto", "submit": True})
             self.assertTrue(auto_res["ok"])
@@ -900,7 +900,7 @@ class TestServerJsonRpc(unittest.TestCase):
         self.assertEqual(calls, [("num", "0.4"), ("key", "tab"), ("num", "0.8"), ("key", "enter")])
         # Explicit method="clipboard" must preserve literal \t/\n instead of splitting
         calls.clear()
-        with patch("fast_cu.deps.clipboard_get", return_value={"ok": False}), \
+        with patch("fast_cu.deps.clipboard_save", return_value=None), \
              patch("fast_cu.deps.clipboard_set", return_value={"ok": True}) as mock_set, \
              patch("time.sleep"):
             res_clip = rt.type_text({"text": "a\tb\n", "method": "clipboard"})
@@ -4123,7 +4123,7 @@ class TestPolicy(unittest.TestCase):
         rt.capture.inject_frame(frame)
         win = {"app_id": "firefox", "caption": "Page", "x": 503, "y": 81, "w": 913, "h": 1018}
 
-        def detect(w, h):
+        def detect(w, h, _position=None):
             rt.uinput.set_monitor_mapping(3968, 1152, capture_w=w, capture_h=h)
             return True
 

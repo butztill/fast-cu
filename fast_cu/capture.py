@@ -22,6 +22,8 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from .vision import roi_edges
+
 CACHE_DIR = Path.home() / ".cache" / "fast-cu"
 TOKEN_FILE = CACHE_DIR / "screencast_restore_token"
 
@@ -71,11 +73,7 @@ class CachedFrame:
 
     def crop_rgb(self, roi: list[int] | tuple[int, int, int, int]) -> np.ndarray:
         """Convert only the requested [x, y, w, h] ROI to contiguous RGB (skips full-frame BGRx->RGB)."""
-        rx, ry, rw, rh = [int(v) for v in roi]
-        x0 = max(0, min(self.width - 1, rx))
-        y0 = max(0, min(self.height - 1, ry))
-        x1 = max(x0 + 1, min(self.width, x0 + max(1, rw)))
-        y1 = max(y0 + 1, min(self.height, y0 + max(1, rh)))
+        x0, y0, x1, y1 = roi_edges(self.width, self.height, roi)
         img = self._image
         if img is not None:
             return np.ascontiguousarray(img[y0:y1, x0:x1, :3])
@@ -93,18 +91,14 @@ class CachedFrame:
         src = raw if raw is not None else self.image
         if not roi or len(roi) != 4:
             return src
-        x, y, w, h = (max(0, int(v)) for v in roi)
-        return src[y : y + h, x : x + w]
+        x0, y0, x1, y1 = roi_edges(src.shape[1], src.shape[0], roi)
+        return src[y0:y1, x0:x1]
 
     def proxy_gray(self, roi: Optional[list[int] | tuple[int, int, int, int]] = None, stride: int = 4) -> np.ndarray:
         """Fast strided grayscale proxy without full-frame BGRx->RGB conversion (for 144 Hz servo/flow)."""
         s = max(1, int(stride))
         if roi is not None and len(roi) == 4:
-            rx, ry, rw, rh = [int(v) for v in roi]
-            x0 = max(0, min(self.width - 1, rx))
-            y0 = max(0, min(self.height - 1, ry))
-            x1 = max(x0 + 1, min(self.width, x0 + max(1, rw)))
-            y1 = max(y0 + 1, min(self.height, y0 + max(1, rh)))
+            x0, y0, x1, y1 = roi_edges(self.width, self.height, roi)
         else:
             x0, y0, x1, y1 = 0, 0, self.width, self.height
         img = self._image
@@ -196,6 +190,7 @@ class PipeWireFrameCache:
         self._thread: Optional[threading.Thread] = None
         self._session_handle: Optional[str] = None
         self._node_id: Optional[int] = None
+        self.stream_position: Optional[tuple[int, int]] = None  # logical top left of the captured screen, if the portal says
         self._frame_cond = threading.Condition(self._lock)
 
     @property
@@ -389,6 +384,8 @@ class PipeWireFrameCache:
                         loop.quit()
                         return
                     node_id = int(streams[0][0])
+                    position = streams[0][1].get("position")
+                    self.stream_position = (int(position[0]), int(position[1])) if position else None
                     state["node_id"] = node_id
                     self._node_id = node_id
                     self._session_handle = state["session"]
@@ -527,12 +524,12 @@ class PipeWireFrameCache:
                     self._error = state["error"]
                     if self._pipeline is not None:
                         self._pipeline.set_state(Gst.State.NULL)  # it may still deliver frames after an error
-                    if state["session"]:  # otherwise every restart leaves an open session behind
-                        try:
-                            bus.call_sync("org.freedesktop.portal.Desktop", state["session"], "org.freedesktop.portal.Session",
-                                          "Close", None, None, Gio.DBusCallFlags.NONE, 1000, None)
-                        except Exception:
-                            pass  # already closed by the desktop
+                if state["session"]:  # otherwise the stream, or a question nobody answered, stays open behind a restart
+                    try:
+                        bus.call_sync("org.freedesktop.portal.Desktop", state["session"], "org.freedesktop.portal.Session",
+                                      "Close", None, None, Gio.DBusCallFlags.NONE, 1000, None)
+                    except Exception:
+                        pass  # already closed by the desktop
             except Exception as exc:
                 self._error = str(exc)
                 ready.set()

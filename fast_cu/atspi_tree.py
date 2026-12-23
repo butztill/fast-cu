@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import os
+import threading
+import time
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .grounding import contains_text, numbers_present
 from .vision import Mark
 
 INTERACTIVE_ROLES = {
     "push button",
+    "button",  # the newer name of the same role
     "toggle button",
     "check box",
     "radio button",
@@ -33,6 +37,17 @@ INTERACTIVE_ROLES = {
     "frame",
     "window",
 }
+
+_TOPLEVEL_ROLES = {"frame", "window", "dialog"}
+
+
+def _toolkit(app: Any) -> tuple[int, str]:
+    """Process id and toolkit of an application: "qt", "gtk3", "gtk4", "gecko" (Firefox) or whatever it says."""
+    try:
+        name, version = str(app.get_toolkit_name() or "").lower(), str(app.get_toolkit_version() or "")
+        return int(app.get_process_id()), f"gtk{version[:1]}" if name == "gtk" else name
+    except Exception:
+        return 0, ""
 
 
 @dataclass
@@ -122,30 +137,63 @@ def nodes_to_marks(nodes: list[TreeNode], max_marks: int = 40) -> list[Mark]:
     return marks
 
 
+def _reachable_bus(gio: Any) -> str:
+    """Address of the accessibility bus after a test connection; raises if it cannot be reached."""
+    address = os.environ.get("AT_SPI_BUS_ADDRESS")
+    if not address:
+        session = gio.bus_get_sync(gio.BusType.SESSION, None)
+        reply = session.call_sync(
+            "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", None, None, gio.DBusCallFlags.NONE, 3000, None
+        )
+        address = str(reply.unpack()[0])
+    flags = gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
+    gio.DBusConnection.new_for_address_sync(address, flags, None, None).close_sync(None)
+    return address
+
+
 class AtSpiCache:
     """Reads and caches scoped AT-SPI2 trees with diff & semantic action support."""
 
-    def __init__(self) -> None:
+    def __init__(self, place: Optional[Callable[[int, str, tuple[int, int, int, int]], Optional[tuple[int, int, int, int]]]] = None) -> None:
+        self._place = place  # (process id, window title, box in the window) -> box in the captured picture
         self._last_nodes: list[TreeNode] = []
         self._last_by_index: dict[int, TreeNode] = {}
         self._last_snapshot_id = 0
         self._atspi = None
+        self._init_lock = threading.Lock()
         self._init_error: Optional[str] = None
+        self._retry_at = 0.0
 
     def _ensure_atspi(self):
-        if self._atspi is not None:
+        """The Atspi library, connected; None if there is none. libatspi ends the whole process when its first
+        connection fails, so the bus is tried before, and the library gets exactly the address that worked."""
+        with self._init_lock:
+            if self._atspi is not None or time.monotonic() < self._retry_at:
+                return self._atspi
+            try:
+                import gi
+
+                gi.require_version("Atspi", "2.0")
+                from gi.repository import Atspi, Gio
+
+                before = os.environ.get("AT_SPI_BUS_ADDRESS")
+                os.environ["AT_SPI_BUS_ADDRESS"] = _reachable_bus(Gio)
+                try:
+                    Atspi.init()
+                finally:
+                    if before is None:
+                        del os.environ["AT_SPI_BUS_ADDRESS"]  # programs started later must ask for themselves
+                    else:
+                        os.environ["AT_SPI_BUS_ADDRESS"] = before
+                self._atspi, self._init_error = Atspi, None
+            except Exception as exc:
+                self._init_error = str(exc)
+                self._retry_at = time.monotonic() + 10.0  # the service may come back
             return self._atspi
-        try:
-            import gi
 
-            gi.require_version("Atspi", "2.0")
-            from gi.repository import Atspi
-
-            self._atspi = Atspi
-            return Atspi
-        except Exception as exc:
-            self._init_error = str(exc)
-            return None
+    @property
+    def error(self) -> Optional[str]:
+        return self._init_error
 
     @property
     def available(self) -> bool:
@@ -266,7 +314,20 @@ class AtSpiCache:
         nodes: list[TreeNode] = []
         filt = app_filter.casefold().strip() if app_filter else ""
 
-        def _visit(obj, path: str, depth: int) -> None:
+        def _bounds(obj, role: str, states: list[str], pid: int, toolkit: str, title: str) -> Optional[tuple[int, int, int, int]]:
+            """On Wayland a program does not know where its window is, so SCREEN coordinates are wrong for every window
+            away from 0,0. The position in the window is right, except where a toolkit counts from somewhere else:
+            GTK 4 leaves out the shadow, and GTK 3 counts menu entries from the menu. Those are left to OCR."""
+            if self._place is None or toolkit not in ("qt", "gtk3", "gecko") or (toolkit != "qt" and "menu item" in role):
+                return None
+            if "showing" not in states:  # e.g. the entries of a closed menu, which keep some old position
+                return None
+            ext = obj.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
+            if ext.width <= 0 or ext.height <= 0 or toolkit == "gtk3" and (ext.x, ext.y) == (0, 0) and role not in _TOPLEVEL_ROLES:
+                return None
+            return self._place(pid, title, (int(ext.x), int(ext.y), int(ext.width), int(ext.height)))
+
+        def _visit(obj, path: str, depth: int, pid: int, toolkit: str, title: str = "") -> None:
             if obj is None or len(nodes) >= max_nodes or depth > max_depth:
                 return
             try:
@@ -315,13 +376,11 @@ class AtSpiCache:
             except Exception:
                 pass
 
+            if not title and role in _TOPLEVEL_ROLES:
+                title = name
             bounds: Optional[tuple[int, int, int, int]] = None
             try:
-                ci = obj.get_component_iface()
-                if ci is not None:
-                    ext = ci.get_extents(Atspi.CoordType.SCREEN)
-                    if ext.width > 0 and ext.height > 0:
-                        bounds = (int(ext.x), int(ext.y), int(ext.width), int(ext.height))
+                bounds = _bounds(obj, role, states, pid, toolkit, title)
             except Exception:
                 pass
 
@@ -352,7 +411,7 @@ class AtSpiCache:
                     child = obj.get_child_at_index(i)
                 except Exception:
                     continue
-                _visit(child, f"{path}.{i}", depth + 1)
+                _visit(child, f"{path}.{i}", depth + 1, pid, toolkit, title)
 
         try:
             app_count = desktop.get_child_count()
@@ -367,7 +426,7 @@ class AtSpiCache:
                 continue
             if filt and filt not in app_name.casefold():
                 continue
-            _visit(app, f"{idx}", 0)
+            _visit(app, f"{idx}", 0, *_toolkit(app))
 
         self._last_nodes = nodes
         self._last_by_index = {n.index: n for n in nodes}

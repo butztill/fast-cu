@@ -187,6 +187,7 @@ class UInputController:
         self._capture_w = self._screen_w
         self._capture_h = self._screen_h
         self._layout_detected = False
+        self.layout_ambiguous = False
         self._layout_miss: Optional[tuple[int, int, float]] = None  # capture size no monitor matched, and when
         self._ui = None
         self._rel_ui = None
@@ -240,8 +241,10 @@ class UInputController:
         self._capture_h = max(1, int(capture_h if capture_h is not None else self._logical_h))
         self._layout_detected = True
 
-    def detect_kde_layout(self, capture_w: int, capture_h: int) -> bool:
-        """Detect total virtual desktop bounds and matching output offset via kscreen-doctor."""
+    def detect_kde_layout(self, capture_w: int, capture_h: int, position: Optional[tuple[int, int]] = None) -> bool:
+        """Detect total virtual desktop bounds and matching output offset via kscreen-doctor.
+
+        `position` is the logical top left of the captured screen; it tells monitors of the same size apart."""
         bin_path = shutil.which("kscreen-doctor")
         if not bin_path or capture_w <= 0 or capture_h <= 0:
             return False
@@ -262,7 +265,7 @@ class UInputController:
 
         max_x = 0
         max_y = 0
-        matched = None
+        matches = []
         for o in outputs:
             pos = o.get("pos") or {}
             ox = int(pos.get("x", 0))
@@ -281,10 +284,10 @@ class UInputController:
             lh = max(1, int(round(phys_h / scale))) if phys_h else int(size.get("height", 0))
             max_x = max(max_x, ox + lw)
             max_y = max(max_y, oy + lh)
-            if phys_w == capture_w and phys_h == capture_h and matched is None:
-                matched = (ox, oy, lw, lh, phys_w, phys_h)
-            elif lw == capture_w and lh == capture_h and matched is None:
-                matched = (ox, oy, lw, lh, capture_w, capture_h)
+            if (capture_w, capture_h) in ((phys_w, phys_h), (lw, lh)):
+                matches.append((ox, oy, lw, lh, capture_w, capture_h))
+        matched = next((m for m in matches if m[:2] == position), matches[0] if matches else None)
+        self.layout_ambiguous = len(matches) > 1 and matched[:2] != position
 
         if matched is None and len(outputs) > 1 and max_x > 0 and max_y > 0:
             if abs(capture_w - max_x) <= 2 and abs(capture_h - max_y) <= 2:
@@ -315,6 +318,8 @@ class UInputController:
     def status(self) -> dict:
         return {
             "uinput_writable": self.available,
+            **({"warning": "several monitors have this size and the desktop does not say which one is captured: clicks may land on the other one"}
+               if self.layout_ambiguous else {}),
             "open": self._ui is not None,
             "relmouse_open": self._rel_ui is not None,
             "pen_open": self._pen_ui is not None,

@@ -77,11 +77,17 @@ class ToolMixin:
         return None
 
     def handle_tool(self, name: str, args: dict) -> tuple[dict, Optional[dict]]:
+        want, before = args.get("require_window"), self._call_require_window
+        if name in _GUARDED_TOOLS:  # not cancel and pause, which run next to another call
+            self._call_require_window = want.strip() if isinstance(want, str) else ""
         try:
             return self._handle_tool(name, args)
         except Denied as exc:
             self.uinput.release_all()
             return {"ok": False, "denied": True, "error": str(exc)}, None
+        finally:
+            if name in _GUARDED_TOOLS:
+                self._call_require_window = before
 
     def _handle_tool(self, name: str, args: dict) -> tuple[dict, Optional[dict]]:
         guard_err = self._window_guard(name, args)
