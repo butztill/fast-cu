@@ -6,6 +6,11 @@
 - **Waiting instead of pausing**: when you use the mouse while the agent acts, it stops, waits until you have been quiet for 3 seconds and carries on. Before, everything stayed paused until "Weiter". Mouse buttons count now too, and the keyboard where your account may read it (most systems do not allow that), and `cu_start` is covered. The pause button and shortcut work as before.
 - **Steps with `expect` stop at once** on cancel, pause, takeover or a message; they used to run to their `within_ms` limit.
 - With several fast-cu servers, a takeover only stops the one that is acting.
+- **Text clicks prefer the active window**: `click_text`, `smart_click` and `locate_text` search it first and then the rest of the screen, so the same word in another window is no longer picked by accident. Words of up to three letters must stand alone ("OK" no longer matches "Bookmarks").
+- **Positions that drifted or were out of date**: `smart_click` with `dx`/`dy` added the offset twice from the third use on, `set_fields` reused label positions after the panel had scrolled, and `servo_scroll_to` could report a position from the middle of smooth scrolling.
+- **Batches and skills say what already ran** when a step fails or is refused; a refusal always ends the batch. `repeat` works in saved skills, and `highlight` works with `text`.
+- **Cancel ends a held `cu_click` without coordinates.**
+- **Faster**: `find_color` and picture comparisons take a fraction of the time, one OCR pass serves searching, reading and `cu_prefetch`, and a local model timeout is no longer doubled by a retry.
 
 ## 1.8.0 — Watching in the background, for as long as wanted
 
