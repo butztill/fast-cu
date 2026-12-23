@@ -1339,7 +1339,7 @@ class TestServerJsonRpc(unittest.TestCase):
         rt.capture.inject_frame(img)
 
         def _push():
-            time.sleep(0.02)
+            time.sleep(0.1)  # the step must have taken its baseline by then
             c = img.copy()
             c[20:60, 20:100] = 255
             rt.capture.inject_frame(c)
@@ -2789,11 +2789,12 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         self.assertEqual(len(hits), 1)
         self.assertEqual(mock_ocr.call_args.kwargs["lang"], "auto")
 
-        # 4. safety_watchdog: no pause when busy=False; pauses + SIGUSR1 when busy=True and motion >= threshold
+        # 4. safety_watchdog: nothing when busy=False; SIGUSR1 and "user active", but no PAUSE, when busy=True and motion >= threshold
         tmp_dir = Path(tempfile.mkdtemp(prefix="fast_cu_wd_"))
         try:
             pf, sf = tmp_dir / "PAUSE", tmp_dir / "STATUS"
             g = SafetyGuard(pause_file=pf, status_file=sf)
+            g.agent_pid = 12345
             g.write_status("cu_batch", busy=False)
 
             ev_list = [types.SimpleNamespace(type=2, code=0, value=500)]
@@ -2803,7 +2804,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             fake_dev.capabilities.return_value = {2: [0, 1]}
             fake_dev.read.return_value = ev_list
 
-            fake_ecodes = types.SimpleNamespace(EV_REL=2, REL_X=0, REL_Y=1)
+            fake_ecodes = types.SimpleNamespace(EV_REL=2, REL_X=0, REL_Y=1, EV_KEY=1, KEY_A=30, BTN_LEFT=272, BTN_TOUCH=330)
             fake_evdev = types.SimpleNamespace(ecodes=fake_ecodes, list_devices=lambda: ["/dev/input/eventX"], InputDevice=lambda _p: fake_dev)
 
             class _FakeSel:
@@ -2820,7 +2821,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
                  patch.object(safety_watchdog, "_pid_alive", side_effect=lambda _p: next(alive_seq, False)), \
                  patch("os.kill") as mock_kill:
                 safety_watchdog.run_watchdog(12345, threshold_px=100, pause_file=pf, status_file=sf)
-                self.assertFalse(pf.exists())
+                self.assertFalse(g.user_active())
                 mock_kill.assert_not_called()
 
             g.write_status("cu_batch", busy=True)
@@ -2830,8 +2831,26 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
                  patch.object(safety_watchdog, "_pid_alive", side_effect=lambda _p: next(alive_seq, False)), \
                  patch("os.kill") as mock_kill:
                 safety_watchdog.run_watchdog(12345, threshold_px=100, pause_file=pf, status_file=sf)
-                self.assertTrue(pf.exists())
+                self.assertTrue(g.user_active())
+                self.assertFalse(pf.exists())
                 mock_kill.assert_called_once_with(12345, signal.SIGUSR1)
+
+            # a key press counts too, but not while another server is the one acting
+            fake_dev.capabilities.return_value = {1: [30]}
+            fake_dev.read.return_value = [types.SimpleNamespace(type=1, code=30, value=1)]
+            other = SafetyGuard(pause_file=pf, status_file=sf)
+            other.agent_pid = 999
+            for mine, others, signals in ((False, True, 0), (True, False, 1), (True, True, 1)):
+                g._side_file("user-active").unlink(missing_ok=True)
+                g.write_status("cu_batch", busy=mine)
+                other.write_status("cu_observe", busy=others)  # overwrites the shared status
+                alive_seq = iter([True, False])
+                with patch.dict("sys.modules", {"evdev": fake_evdev}), \
+                     patch.object(safety_watchdog.selectors, "DefaultSelector", _FakeSel), \
+                     patch.object(safety_watchdog, "_pid_alive", side_effect=lambda _p: next(alive_seq, False)), \
+                     patch("os.kill") as mock_kill:
+                    safety_watchdog.run_watchdog(12345, threshold_px=100, pause_file=pf, status_file=sf)
+                    self.assertEqual((mock_kill.call_count, g.user_active()), (signals, bool(signals)))
         finally:
             import shutil
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -3210,6 +3229,200 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             self.assertEqual(clicked, [])
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+class TestUserSteersWhileWorking(unittest.TestCase):
+    """Notes from the overlay, and waiting while the user is active."""
+
+    def setUp(self):
+        import queue
+        import threading
+        import fast_cu.runtime as runtime_mod
+        from fast_cu.rpc import serve
+        from fast_cu.safety import SafetyGuard
+
+        tmp = Path(tempfile.mkdtemp(prefix="fast_cu_steer_"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        for p in (patch("fast_cu.safety.QUIET_S", 0.4), patch.object(runtime_mod, "_USER_WAIT_S", 1.5)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.rt = rt = FastCuRuntime()
+        rt.safety = SafetyGuard(pause_file=tmp / "PAUSE", status_file=tmp / "STATUS.json")
+        rt.safety.agent_pid = __import__("os").getpid()
+        rt.epoch._safety_paused_fn = rt.safety.is_paused
+        rt.capture.inject_frame(np.zeros((100, 100, 3), dtype=np.uint8))
+        self.overlay = SafetyGuard(pause_file=tmp / "PAUSE", status_file=tmp / "STATUS.json")
+        self.inbox, self.out = queue.Queue(), queue.Queue()
+        sink = types.SimpleNamespace(write=lambda s: self.out.put(json.loads(s)), flush=lambda: None)
+        threading.Thread(target=serve, args=(rt, iter(self.inbox.get, None), sink), daemon=True).start()
+        self.addCleanup(self.inbox.put, None)
+        done = threading.Event()
+        self.addCleanup(done.set)
+
+        def release_worker():  # as in server.main
+            while not done.wait(0.02):
+                if rt.user_wants_stop():
+                    rt.stop_for_user("the user has a note for you")
+
+        threading.Thread(target=release_worker, daemon=True).start()
+
+    def _send(self, name, req_id=1, **args):
+        self.inbox.put(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": name, "arguments": args}}))
+
+    def _result(self):
+        return json.loads(self.out.get(timeout=5)["result"]["content"][0]["text"])
+
+    def _batch(self, *steps, req_id=1):
+        self._send("cu_batch", req_id, steps=list(steps), require_window=False, unguarded_reason="t", wait_settled=False)
+
+    def _running(self):
+        import time
+        end = time.monotonic() + 3
+        while not self.rt._call_running and time.monotonic() < end:
+            time.sleep(0.01)
+        time.sleep(0.1)
+
+    def test_a_note_ends_the_running_action(self):
+        import time
+
+        move = {"op": "move", "x": 5, "y": 5}
+        with patch.object(type(self.rt), "_expect_met", return_value=(False, "missing")):
+            for steps in ([{"op": "sleep_ms", "ms": 4000}, move], [{**move, "expect": {"text": "x", "within_ms": 4000}}, move]):
+                self.rt.note_read_after = 0.0
+                self._batch(*steps)
+                self._running()
+                t0 = time.monotonic()
+                self.assertIsNotNone(self.overlay.send_note("no, the other button"))
+                res = self._result()
+                self.assertLess(time.monotonic() - t0, 1.5)
+                self.assertEqual([m["text"] for m in res["user_note"]["messages"]], ["no, the other button"])
+                self.assertEqual(next(iter(res)), "user_note")
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["ran"], 1)
+        self._send("cu_status")
+        self.assertNotIn("user_note", self._result())  # delivered once
+
+    def test_a_note_ends_a_wait_and_keeps_the_rule(self):
+        self.rt.watchers._loop = lambda: None
+        self.rt.watchers._active_window = lambda: {"app_id": "other"}
+        self.rt.handle_tool("cu_watch", {"name": "r", "require_window": "blender", "when": {"text": "x"}})
+        self._send("cu_watch", action="wait", timeout_s=10)
+        __import__("time").sleep(0.2)
+        self.overlay.send_note("stop watching")
+        res = self._result()
+        self.assertTrue(res["ok"])
+        self.assertIn("user_note", res)
+        self.assertEqual([w["name"] for w in res["watchers"]], ["r"])
+
+    def test_a_note_comes_with_a_failed_call_too(self):
+        self._send("cu_status")
+        self._result()
+        self.rt.safety.write_status("cu_status")
+        self.overlay.send_note("hello")
+        self._batch(*[{"op": "sleep_ms", "ms": 1}] * 301)  # more steps than allowed
+        res = self._result()
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["user_note"]["messages"][0]["text"], "hello")
+
+    def test_an_unread_note_goes_out_before_any_new_input(self):
+        self._send("cu_status")
+        self._result()
+        self.rt.safety.write_status("cu_status")
+        self.overlay.send_note("use the blue one")
+        with patch.object(self.rt, "handle_tool") as run:
+            self._batch({"op": "move", "x": 5, "y": 5})
+            res = self._result()
+            run.assert_not_called()
+        self.assertTrue(res["not_run"])
+        self.assertIn("user_note", res)
+
+    def test_a_note_survives_an_answer_nobody_reads(self):
+        self._batch({"op": "sleep_ms", "ms": 3000}, {"op": "move", "x": 5, "y": 5}, req_id=7)
+        self._running()
+        with patch.object(self.rt.safety, "take_notes", side_effect=lambda: [{"text": "hello", "ago_s": 0}]):
+            self.inbox.put(json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}}))
+            __import__("time").sleep(0.5)
+        self._send("cu_status", 8)
+        self.assertEqual(self._result()["user_note"]["messages"][0]["text"], "hello")
+
+    def test_a_script_of_calls_stops_after_a_note(self):
+        import time
+        import fast_cu.rpc as rpc
+
+        self._send("cu_status")
+        self._result()
+        self.rt.safety.write_status("cu_status")
+        self.overlay.send_note("capitals")
+        with patch.object(rpc, "_NOTE_READ_S", 0.4), patch.object(self.rt, "handle_tool", return_value=({"ok": True}, None)) as run:
+            for _ in range(4):  # sent back to back, as a script does
+                self._batch({"op": "move", "x": 5, "y": 5})
+                res = self._result()
+                self.assertTrue(res["not_run"])
+                self.assertEqual(res["user_note"]["messages"][0]["text"], "capitals")
+            run.assert_not_called()
+            time.sleep(0.5)  # the model thinks
+            self._batch({"op": "move", "x": 5, "y": 5})
+            self.assertTrue(self._result()["ok"])
+
+    def test_the_guard_does_not_take_the_keyboard_from_the_note_field(self):
+        self.rt._busy = True
+        with patch("fast_cu.deps.list_windows_kwin", return_value=[{"app_id": "fast-cu", "active": True}]), \
+             patch("fast_cu.deps.focus_window_kwin") as focus:
+            self.overlay.hold()
+            self.assertFalse(self.rt._active_matches("kwrite")[0])
+            self.assertIn("writing", self.rt._execute_step_core({"op": "focus_window", "query": "kwrite"})["error"])
+            focus.assert_not_called()
+            self.overlay.hold(False)
+            self.rt._active_matches("kwrite")
+            focus.assert_called()
+
+    def test_waits_for_the_user_and_then_reports_the_interruption(self):
+        import time
+
+        self._batch({"op": "sleep_ms", "ms": 4000}, {"op": "move", "x": 5, "y": 5})
+        self._running()
+        self.rt.safety.mark_user_active()  # what the watchdog does before its signal
+        self.rt.stop_for_user("the user took over")
+        t0 = time.monotonic()
+        res = self._result()
+        self.assertGreater(time.monotonic() - t0, 0.2)
+        self.assertIn("look at the screen again", res["interrupted_by_user"])
+        self.assertFalse(self.rt.safety.is_paused())
+
+    def test_nothing_is_sent_while_a_note_is_being_written(self):
+        import threading
+        import time
+
+        done = threading.Event()
+
+        def typing():
+            while not done.wait(0.05):
+                self.overlay.hold()
+            self.overlay.hold(False)
+
+        self.overlay.hold()
+        threading.Thread(target=typing, daemon=True).start()
+        self.addCleanup(done.set)
+        with patch.object(self.rt, "handle_tool", return_value=({"ok": True}, None)) as run:
+            self._batch({"op": "move", "x": 5, "y": 5})
+            self.assertTrue(self._result()["user_active"])  # gave up after _USER_WAIT_S
+            run.assert_not_called()
+            self._batch({"op": "move", "x": 5, "y": 5})
+            time.sleep(0.2)
+            done.set()
+            self.assertTrue(self._result()["ok"])
+            run.assert_called_once()
+
+    def test_pause_still_wins(self):
+        self.rt.safety.pause("by user")
+        self.rt.safety.mark_user_active()
+        self._batch({"op": "move", "x": 5, "y": 5})
+        self.assertTrue(self._result()["paused"])
+
+    def test_note_needs_a_running_agent(self):
+        self.assertIsNone(self.overlay.send_note("  "))
+        self.overlay._status_file.write_text('{"pid": 999999999}')
+        self.assertIsNone(self.overlay.send_note("hi"))
 
 
 if __name__ == "__main__":
@@ -3667,7 +3880,7 @@ class TestWaitAndWatch(unittest.TestCase):
         self.assertEqual(rt.safety.running_rules(), ["report"])
         time.sleep(0.02)
         rt.safety.stop_rules()  # overlay button or `fast-cu-toggle stop-rules`
-        self.addCleanup(rt.safety._rules_file("stop").unlink, missing_ok=True)
+        self.addCleanup(rt.safety._side_file("rules-stop").unlink, missing_ok=True)
         rt.watchers.tick()
         self.assertEqual((rt.watchers.list(), rt.safety.running_rules()), ([], []))
         self.assertTrue(rt.watchers.pop_events()[0]["stopped_by_user"])

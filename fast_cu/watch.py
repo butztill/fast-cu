@@ -103,6 +103,8 @@ class Watchers:
         while True:
             if self.events:
                 return {"ok": True, "events": self.pop_events(), "watchers": self.list()}
+            if self._rt.safety.notes_waiting():  # goes out with this result
+                return {"ok": True, "events": [], "watchers": self.list()}
             if cancelled():
                 return {"ok": False, "cancelled": True, "error": "wait cancelled or paused"}
             if not self._items:
@@ -219,6 +221,9 @@ class Watchers:
             w["state"] = "paused"
             return
         if started < w["next"]:
+            return
+        if w["then"] and rt.safety.user_busy():
+            w["state"] = "waiting for the user"
             return
         frame = rt.capture.get_latest()
         if frame is None:
