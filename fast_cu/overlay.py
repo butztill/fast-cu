@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import fcntl
 import json
+import sys
 import time
 from pathlib import Path
+from typing import Optional
 
 import gi
 
@@ -24,7 +26,7 @@ gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gdk, GLib, Gtk, GtkLayerShell
 
 from .capture import CACHE_DIR
-from .safety import SafetyGuard
+from .safety import GHOST_CURSOR_PX, SafetyGuard
 from .voice import VoiceInput, installed as voice_installed
 
 POS_FILE = CACHE_DIR / "overlay_pos.json"
@@ -76,8 +78,9 @@ window {
     background: #ffd9d9;
     color: #8a0000;
 }
-#close-btn {
+#close-btn, #settings-btn {
     background: transparent;
+    box-shadow: none;
     color: rgba(255, 255, 255, 0.65);
     border: none;
     padding: 0 3px;
@@ -86,6 +89,9 @@ window {
 }
 #close-btn:hover {
     color: #ff6b6b;
+}
+#settings-btn:hover {
+    color: #ffffff;
 }
 """
 
@@ -206,8 +212,15 @@ class FastCuLayerOverlay(Gtk.Window):
         self._voice_btn.set_name("toggle-btn")
         self._voice_btn.set_can_focus(False)
         self._voice_btn.set_no_show_all(True)  # only visible when speech input is installed
-        self._voice_btn.connect("clicked", lambda _w: self._on_voice(time.time(), shortcut=False))
+        self._voice_btn.connect("clicked", lambda _w: self._on_voice())
         pill.pack_start(self._voice_btn, False, False, 0)
+
+        settings_btn = Gtk.Button.new_from_icon_name("open-menu-symbolic", Gtk.IconSize.MENU)
+        settings_btn.set_name("settings-btn")
+        settings_btn.set_can_focus(False)
+        settings_btn.set_tooltip_text("Einstellungen")
+        settings_btn.connect("clicked", self._on_settings)
+        pill.pack_start(settings_btn, False, False, 0)
 
         close_btn = Gtk.Button(label="×")
         close_btn.set_name("close-btn")
@@ -262,6 +275,10 @@ class FastCuLayerOverlay(Gtk.Window):
         self._guard.stop_rules()
         self._rules_btn.hide()
         self._rules_ts = time.monotonic()  # give the servers a moment to drop them
+
+    def _on_settings(self, _btn) -> None:
+        # a process of its own: an ordinary window with its own name, and nothing in it can stop the bar
+        GLib.spawn_async([sys.executable, "-m", "fast_cu.settings_window"], flags=GLib.SpawnFlags.SEARCH_PATH)
 
     def _build_note_window(self, visual) -> Gtk.Window:
         """The text field has its own surface: KWin gives it the keyboard when it appears, and the window
@@ -341,7 +358,7 @@ class FastCuLayerOverlay(Gtk.Window):
             return True
         return False
 
-    def _on_voice(self, at: float, shortcut: bool) -> None:
+    def _on_voice(self, shortcut_at: Optional[float] = None) -> None:
         """The button or the shortcut: speak, then done speaking, then send."""
         if self._voice.state != "idle":
             self._voice.finish()
@@ -349,7 +366,7 @@ class FastCuLayerOverlay(Gtk.Window):
             self._on_note_send(self._note_entry)
         elif not voice_installed():
             self._note_msg = ("Sprache ist nicht installiert", time.monotonic() + 4.0)
-        elif self._guard.maybe_agent(at, shortcut):  # the agent must not switch on the microphone
+        elif shortcut_at and self._guard.maybe_agent(shortcut_at):  # the agent must not switch on the microphone
             self._guard.hold()  # it stands still for a moment, so the next press is certainly the user's
             self._note_msg = ("Agent war am Zug, bitte nochmal", time.monotonic() + 3.0)
         elif not self._voice.start():
@@ -372,7 +389,7 @@ class FastCuLayerOverlay(Gtk.Window):
         asked = self._guard.voice_requested_at()
         if asked > self._voice_asked:
             self._voice_asked = asked
-            self._on_voice(asked, shortcut=True)
+            self._on_voice(asked)
         if (result := self._voice.poll()) is not None:
             kind, text = result
             if kind == "text":
@@ -499,7 +516,7 @@ def _read_cursor_event() -> dict | None:
 class FastCuGhostCursor(Gtk.Window):
     """Click-through Layer.OVERLAY virtual AI pointer + click ripple (follows cursor_state.json)."""
 
-    def __init__(self, size: int = 84) -> None:
+    def __init__(self, size: int = GHOST_CURSOR_PX) -> None:
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
         self._size = int(size)
         self._half = self._size // 2

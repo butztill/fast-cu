@@ -5,6 +5,7 @@
 # `fast-cu-toggle stop-rules` ends all running cu_watch rules instead.
 # `fast-cu-toggle voice` starts speaking to the agent; again: done speaking; again: send (needs `python3 -m fast_cu.voice install`).
 # `fast-cu-toggle note` opens the text field for a message to the agent (bind it to a shortcut too).
+# `fast-cu-toggle settings` opens the settings: permissions per app and the waiting time.
 
 set -euo pipefail
 PAUSE_FILE="$HOME/.cache/fast-cu/PAUSE"
@@ -24,6 +25,12 @@ fi
 if [[ "${1:-}" == "voice" ]]; then
   touch "$HOME/.cache/fast-cu/STATUS-voice"
   exit 0
+fi
+
+if [[ "${1:-}" == "settings" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+  export PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
+  exec python3 -m fast_cu.settings_window
 fi
 
 if [[ -f "$PAUSE_FILE" ]]; then

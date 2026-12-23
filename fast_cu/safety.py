@@ -14,13 +14,15 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from . import settings
 from .capture import CACHE_DIR
 
 PAUSE_FILE = CACHE_DIR / "PAUSE"
 STATUS_FILE = CACHE_DIR / "STATUS.json"
-QUIET_S = 3.0  # the user counts as active until mouse and keyboard were quiet this long
+HOLD_S = 3.0  # a hold that nobody renews ends after this long
+GHOST_CURSOR_PX = 84  # size of the overlay's click-through pointer picture
 _MAX_NOTE_CHARS = 2000
-AGENT_INPUT_S = 1.0  # a shortcut or a click on the bar this soon after input from the agent may be the agent's
+AGENT_KEY_S = 1.0  # a shortcut this soon after a key from the agent may be the agent's
 DEFAULT_TAKEOVER_COUNTS = int(os.environ.get("FAST_CU_TAKEOVER_COUNTS", "220"))
 
 
@@ -121,9 +123,9 @@ class SafetyGuard:
     # The user is busy: with mouse or keyboard (reported by the watchdog) or with a note (reported by the overlay).
     # Both are touched again and again while they last, so a crashed writer cannot block the agent.
 
-    def _fresh(self, suffix: str) -> bool:
+    def _fresh(self, suffix: str, seconds: float) -> bool:
         try:
-            return abs(time.time() - self._side_file(suffix).stat().st_mtime) < QUIET_S
+            return abs(time.time() - self._side_file(suffix).stat().st_mtime) < seconds
         except OSError:
             return False
 
@@ -139,37 +141,42 @@ class SafetyGuard:
         self._touch("user-active")
 
     def user_active(self) -> bool:
-        return self._fresh("user-active")
+        return self._fresh("user-active", settings.load().quiet_s)
 
-    def hold(self, on: bool = True) -> None:
+    # Two windows of ours take the keyboard, and each holds the agent on its own.
+
+    def hold(self, on: bool = True, why: str = "note") -> None:
         if on:
-            self._touch("hold")
+            self._touch(f"hold-{why}")
         else:
-            self._side_file("hold").unlink(missing_ok=True)
+            self._side_file(f"hold-{why}").unlink(missing_ok=True)
 
-    def holding(self) -> bool:
-        return self._fresh("hold")
+    def holding(self, why: str = "") -> bool:
+        return any(self._fresh(f"hold-{w}", HOLD_S) for w in ((why,) if why else ("note", "settings")))
 
     def user_busy(self) -> str:
         """What the user is doing that the agent has to wait for, or ""."""
-        if self.holding():
+        if self.holding("note"):
             return "the user is writing you a note"
+        if self.holding("settings"):
+            return "the user is changing the fast-cu settings"
         return "the user is using the mouse or keyboard" if self.user_active() else ""
 
-    # Speech (voice.py): only the user may switch on the microphone, so servers leave a mark whenever they send input.
+    # Speech (voice.py): only the user may switch on the microphone. Clicks on the bar are
+    # refused by the runtime; for the shortcut, servers leave a mark whenever they press a key.
 
-    def mark_agent_input(self, key: bool) -> None:
-        self._touch("agent-key" if key else "agent-pointer")
+    def mark_agent_key(self) -> None:
+        self._touch("agent-key")
 
-    def maybe_agent(self, at: float, shortcut: bool) -> bool:
-        """Could the shortcut or the click on the bar at this time have come from the agent?"""
+    def maybe_agent(self, at: float) -> bool:
+        """Could the shortcut at this time have come from the agent?"""
         if self.user_active():  # then the agent stands still
             return False
         try:
-            sent = self._side_file("agent-key" if shortcut else "agent-pointer").stat().st_mtime
+            sent = self._side_file("agent-key").stat().st_mtime
         except OSError:
             return False
-        return abs(at - sent) < AGENT_INPUT_S
+        return abs(at - sent) < AGENT_KEY_S
 
     def voice_requested_at(self) -> float:
         try:
