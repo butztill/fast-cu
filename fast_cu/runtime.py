@@ -22,7 +22,7 @@ from .fast_start import EpochController, PrefetchManager
 from .icons import IconStore
 from .input_ctrl import UInputController
 from .policy import MODIFIERS, Denied, Policy, is_browser, is_enter, key_names
-from .recorder import Recorder
+from .recorder import Recorder, read
 from .runtime_batch import BatchMixin
 from .runtime_click import ClickMixin
 from .runtime_observe import ObserveMixin
@@ -62,6 +62,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         self.policy = Policy.load()
         self.uinput.gate = self._gate
         self._approved = False
+        self._under_pointer: Optional[tuple[int, int, np.ndarray, tuple[int, int]]] = None  # where the pointer went, and how it looked there before
         self._search_field: Optional[tuple[str, float]] = None  # browser app_id, when its address/search field got focus
         self.call_lock = threading.Lock()  # one source of input at a time: a tool call or a watcher
         self.watchers = Watchers(self, lambda: deps.active_window_kwin())
@@ -198,6 +199,40 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         text = str(grounding.ocr_read_text(cached.image, roi=[x - _READ_W // 2, y - _READ_H // 2, _READ_W, _READ_H]).get("text", ""))
         return text if text.strip() else grounding.read_label(*look.cut(cached.image, x, y))[2]
 
+    def _remember_place(self, kind: str, x: Optional[int], y: Optional[int], dx: int, dy: int) -> None:
+        """Keep how a place looks before the pointer covers what is written there."""
+        cached, tip = self.capture.get_latest(), self.pointer_at()
+        if kind == "move" and x is None and tip is not None:
+            x, y = tip[0] + int(dx), tip[1] + int(dy)
+        if kind not in ("move", "click") or x is None or y is None or cached is None:
+            return
+        x, y = int(x), int(y)
+        if self.pointer_near(x, y) is not None or self._still_remembered(x, y):
+            return
+        try:
+            picture, at = look.cut(cached.image, x, y)
+        except Exception:  # only an extra look; the action is judged by the picture of the moment anyway
+            return
+        if picture is not None:
+            self._under_pointer = (x, y, picture, at)
+
+    def _still_remembered(self, x: int, y: int) -> bool:
+        """Is this about the remembered place, and does it look as before, apart from the pointer?"""
+        cached = self.capture.get_latest()
+        if self._under_pointer is None or cached is None:
+            return False
+        px, py, picture, at = self._under_pointer
+        if abs(px - x) > _READ_W // 4 or abs(py - y) > _READ_H // 2:
+            return False
+        return look.is_there(cached.image, picture, at, px, py, (None, self.pointer_near(px, py))) or look.alike(cached.image, picture, at, px, py, 0.7)
+
+    def _read_under_pointer(self, x: int, y: int) -> str:
+        """The text that the pointer hides at (x, y)."""
+        if not self._still_remembered(x, y):
+            return ""
+        _, _, picture, at = self._under_pointer
+        return f"{read(picture)}\n{grounding.read_label(picture, at)[2]}"
+
     def pointer_at(self) -> Optional[tuple[int, int]]:
         """The pointer's tip in the picture of the screen."""
         spot = self.uinput.cursor()
@@ -249,6 +284,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
                 self._refuse_other_window(landed, win)
                 win = landed or win
         app, desktop = str(win.get("app_id") or ""), str(win.get("desktop") or "")
+        self._remember_place(kind, x, y, dx, dy)
         if nested or self._approved or not self.policy.asks(app, desktop):
             return
         risk = None
@@ -259,8 +295,11 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         elif button == "left" and (kind == "click" or kind == "drag" and abs(dx) <= _READ_W // 2 and abs(dy) <= _READ_H // 2):
             # a drag this short may start and end on the same button, which is a click
             if not label and spot is not None:
-                label = self._read_at(*(int(v) for v in ((x, y) if x is not None and y is not None else self.uinput.to_capture(*spot))))
-            risk = self.policy.text_risk(label)
+                place = tuple(int(v) for v in ((x, y) if x is not None and y is not None else self.uinput.to_capture(*spot)))
+                label = self._read_at(*place)
+                risk = self.policy.text_risk(label) or self.policy.text_risk(self._read_under_pointer(*place))
+            else:
+                risk = self.policy.text_risk(label)
         if kind == "click":
             is_search = button == "left" and is_browser(app) and re.match(_SEARCH_LABEL, label, re.IGNORECASE)
             self._search_field = (app, time.monotonic()) if is_search else None

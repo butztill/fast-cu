@@ -15,7 +15,7 @@ from evdev import ecodes
 from PIL import Image, ImageDraw, ImageFont
 
 from fast_cu import grounding, look
-from fast_cu.recorder import _is_shown, _portable, _short_runs, _typed_places, _without_secrets, Entry, window_changed
+from fast_cu.recorder import CHANGED, _is_shown, _portable, _short_runs, _typed_places, _without_secrets, Entry, changed_pixels
 from fast_cu.runtime import FastCuRuntime
 from fast_cu.settings import NEVER
 from fast_cu.skills import SkillStore
@@ -320,17 +320,46 @@ class TestTheRightField(_ReplayTest):
         moved = before.copy()
         moved[300:318, 400:412] = 0
         tips = ((900, 700), (400, 300))
-        self.assertFalse(window_changed(before, moved, rect, tips))
+        self.assertLess(changed_pixels(before, moved, rect, tips), CHANGED // 2)
         moved[309:327, 330] = 0  # the text cursor blinks
-        self.assertFalse(window_changed(before, moved, rect, tips))
+        self.assertLess(changed_pixels(before, moved, rect, tips), CHANGED // 2)
         moved[301, 321:620] = moved[333, 321:620] = (30, 110, 220)
-        self.assertTrue(window_changed(before, moved, rect, tips))
+        self.assertGreater(changed_pixels(before, moved, rect, tips), CHANGED)
+
+    def test_a_dead_button_that_lights_up_under_the_pointer_is_no_success(self):
+        self.record()
+        self.app.reset()
+        draw = self.app.draw
+
+        def lit() -> None:
+            draw()
+            (x, y), (px, py) = self.app._button(0), self.app.pointer
+            image = self.rt.capture.get_latest().image.copy()
+            if abs(px - x) <= 70 and abs(py - y) <= 18:
+                image[y - 18:y + 18, x - 70:x + 70] = np.clip(image[y - 18:y + 18, x - 70:x + 70].astype(int) - 25, 0, 255)
+            self.rt.capture.inject_frame(image)
+
+        self.app.draw = lit
+        real = self.app.move_and_click
+
+        def click(x, y, *a, **kw) -> bool:
+            if y > self.app.y + 400:
+                self.app.log.append("dead")
+                self.app.pointer = int(x), int(y)
+                self.app._later()
+                return True
+            return real(x, y, *a, **kw)
+
+        with patch.object(self.app, "move_and_click", click):
+            res = self.tool("run", ok=False, params={"pw": "geheim", "city": "Oslo"})
+        self.assertIn("dead", self.app.log)
+        self.assertIn("changed on the screen", res["error"])
 
     def test_a_password_that_went_to_an_unknown_place_is_not_typed(self):
         with patch("fast_cu.recorder._typed_places", return_value=[]):
             self.fill_form()
             saved = self.tool("save", params={"pw": _PASSWORD})
-        self.assertEqual([w["step"] for w in saved["warnings"]], [3])
+        self.assertEqual([w["step"] for w in saved["warnings"]], [3, 6])
         self.app.reset()
         res = self.tool("run", ok=False, params={"pw": "geheim"})
         self.assertEqual(res["failed_step"], 3)
@@ -431,6 +460,21 @@ class TestLimitsStillApply(_ReplayTest):
         self.assertEqual(len(asked), 2)
         self.assertTrue(res["denied"])
         self.assertNotIn("Delete", self.app.log)
+
+    def test_the_user_is_asked_also_when_the_pointer_already_covers_the_text(self):
+        self.app.buttons = ["Delete", "Discard"]
+        self.app.draw()
+        self.rt.policy.confirm = True
+        asked = []
+        with patch("fast_cu.deps.ask_user", side_effect=lambda text, _t: bool(asked.append(text))):
+            self.batch({"op": "move", **self.app.spot("Delete")})
+            time.sleep(0.2)
+            self.batch({"op": "click", **self.app.spot("Delete")}, ok=False)
+            self.assertEqual(len(asked), 1)
+            self.app.buttons = ["Close", "Discard"]  # what stood there before does not matter any more
+            self.app.draw()
+            self.batch({"op": "click", **self.app.spot("Close")})
+        self.assertEqual(len(asked), 1)
 
     def test_an_app_that_was_forbidden_meanwhile_stays_untouched(self):
         self.fill_form()

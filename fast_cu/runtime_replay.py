@@ -13,12 +13,13 @@ from typing import Any, Optional
 from . import deps, grounding, landmark, look
 from .batch_helpers import window_hit
 from .policy import Denied
-from .recorder import CHANGED, NOTE, Entry, _portable_condition, brief, unpack, window_changed
+from .recorder import CHANGED, NOTE, Entry, _portable_condition, brief, changed_pixels, unpack
 
 _REACT_S = 6.0  # for a window to open, a page to load, a button to appear
 _RAISE_AFTER_S = 1.0  # a window that the last step opened comes by itself
 _ELSE_AFTER_S = 1.5  # then look for the text instead of the picture
 _CHECK_S = 10.0
+_REACTION = 0.25  # of the pixels that a click changed when it was recorded
 _CONDITIONS = {"text", "gone", "window", "vlm", "color"}
 _SAVE_AGAIN = " When the task is done, cu_skill_save with the same name and without steps stores the repaired version."
 
@@ -168,6 +169,7 @@ class ReplayMixin:
                 return {"ok": False, "window_mismatch": True, "error": why}
             self._batch_require_window = want or app
         self._batch_guard_checked = False
+        point = None
         if "look" in note:
             point, other, why = self._find_again(note, step)
             if other is not None:
@@ -189,14 +191,23 @@ class ReplayMixin:
                 return {"ok": False, "error": why}
             if note.get("typed") == [] and filled:
                 return {"ok": False, "error": "it is unknown which field this went to when it was recorded; click into the field and type it"}
+        # The next picture shows by itself whether this step worked. Where none follows, the screen has to react as it did.
+        proof = int(note.get("changes") or 0) if "look" not in ((following or {}).get(NOTE) or {}) else 0
+        if proof and point is not None and note.get("same") != "field":  # what the pointer lights up is no reaction to the click
+            self.uinput.move_to(*point)
+            self._let_settle()
         before, cursor = self.capture.get_latest(), self.pointer_at()
         rect = self._active_app_and_rect({})[1]
         res = self.execute_step(step)
-        # The next picture shows by itself whether this step worked. Where none follows, the screen has to react as it did.
-        if res.get("ok") and note.get("changes") and "look" not in ((following or {}).get(NOTE) or {}) and before is not None and rect:
+        if res.get("ok") and proof and before is not None and rect:
+            enough = _REACTION * proof if point is not None and note.get("same") != "field" else 0
+
             def _unchanged() -> str:
                 now = self.capture.get_latest()
-                return "" if now is not None and window_changed(before.image, now.image, rect, (cursor, self.pointer_at()), CHANGED // 2) else "nothing changed on the screen, unlike when it was recorded"
+                count = changed_pixels(before.image, now.image, rect, (cursor, self.pointer_at())) if now is not None else 0
+                if count >= max(CHANGED // 2, enough):
+                    return ""
+                return f"{'hardly anything' if count >= CHANGED else 'nothing'} changed on the screen, unlike when it was recorded"
             if why := self._wait_for(_unchanged, _REACT_S):
                 return {**res, "ok": False, "error": why}
         return res

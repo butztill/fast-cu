@@ -22,6 +22,7 @@ NOTE = "recorded"  # key in a saved step: where it happened and what the place l
 MAX_STEPS = 200
 _IDLE_S = 900.0  # after this long without a step, the next one starts a new recording
 CHANGED = 60  # pixels; more than a blinking text cursor
+_BEAM = 14  # the pointer over text reaches this far above its tip
 _KEPT_CHECKS = {"wait_for_text", "assert_text", "assert_window", "focus_window"}
 _CLICKS = {"click", "click_text", "click_ui", "smart_click", "click_color", "click_icon", "click_vlm"}
 _AT_A_POINT = {"move", "scroll", "drag_relative", "stroke", "set_fields"}
@@ -54,7 +55,7 @@ class Entry:
     tip: Optional[tuple[int, int]] = None  # its tip, counted from `spot`, wherever it is
     typed: list[landmark.Box] = field(default_factory=list)  # in the window: where the screen changed when text was typed
     beside: list[tuple[np.ndarray, tuple[int, int]]] = field(default_factory=list)  # the wide picture for each of them
-    changes: bool = False
+    changes: int = 0  # how many pixels changed after it
     pics: list[np.ndarray] = field(default_factory=list)  # what changed on the screen after typing, as JPEG
     looks_left: int = 3  # after the step
     own_looks: int = 2  # while it runs
@@ -167,7 +168,7 @@ class Recorder:
             return
         last = self.entries[-1]
         if last.before is not None:
-            last.changes = bool(last.rect) and window_changed(last.before.image, frame.image, last.rect, (last.cursor, self._rt.pointer_at()))
+            last.changes = changed_pixels(last.before.image, frame.image, last.rect, (last.cursor, self._rt.pointer_at())) if last.rect else 0
         for entry in self.entries[-3:]:
             entry.looks_left -= 1
             self._see_typed(entry, frame)
@@ -220,6 +221,8 @@ class Recorder:
         for i, step in enumerate(steps):
             if not (step.get(NOTE) or {}).get("typed", True) and "{" in str(step.get("text", "")) and params:
                 notes["warnings"].append({"step": i, "why": "it is unknown which field this went to, so a replay stops here; click into the field before typing"})
+        if check is None and _op(steps[-1]) in _CLICKS | {"key", "type"}:
+            notes["warnings"].append({"step": len(steps) - 1, "why": "without check, a replay may report success although this last step did nothing; save again with check to be sure"})
         if self.cut_off:
             notes["warnings"].insert(0, {"why": f"only the last {MAX_STEPS} steps were remembered; the beginning is missing"})
         return {"steps": steps, "params": params, "check": check, **notes}
@@ -231,22 +234,22 @@ def window_of(image: np.ndarray, rect: dict) -> np.ndarray:
     return image[max(0, rect["y"]):rect["y"] + rect["h"], max(0, rect["x"]):rect["x"] + rect["w"]]
 
 
-def window_changed(before: np.ndarray, after: np.ndarray, rect: dict, tips: Iterable[Optional[tuple[int, int]]] = (), pixels: int = CHANGED) -> bool:
-    """Did the program react? Every pixel counts, because the thin frame of a selected field is all that changes in a
+def changed_pixels(before: np.ndarray, after: np.ndarray, rect: dict, tips: Iterable[Optional[tuple[int, int]]] = ()) -> int:
+    """How much did the program react? Every pixel counts, because the thin frame of a selected field is all that changes in a
     large window. `tips`: where the pointer was and is; it does not count."""
     if before is after:
-        return False
+        return 0
     if before.shape != after.shape:
-        return True
+        return after.shape[0] * after.shape[1]
     old, new = window_of(before, rect), window_of(after, rect)
     if not old.size:
-        return False
+        return 0
     changed = cv2.absdiff(old, new).max(2) > 12
     for tip in tips:
         if tip is not None:
             x, y = tip[0] - max(0, rect["x"]), tip[1] - max(0, rect["y"])
-            changed[max(0, y - 4):max(0, y + look.POINTER), max(0, x - 6):max(0, x + look.POINTER)] = False
-    return int(np.count_nonzero(changed)) >= pixels
+            changed[max(0, y - _BEAM):max(0, y + look.POINTER), max(0, x - 6):max(0, x + look.POINTER)] = False
+    return int(np.count_nonzero(changed))
 
 
 def _typed_places(before: np.ndarray, after: np.ndarray) -> list[landmark.Box]:
@@ -403,7 +406,7 @@ def _saved_form(e: Entry, types_next: bool, typed: list[landmark.Box]) -> tuple[
     if e.trouble:
         return e.step, e.trouble
     step, why = _portable(e.step, e.rect)
-    note: dict[str, Any] = {"app": e.app, **({"changes": True} if e.changes else {})}
+    note: dict[str, Any] = {"app": e.app, **({"changes": e.changes} if e.changes >= CHANGED else {})}
     if e.element:
         kept = {k: step[k] for k in ("button", "count", "expect") if k in step}
         return {"op": "click_text", "text": e.element, **kept, NOTE: note}, ""
