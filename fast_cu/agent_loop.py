@@ -40,8 +40,17 @@ _WAIT_MIN_S = 0.3  # a spinner or blinking cursor must not use up all steps with
 _MAX_IDLE_WAITS = 3
 _CHANGED_PIXELS = 40  # a ticked box is about 100 pixels, a blinking text cursor up to 40
 _UNNOTICED = "nothing is left to do, found by checking the screen"
+_DONE_QUESTION = (
+    "Do not act now. Goal: {goal}\nActions so far:\n{done}\n"
+    "Be strictly honest. If the goal is completely reached, reply YES. If any action is still missing, "
+    "for example a button that must be pressed, reply NO. Reply ONLY YES or NO:"
+)
+# Small models say no too often. Measured with bench/goal_judge.py, GUI-Owl-1.5-4B: at most 0.18 for an unfinished task.
+_LIKELY_DONE = 0.3  # enough when nothing works any more, or an action is about to be repeated
+_CLEARLY_DONE = 0.6  # enough to stop although the model has not said that it is done
 _MAX_REVIEWS = 3  # looks back when the model is stuck or goes in circles; a rejected "done" has its own limit
 _MAX_READ_AREA = 0.4  # part of the picture that is read after a change; a whole new page takes too long and is seen anyway
+_MAX_ZOOM_PIXELS = 300_000
 _LINE_PAD = 250
 _FIELD_REACH = 40  # how far above or below a click its text cursor can be
 _FRAME = 6  # thickest line that marks the field with the focus
@@ -252,6 +261,18 @@ def _ocr_labels_hint(image: np.ndarray, max_labels: int = 20) -> str:
         return ""
 
 
+def _read_words(crop: np.ndarray, zoom: int = 2) -> list[tuple[str, int, int, int, int, float]]:
+    """Words in a part of the picture, enlarged first if it is small: OCR often misreads interface text at its real size."""
+    if crop.shape[0] * crop.shape[1] > _MAX_ZOOM_PIXELS:
+        zoom = 1
+    if zoom > 1:
+        crop = cv2.resize(crop, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_CUBIC)
+    boxes = grounding._run_tesseract_cached(crop, lang="auto", min_conf=35.0, timeout_s=1.0)
+    # The model copies what it reads, so leave out borders and icons that OCR takes for letters.
+    words = ((text.strip(" |[](){}<>_"), x, y, w, h, c) for text, x, y, w, h, c in boxes if any(ch.isalnum() for ch in text))
+    return [(text, x // zoom, y // zoom, w // zoom, h // zoom, c) for text, x, y, w, h, c in words]
+
+
 def _text_change(before: np.ndarray, after: np.ndarray) -> list[str]:
     """What a change did to the text on the screen, such as `new on the screen: Cart: Lamp`. Empty if too much changed to read quickly."""
     rect = vision.changed_rect(before, after)
@@ -259,15 +280,21 @@ def _text_change(before: np.ndarray, after: np.ndarray) -> list[str]:
     if rect is None or before.shape != after.shape or rect.w * rect.h > _MAX_READ_AREA * w * h:
         return []
     # Whole lines: a counter that goes from 2 to 3 says nothing without the words beside it.
-    x0 = max(0, rect.x - _LINE_PAD)
-    roi = [x0, rect.y, min(w, rect.x + rect.w + _LINE_PAD) - x0, rect.h]
+    part = (slice(rect.y, rect.y + rect.h), slice(max(0, rect.x - _LINE_PAD), rect.x + rect.w + _LINE_PAD))
     try:
-        read = [grounding.ocr_read_text(img, roi=roi, min_conf=55.0, timeout_s=1.0)["lines"] for img in (before, after)]
+        old, new = (grounding.extract_text_lines(_read_words(image[part]), min_conf=0.0) for image in (before, after))
     except Exception:
         return []
-    old, new = ([" ".join(word for word in line.split() if any(ch.isalnum() for ch in word)) for line in lines] for lines in read)
-    changes = (("new on the screen", new, old), ("gone from the screen", old, new))
-    return [f"{what}: {text[:_MAX_NEW_TEXT]}" for what, here, there in changes if (text := " / ".join(x for x in here if x and x not in there))]
+
+    def _key(line: str) -> str:  # a line that only moved is often read a little differently
+        return re.sub(r"\W", "", line).casefold()
+
+    result = []
+    for what, here, there in (("new on the screen", new, old), ("gone from the screen", old, new)):
+        known = {_key(line) for line in there}
+        if text := " / ".join(line for line in here if _key(line) not in known):
+            result.append(f"{what}: {text[:_MAX_NEW_TEXT]}")
+    return result
 
 
 def _click_effect(before: np.ndarray, after: np.ndarray, x: int, y: int) -> str:
@@ -302,11 +329,13 @@ def _texts_near(image: np.ndarray, x: int, y: int, reach: int) -> list[tuple[str
     x0, y0 = max(0, x - 300), max(0, y - reach)
     crop = image[y0 : min(h, y + reach), x0 : min(w, x + 300)]
     try:
-        boxes = grounding._run_tesseract_cached(crop, lang="auto", min_conf=55.0, timeout_s=0.5)
+        boxes = _read_words(crop)
+        # Enlarged, the text on buttons with a border is often missed.
+        seen = [b[1:5] for b in boxes]
+        boxes += [b for b in _read_words(crop, zoom=1) if not any(grounding._overlaps(b[1:5], s) for s in seen)]
     except Exception:
         return []
     phrases: list[list[tuple]] = []
-    # The model copies what it reads here, so leave out borders and icons that OCR takes for letters.
     for b in sorted((b for b in boxes if re.search(r"\w\w|\d", b[0])), key=lambda b: b[1]):
         for words in phrases:
             _, px, py, pw, ph, _ = words[-1]
@@ -316,7 +345,7 @@ def _texts_near(image: np.ndarray, x: int, y: int, reach: int) -> list[tuple[str
         else:
             phrases.append([b])
     return [
-        (" ".join(b[0].strip(" |[](){}<>_") for b in words)[:40], words[0][1] + x0 - x, words[-1][1] + words[-1][3] + x0 - x) for words in phrases
+        (" ".join(b[0] for b in words)[:40], words[0][1] + x0 - x, words[-1][1] + words[-1][3] + x0 - x) for words in phrases
     ]
 
 
@@ -418,7 +447,7 @@ def run_local_goal(
     reviews = 0
     done_before: list[tuple[tuple, np.ndarray]] = []  # recent actions that changed the screen, with the picture before
     checked: Optional[tuple[np.ndarray, bool]] = None  # last picture checked against the goal, and the answer
-    unnoticed: Optional[tuple[np.ndarray, bool]] = None  # the same for _done_unnoticed
+    unnoticed: Optional[tuple[np.ndarray, float]] = None  # the same for _done_unnoticed, with how sure the model is
     ocr_mode = os.environ.get("FAST_CU_GOAL_OCR", "").strip()
     need_words = False  # a click_text missed: show the model which words are readable
     previous: Optional[np.ndarray] = None  # picture of the last decision
@@ -442,9 +471,10 @@ def run_local_goal(
             return f"{act['op']} {json.dumps(str(act.get('text', '')), ensure_ascii=False)}"
         return f"{act['op']} {act.get('combo')}" if act.get("combo") else act["op"]
 
-    def _ask(text: str, jpeg_b64: str, max_tokens: int, limit_s: float, think: bool = False) -> tuple[str, float]:
+    def _ask(text: str, jpeg_b64: str, max_tokens: int, limit_s: float, think: bool = False, **extra: Any) -> tuple[str, float, dict]:
         """One question about a picture. All start alike, so a server with a prompt cache reads each picture only once."""
         payload: dict[str, Any] = {
+            **extra,
             "model": model,
             "temperature": 0.0,
             "max_tokens": max_tokens,
@@ -465,20 +495,23 @@ def run_local_goal(
         if not think:
             payload["reasoning_effort"] = "none"
         data, ms = chat_fn(base_url, payload, timeout_s=limit_s)
-        msg = data["choices"][0]["message"]
-        return str(msg.get("content") or msg.get("reasoning_content") or "").strip(), ms
+        choice = data["choices"][0]
+        msg = choice["message"]
+        return str(msg.get("content") or msg.get("reasoning_content") or "").strip(), ms, choice
 
-    def _yes(question: str, jpeg_b64: str) -> bool:
-        """Anything but a clear yes is a no."""
+    def _p_yes(question: str, jpeg_b64: str) -> float:
+        """How sure the model is of a yes: 0 to 1, or just 0 and 1 if the server tells no probabilities. Anything unclear is 0."""
         try:
-            answer, _ms = _ask(question, jpeg_b64, 8, min(timeout_s, 10.0))
+            answer, _ms, choice = _ask(question, jpeg_b64, 8, min(timeout_s, 10.0), logprobs=True, top_logprobs=20)
         except Exception:
-            return False
+            return 0.0
+        if (p := local_vlm._extract_p_yes(choice, 1.0)) is not None:
+            return p
         answer = answer.lower()
-        return re.search(r"\b(yes|ja|true)\b", answer) is not None and re.search(r"\b(no|nein|false)\b", answer) is None
+        return float(re.search(r"\b(yes|ja|true)\b", answer) is not None and re.search(r"\b(no|nein|false)\b", answer) is None)
 
-    def _done_unnoticed(picture: np.ndarray, jpeg_b64: str) -> bool:
-        """Small models often go on after the goal is reached. Asked when nothing works any more, once per picture.
+    def _done_unnoticed(picture: np.ndarray, jpeg_b64: str, enough: float = _LIKELY_DONE) -> bool:
+        """Small models often go on after the goal is reached. The model is asked once per picture, and `enough` is how sure it must be.
 
         Nobody claimed to be done here, so the question names what is easily forgotten, and the actions help to answer it.
         """
@@ -487,13 +520,9 @@ def run_local_goal(
             return False
         if unnoticed is None or _differs(unnoticed[0], picture):
             done_so_far = "\n".join(f"- {h}" for h in history[-8:])
-            question = (
-                f"Do not act now. Goal: {goal_text}\nActions so far:\n{done_so_far}\n"
-                "Be strictly honest. If the goal is completely reached, reply YES. If any action is still missing, "
-                "for example a button that must be pressed, reply NO. Reply ONLY YES or NO:"
-            )
-            unnoticed = (picture, _yes(question, jpeg_b64))
-        return unnoticed[1]
+            question = _DONE_QUESTION.format(goal=goal_text, done=done_so_far)
+            unnoticed = (picture, _p_yes(question, jpeg_b64))
+        return unnoticed[1] >= enough
 
     def _goal_reached(picture: np.ndarray, jpeg_b64: str) -> bool:
         """Strict yes/no question about the goal; anything unclear is a no. Asked once per picture."""
@@ -504,7 +533,7 @@ def run_local_goal(
                 f"Is this goal genuinely and visibly completed? Goal: {goal_text}\n"
                 "Reply ONLY YES or NO:"
             )
-            checked = (picture, _yes(question, jpeg_b64))
+            checked = (picture, _p_yes(question, jpeg_b64) >= 0.5)
         return checked[1]
 
     def _finished(step: int, reason: str, ms: float) -> dict[str, Any]:
@@ -523,7 +552,7 @@ def run_local_goal(
         """Let the model check its work so far and name the next step, "" if it knows none. It acts without thinking first, so this is where mistakes are caught."""
         done_so_far = "\n".join(f"- {h}" for h in history[-8:]) or "(none yet)"
         try:
-            raw_review, ms = _ask(
+            raw_review, ms, _ = _ask(
                 f"Goal: {goal_text}\nActions so far:\n{done_so_far}\nProblem: {why}\n"
                 "Do not act now. Check the screenshot against the goal and find out what is still missing. "
                 "Common causes: the goal is already reached, a dialog or banner in front must be closed first, "
@@ -603,7 +632,8 @@ def run_local_goal(
             effect = ""
             if clicked_at is not None and previous is not None:
                 effect = _click_effect(previous, work, *clicked_at)
-            if previous is not None and ocr_mode != "0" and not effect and _differs(previous, work):
+            changed_since_check = previous is not None and not effect and _differs(previous, work)
+            if ocr_mode != "0" and changed_since_check:
                 history.extend(_text_change(previous, work))
             if effect == "field":
                 history.append(f"{acted_name} put the focus into an input field")
@@ -649,6 +679,10 @@ def run_local_goal(
 
             if same_in_a_row >= 3 and not extra_warning:
                 extra_warning = f"{acted_name} was done {same_in_a_row} times in a row. Do it again only if the goal needs it that often."
+            # The next action would undo what is done, so look first. The picture is then already read for the decision.
+            if changed_since_check and _done_unnoticed(work, enc["data_base64"], _CLEARLY_DONE):
+                return _finished(i, _UNNOTICED, 0.0)
+
             hist_txt = "\n".join(f"- {h}" for h in history[-8:]) if history else "(none yet)"
             labels_txt = _ocr_labels_hint(work) if ocr_mode == "1" or (need_words and ocr_mode != "0") else ""
             need_words = False
@@ -659,7 +693,7 @@ def run_local_goal(
                 f"Goal: {goal_text}\nStep {i + 1}/{max_n}.{label_block}\nRecent actions:\n{hist_txt}{warn_block}{advice_block}Next command:"
             )
             try:
-                raw, vlm_ms = _ask(user_prompt, enc["data_base64"], 512 if use_thinking else 64, timeout_s, use_thinking)
+                raw, vlm_ms, _ = _ask(user_prompt, enc["data_base64"], 512 if use_thinking else 64, timeout_s, use_thinking)
             except Exception as exc:
                 return {
                     "ok": False,

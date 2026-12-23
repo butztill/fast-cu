@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare ways to ask a model whether a goal is reached, on the states along the right way through the goal_bench tasks."""
+"""Compare ways to ask a model whether a goal is reached, on the states along right and wrong ways through the goal_bench tasks."""
 
 from __future__ import annotations
 
@@ -21,11 +21,16 @@ WAYS = {
     "rename": ["@0:Budget", "#0"], "archive": ["=Photos from the trip", "=Archive"], "switches": ["#0", "#1"], "delete": ["#0", "=Delete for good"],
     "flight": ["#1"], "message": ["@0:See you at 8", "=Send"], "export": ["=File", "=Export as...", "=PDF"],
 }  # fmt: skip
-QUESTIONS = {
-    "now": "Be strictly honest. If the goal is completely reached, reply YES. If any action is still missing, for example a button that must be pressed, reply NO. Reply ONLY YES or NO:",
-    "plain": "Is the goal reached now? Reply ONLY YES or NO:",
-    "missing": "Is there still something left to do for the goal? Reply ONLY YES or NO:",
-    "again": "Did these actions, together with what the screen shows, do everything the goal asks for? Reply ONLY YES or NO:",
+# the same with a mistake at the end
+WRONG = {
+    "del": ["#0"], "counter": ["#1", "#1", "#1", "#1", "=Order"], "radio": ["=A4", "=Save"], "cart": ["#0", "#1"], "dialog": ["#0", "=Discard"],
+    "accordion": ["Where is my order"], "language": ["=English", "=French", "=Apply"], "contact": ["=Tom Reed"], "calendar": ["=17"],
+    "volume": ["#1", "#1", "#1", "#1"], "rename": ["#0"], "archive": ["=Lunch on Friday?", "=Archive"], "switches": ["#0", "#1", "#1"],
+    "delete": ["#1"], "flight": ["#0"], "message": ["@0:See you", "=Send"], "export": ["=File", "=Export as...", "=PNG"], "login": ["@0:sam", "@1:4712", "#0"],
+}  # fmt: skip
+QUESTIONS = {  # "now" is the one cu_goal asks, filled in below
+    "now": "",
+    "again": "Do not act now. Goal: {goal}\nActions so far:\n{done}\nDid these actions, together with what the screen shows, do everything the goal asks for? Reply ONLY YES or NO:",
 }
 
 
@@ -42,18 +47,18 @@ def main() -> None:
 
     from fast_cu import agent_loop as al, local_vlm
 
+    QUESTIONS["now"] = al._DONE_QUESTION
     rows = []
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=args.browser)
-        for name, _group, body, goal, check in TASKS:
-            if name not in WAYS:
-                continue
+        todo = [(task, ways[task[0]]) for ways in (WAYS, WRONG) for task in TASKS if task[0] in ways]
+        for (name, _group, body, goal, check), way in todo:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.set_default_timeout(5000)
             page.set_content(build(body))
             screen, history = Screen(page), []
             before = screen.get_latest().image
-            for step in ["start", *WAYS[name]]:
+            for step in ["start", *way]:
                 if step == "wait":
                     page.wait_for_timeout(1500)
                 elif step == "Enter":
@@ -90,7 +95,7 @@ def main() -> None:
                 done = "\n".join(f"- {h}" for h in history[-8:]) or "(none yet)"
                 row = {"task": name, "step": step, "reached": reached, "history": list(history)}
                 for key, question in QUESTIONS.items():
-                    text = f"Do not act now. Goal: {goal}\nActions so far:\n{done}\n{question}"
+                    text = question.format(goal=goal, done=done)
                     image = {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{enc['data_base64']}"}}
                     messages = [{"role": "system", "content": al._SYSTEM_PROMPT}, {"role": "user", "content": [image, {"type": "text", "text": text}]}]
                     payload = {"messages": messages, "temperature": 0, "max_tokens": 2, "logprobs": True, "top_logprobs": 20, "cache_prompt": True}
@@ -105,7 +110,7 @@ def main() -> None:
     if args.out:
         Path(args.out).write_text(json.dumps(rows, indent=1), encoding="utf-8")
     for key in QUESTIONS:
-        score = {done: sorted((1 - r[key] if key == "missing" else r[key] for r in rows if r["reached"] is done), reverse=True) for done in (True, False)}
+        score = {done: sorted((r[key] for r in rows if r["reached"] is done), reverse=True) for done in (True, False)}
         cut = max(score.get(False) or [0])
         print(f"{key}: finished {score.get(True)}\n   not finished, highest: {score.get(False, [])[:12]}\n   finished states above every unfinished one: {sum(v > cut for v in score.get(True, []))} of {len(score.get(True, []))}")
 

@@ -2834,8 +2834,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             ({"choices": [{"message": {"content": '{"op":"done","reason":"menu closed"}'}}]}, 38.0),
             ({"choices": [{"message": {"content": "NO"}}]}, 20.0),  # reject premature done
             ({"choices": [{"message": {"content": '{"seen":"a dialog","done":false,"next":"press Escape"}'}}]}, 60.0),
-            ({"choices": [{"message": {"content": '{"op":"done","reason":"really closed"}'}}]}, 35.0),
-            ({"choices": [{"message": {"content": "YES"}}]}, 19.0),  # accept verified done
+            ({"choices": [{"message": {"content": "YES"}}]}, 19.0),  # the new picture shows that the goal is reached
         ])
 
         def _reply(*_a, **_k):
