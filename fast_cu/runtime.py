@@ -522,7 +522,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         app = str(win.get("app_id") or "")
         if not app or not self.atspi.available:
             return []
-        return controls.from_nodes(self.atspi.snapshot(app_filter=app, pid=int(win.get("pid") or 0), max_s=_CONTROLS_MAX_S))
+        return controls.from_nodes(self.atspi.snapshot(app_filter=app, pid=int(win.get("pid") or 0), max_nodes=1500, max_s=_CONTROLS_MAX_S, visible_only=True))
 
     def _cancel_check(self, epoch: Optional[int] = None):
         """Return a fast cancel predicate True on PAUSE or stale/cancelled epoch."""

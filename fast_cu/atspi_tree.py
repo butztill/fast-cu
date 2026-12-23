@@ -303,10 +303,12 @@ class AtSpiCache:
         max_depth: int = 20,
         pid: int = 0,
         max_s: float = 0.0,
+        visible_only: bool = False,
     ) -> list[TreeNode]:
         """Traverse AT-SPI2 tree (scoped to app_filter if given) and update cache.
 
         `pid` also finds a program that calls itself something else than its window does. After `max_s` seconds the rest is left out.
+        `visible_only` reads just what is showing in the active window, so that big programs do not reach `max_nodes`.
         """
         Atspi = self._ensure_atspi()
         if Atspi is None:
@@ -333,6 +335,22 @@ class AtSpiCache:
             if ext.width <= 0 or ext.height <= 0 or toolkit == "gtk3" and (ext.x, ext.y) == (0, 0) and role not in _TOPLEVEL_ROLES:
                 return None
             return self._place(pid, title, (int(ext.x), int(ext.y), int(ext.width), int(ext.height)))
+
+        def _windows_behind(app, count: int) -> set[int]:
+            """The windows of a program that are not the active one; empty if it does not tell. Open menus are no windows."""
+            others, active = set(), False
+            for i in range(count):
+                try:
+                    child = app.get_child_at_index(i)
+                    if (child.get_role_name() or "").strip().lower() not in _TOPLEVEL_ROLES:
+                        continue
+                    if child.get_state_set().contains(Atspi.StateType.ACTIVE):
+                        active = True
+                    else:
+                        others.add(i)
+                except Exception:
+                    continue
+            return others if active else set()
 
         def _visit(obj, path: str, depth: int, pid: int, toolkit: str, title: str = "") -> None:
             if obj is None or len(nodes) >= max_nodes or depth > max_depth or time.monotonic() > until:
@@ -361,6 +379,9 @@ class AtSpiCache:
                         states.append(st_label)
             except Exception:
                 pass
+
+            if visible_only and depth > 0 and states and "showing" not in states:
+                return  # such as closed menus and hidden pages
 
             actions: list[str] = []
             try:
@@ -411,7 +432,10 @@ class AtSpiCache:
                 child_count = obj.get_child_count()
             except Exception:
                 child_count = 0
+            behind = _windows_behind(obj, child_count) if visible_only and depth == 0 else ()
             for i in range(min(child_count, 80)):
+                if i in behind:
+                    continue
                 if len(nodes) >= max_nodes:
                     break
                 try:

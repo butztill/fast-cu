@@ -558,7 +558,7 @@ def run_local_goal(
     done_before: list[tuple[tuple, np.ndarray]] = []  # recent actions that changed the screen, with the picture before
     checked: Optional[tuple[np.ndarray, bool]] = None  # last picture checked against the goal, and the answer
     unnoticed: Optional[tuple[np.ndarray, float]] = None  # the same for _done_unnoticed, with how sure the model is
-    seen_controls: Optional[tuple[np.ndarray, list[controls.Control]]] = None  # last picture and the real controls on it
+    seen_controls: Optional[tuple[np.ndarray, list[controls.Control], bool]] = None  # last picture, its real controls, and whether to ask once more
     pressed_control: Optional[controls.Control] = None  # the control that the last action clicked, until its effect has been looked at
     ocr_mode = os.environ.get("FAST_CU_GOAL_OCR", "").strip()
     need_words = False  # a click_text missed: show the model which words are readable
@@ -590,12 +590,14 @@ def run_local_goal(
     def _controls(picture: np.ndarray) -> list[controls.Control]:
         """The real controls on this picture, read once per picture. [] if the program does not tell them."""
         nonlocal seen_controls
-        if seen_controls is None or _differs(seen_controls[0], picture):
+        # An empty answer is asked for once more: programs may still be preparing the list.
+        if seen_controls is None or not seen_controls[1] and seen_controls[2] or _differs(seen_controls[0], picture):
+            again = seen_controls is None or _differs(seen_controls[0], picture)
             try:
                 found = list(rt.visible_controls())
             except Exception:
                 found = []
-            seen_controls = (picture, found)
+            seen_controls = (picture, found, again)
         return seen_controls[1]
 
     def _what(act: dict[str, Any], label: str = "", beside: str = "") -> str:
@@ -875,6 +877,8 @@ def run_local_goal(
                 }
 
             action = parse_agent_action(raw)
+            if action is None and (bare := re.fullmatch(r"click\s+(.+)", raw.strip(), re.IGNORECASE)) and controls.named(_controls(work), bare.group(1)):
+                action = {"op": "click_text", "text": bare.group(1)}  # a real control, only without quotes
             if action is None:
                 trace.append({"step": i, "vlm_ms": vlm_ms, "raw": raw[:120], "error": "invalid command"})
                 history.append(f"invalid reply: {raw[:60]}")

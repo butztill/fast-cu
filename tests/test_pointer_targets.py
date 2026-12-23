@@ -122,11 +122,11 @@ class _States:
 class _Element:
     """The few AT-SPI calls that snapshot() makes, as an app with one button answers them."""
 
-    def __init__(self, role, name, toolkit=("Qt", "6.8"), box=(72, 32, 100, 30), pid=42, children=(), showing=True):
-        self.role, self.name, self.toolkit, self.box, self.pid, self.children, self.showing = role, name, toolkit, box, pid, children, showing
+    def __init__(self, role, name, toolkit=("Qt", "6.8"), box=(72, 32, 100, 30), pid=42, children=(), showing=True, active=False):
+        self.role, self.name, self.toolkit, self.box, self.pid, self.children, self.showing, self.active = role, name, toolkit, box, pid, children, showing, active
 
     def get_role_name(self): return self.role
-    def get_state_set(self): return SimpleNamespace(contains=lambda state: state == "SHOWING" and self.showing)
+    def get_state_set(self): return SimpleNamespace(contains=lambda state: state == "SHOWING" and self.showing or state == "ACTIVE" and self.active)
     def get_name(self): return self.name
     def get_toolkit_name(self): return self.toolkit[0]
     def get_toolkit_version(self): return self.toolkit[1]
@@ -164,6 +164,22 @@ class TestElementPositions(_PointerTest):
         self.assertEqual(self.bounds(windows=two, title="Letters"), (672, 32, 100, 30))
         self.assertEqual(self.bounds(windows=two, title="Letters  "), (672, 32, 100, 30))
         self.assertIsNone(self.bounds(windows=two, title="Other"))
+
+
+class TestVisibleControls(_PointerTest):
+    def test_only_what_the_active_window_shows_and_nothing_twice(self):
+        def frame(title, *children, **kw):
+            return _Element("frame", title, box=(0, 0, 500, 400), children=children, **kw)
+
+        ok = _Element("push button", "OK")
+        closed_menu = _Element("menu", "File", showing=False, children=[_Element("push button", "Print")])
+        app = _Element("application", "Program", children=[frame("Notes", _Element("push button", "Send")), frame("Error", ok, ok, closed_menu, active=True)])
+        coords = SimpleNamespace(CoordType=SimpleNamespace(WINDOW="window", SCREEN="screen"), StateType=_States(), get_desktop=lambda _i: _Element("desktop", "", children=[app]))
+        windows = [_win("org.kde.program", 1417, 91, 500, 400, 1, pid=42, caption="Error", surface=[1391, 68])]
+        with patch.object(self.rt.atspi, "_ensure_atspi", return_value=coords), patch("fast_cu.deps.window_table_kwin", return_value=(windows, 0.0)), \
+             patch.object(self.rt, "_active_window", return_value={"app_id": "org.kde.program", "pid": 42}):
+            found = self.rt.visible_controls()
+        self.assertEqual([(c.name, c.box) for c in found], [("OK", (1463, 100, 100, 30))])
 
 
 class TestCopiedImage(_PointerTest):

@@ -7,7 +7,7 @@ from typing import Iterable, Optional
 
 _SWITCHES = {"check box", "toggle button", "switch", "check menu item", "radio button", "radio menu item"}
 _FIELDS = {"entry", "text", "password text", "spin button", "combo box"}
-_CLICKABLE = _SWITCHES | _FIELDS | {"push button", "button", "menu item", "menu", "link", "page tab", "list item", "tree item", "slider"}
+_CLICKABLE = _SWITCHES | _FIELDS | {"push button", "button", "push button menu", "menu item", "menu", "link", "page tab", "list item", "tree item", "slider"}
 _NEAR = 16  # small models miss by about this many pixels
 _CLEARER = 8  # the next control must be this much farther away
 _LABEL_REACH = 150  # from the middle of a label to its field
@@ -38,14 +38,14 @@ class Control:
 
 def from_nodes(nodes: Iterable) -> list[Control]:
     """The controls among accessibility elements that are visible and whose place is known."""
-    found = []
+    found: dict[Control, None] = {}  # some programs tell the same control twice
     for n in nodes:
         editable = "editable" in n.states
         if n.bounds is None or "showing" not in n.states or not (n.role in _CLICKABLE or editable) or n.role == "text" and not editable:
             continue
         on = bool({"checked", "pressed"} & set(n.states)) if n.role in _SWITCHES else None
-        found.append(Control(n.role, " ".join(n.name.split())[:60], tuple(n.bounds), on))
-    return found
+        found[Control(n.role, " ".join(n.name.split())[:60], tuple(n.bounds), on)] = None
+    return list(found)
 
 
 def _distance(c: Control, x: int, y: int) -> float:
