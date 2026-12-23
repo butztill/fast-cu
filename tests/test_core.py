@@ -2718,13 +2718,12 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             rt.capture.inject_frame(_files())
 
         click = {"op": "click", "x": 290, "y": 232}
-        with patch("fast_cu.agent_loop._label_at", return_value="Delete"):
+        with patch("fast_cu.agent_loop._label_at", return_value=("Delete", "")):
             res, steps, _, _ = self._run_goal(lambda _image: click, _delete, first=_files(), goal_reached=lambda _image: True)
             self.assertEqual((res["status"], len(steps)), ("done", 1))
             rows[0] = 3
-            actions = iter([click, click, {"op": "stuck"}])
-            _, steps, prompts, _ = self._run_goal(lambda _image: next(actions), _delete, first=_files(), goal_reached=lambda _image: False)
-        self.assertEqual(len(steps), 1)
+            res, steps, prompts, _ = self._run_goal(lambda _image: click, _delete, first=_files(), goal_reached=lambda _image: False)
+        self.assertEqual((res["status"], len(steps)), ("stuck", 1))
         self.assertIn("worked already", prompts[2])
 
     def test_goal_sees_a_small_change(self):

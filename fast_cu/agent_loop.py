@@ -69,7 +69,7 @@ _SYSTEM_PROMPT = (
     'stuck "short reason"\n'
     "Programs can take a second or more to react. If the effect of your last action is not visible yet, "
     "or something is still loading, reply wait to look again instead of repeating the action. "
-    "If what you need is not on the screen, scroll down."
+    "If what you need is not on the screen, scroll down. A search field needs enter after the text."
 )
 
 _INT = r"(-?\d+)(?:\.\d+)?"
@@ -252,59 +252,91 @@ def _ocr_labels_hint(image: np.ndarray, max_labels: int = 20) -> str:
         return ""
 
 
-def _new_text(before: np.ndarray, after: np.ndarray) -> str:
-    """Text that a change brought onto the screen, such as `Cart: Lamp`. "" if there is none or too much changed to read quickly."""
+def _text_change(before: np.ndarray, after: np.ndarray) -> list[str]:
+    """What a change did to the text on the screen, such as `new on the screen: Cart: Lamp`. Empty if too much changed to read quickly."""
     rect = vision.changed_rect(before, after)
     h, w = after.shape[:2]
     if rect is None or before.shape != after.shape or rect.w * rect.h > _MAX_READ_AREA * w * h:
-        return ""
+        return []
     # Whole lines: a counter that goes from 2 to 3 says nothing without the words beside it.
     x0 = max(0, rect.x - _LINE_PAD)
     roi = [x0, rect.y, min(w, rect.x + rect.w + _LINE_PAD) - x0, rect.h]
     try:
-        old, new = (grounding.ocr_read_text(img, roi=roi, min_conf=55.0, timeout_s=1.0)["lines"] for img in (before, after))
+        read = [grounding.ocr_read_text(img, roi=roi, min_conf=55.0, timeout_s=1.0)["lines"] for img in (before, after)]
     except Exception:
-        return ""
-    lines = [" ".join(word for word in line.split() if any(ch.isalnum() for ch in word)) for line in new if line not in old]
-    return " / ".join(line for line in lines if line)[:_MAX_NEW_TEXT]
+        return []
+    old, new = ([" ".join(word for word in line.split() if any(ch.isalnum() for ch in word)) for line in lines] for lines in read)
+    changes = (("new on the screen", new, old), ("gone from the screen", old, new))
+    return [f"{what}: {text[:_MAX_NEW_TEXT]}" for what, here, there in changes if (text := " / ".join(x for x in here if x and x not in there))]
 
 
-def _shows_focus(before: np.ndarray, after: np.ndarray, x: int, y: int) -> bool:
-    """True if a click at x, y only drew a thin frame around that spot or a text cursor: an input field is waiting for text."""
+def _click_effect(before: np.ndarray, after: np.ndarray, x: int, y: int) -> str:
+    """`field` if a click at x, y put the focus into an input field, `missed` if a field only lost it, "" for any other change.
+
+    A field with the focus has a thin frame, a text cursor, or both.
+    """
     if before.shape != after.shape or vision.count_changed_pixels(before, after, 12) > 0.02 * before.shape[0] * before.shape[1]:
-        return False
+        return ""
     changed = cv2.inRange(cv2.absdiff(before, after).max(axis=2), 13, 255)
-    # Part by part, because the field that had the focus before loses its frame at the same time.
+    # Part by part, because one field can lose its frame while another gets one.
     _, _, parts, _ = cv2.connectedComponentsWithStats(changed, connectivity=8)
+    if not 2 <= len(parts) <= 5:
+        return ""
+    effect = "missed"
     for left, top, w, h, _ in parts[1:]:
-        if len(parts) <= 4 and w <= 4 and h >= 8 and abs(top + h / 2 - y) <= _FIELD_REACH:
-            return True  # a text cursor, and not a thin letter of a new text
-        if w >= 60 and left <= x < left + w and top <= y < top + h:
-            inside = changed[top + _FRAME : top + h - _FRAME, left + _FRAME : left + w - _FRAME]
-            return cv2.countNonZero(inside) <= 4 * h if inside.size else False  # nothing in it but a text cursor
-    return False
+        if w <= 4 and h >= 8:  # a text cursor, which also stands inside a frame
+            if abs(top + h / 2 - y) <= _FIELD_REACH:
+                effect = "field"
+            continue
+        inside = changed[top + _FRAME : top + h - _FRAME, left + _FRAME : left + w - _FRAME]
+        if w < 60 or not inside.size or cv2.countNonZero(inside) > 4 * h:
+            return ""
+        if left <= x < left + w and top <= y < top + h:
+            effect = "field"
+    return effect
 
 
-def _label_at(image: np.ndarray, x: int, y: int) -> str:
-    """The words at or right beside a point, to tell the model what it clicked. "" if there are none."""
+def _texts_near(image: np.ndarray, x: int, y: int, reach: int) -> list[tuple[str, int, int]]:
+    """Phrases in the lines around a point, each with its left and right end relative to the point."""
     h, w = image.shape[:2]
-    x0, y0 = max(0, x - 200), max(0, y - 24)
-    crop = image[y0 : min(h, y + 24), x0 : min(w, x + 200)]
+    x0, y0 = max(0, x - 300), max(0, y - reach)
+    crop = image[y0 : min(h, y + reach), x0 : min(w, x + 300)]
     try:
         boxes = grounding._run_tesseract_cached(crop, lang="auto", min_conf=55.0, timeout_s=0.5)
     except Exception:
-        return ""
+        return []
     phrases: list[list[tuple]] = []
     # The model copies what it reads here, so leave out borders and icons that OCR takes for letters.
-    for b in sorted((b for b in boxes if re.search(r"\w\w|\d", b[0]) and abs(b[2] + b[4] / 2 + y0 - y) <= b[4]), key=lambda b: b[1]):
-        if phrases and b[1] - (phrases[-1][-1][1] + phrases[-1][-1][3]) <= b[4]:
-            phrases[-1].append(b)
+    for b in sorted((b for b in boxes if re.search(r"\w\w|\d", b[0])), key=lambda b: b[1]):
+        for words in phrases:
+            _, px, py, pw, ph, _ = words[-1]
+            if abs(py + ph / 2 - b[2] - b[4] / 2) <= 0.6 * max(ph, b[4]) and b[1] - (px + pw) <= max(ph, b[4]):
+                words.append(b)
+                break
         else:
             phrases.append([b])
-    for words in phrases:
-        if words[0][1] + x0 - 24 <= x <= words[-1][1] + words[-1][3] + x0 + 24:
-            return " ".join(b[0].strip(" |[](){}<>_") for b in words)[:40]
-    return ""
+    return [
+        (" ".join(b[0].strip(" |[](){}<>_") for b in words)[:40], words[0][1] + x0 - x, words[-1][1] + words[-1][3] + x0 - x) for words in phrases
+    ]
+
+
+def _way_out(image: np.ndarray, x: int, y: int) -> str:
+    """What to try after a click that did nothing."""
+    texts = [t for t in _texts_near(image, x, y, 60) if not t[1] <= 0 <= t[2]] if os.environ.get("FAST_CU_GOAL_OCR", "").strip() != "0" else []
+    if texts:
+        nearest = min(texts, key=lambda t: max(t[1], -t[2]))[0]
+        hint = f"The nearest other text is {json.dumps(nearest, ensure_ascii=False)}. If you meant that, use click_text. "
+    else:
+        hint = ""
+    return hint + "If a banner or dialog is in front, close it first. If the control is not on the screen, scroll down."
+
+
+def _label_at(image: np.ndarray, x: int, y: int) -> tuple[str, str]:
+    """The words at a point, and those to the left of them, which tell rows with equal buttons apart. "" where there are none."""
+    texts = _texts_near(image, x, y, 24)
+    label = next((text for text, left, right in texts if left - 24 <= 0 <= right + 24), "")
+    beside = max((t for t in texts if t[2] < -24 and t[0] != label), key=lambda t: t[2], default=("", 0, 0))[0]
+    return label, beside if label else ""
 
 
 def _differs(a: np.ndarray, b: np.ndarray) -> bool:
@@ -343,7 +375,7 @@ def run_local_goal(
     require_window: str = "",
     roi: Optional[list[int]] = None,
     max_steps: int = 12,
-    max_side: int = 672,
+    max_side: int = 1288,
     thinking: Optional[bool] = None,
     verify_done: bool = True,
     settle_timeout_ms: int = 250,
@@ -391,6 +423,7 @@ def run_local_goal(
     need_words = False  # a click_text missed: show the model which words are readable
     previous: Optional[np.ndarray] = None  # picture of the last decision
     clicked_at: Optional[tuple[int, int]] = None  # place of the last click, until its effect has been looked at
+    acted_place: Optional[tuple[int, int]] = None  # the same place, for as long as this is the last action
     acted_at: Optional[float] = None
     acted_name = ""
     react_until = 0.0  # until then the last action may still show its effect
@@ -567,14 +600,21 @@ def run_local_goal(
             wh, ww = work.shape[:2]
             enc = local_vlm._encode_aligned_cached(work, eff_roi, max_side=max_side, align=28, quality=75)
 
-            if previous is not None and ocr_mode != "0" and _differs(previous, work) and (text := _new_text(previous, work)):
-                history.append(f"new on the screen: {text}")
-            if clicked_at is not None and previous is not None and _shows_focus(previous, work, *clicked_at):
+            effect = ""
+            if clicked_at is not None and previous is not None:
+                effect = _click_effect(previous, work, *clicked_at)
+            if previous is not None and ocr_mode != "0" and not effect and _differs(previous, work):
+                history.extend(_text_change(previous, work))
+            if effect == "field":
                 history.append(f"{acted_name} put the focus into an input field")
                 advice = "the input field has the focus now, so type the text that belongs into it"
                 unanswered = None
                 last_sig = None
                 repeat_count = 0
+            elif effect == "missed":
+                history.append(f"{acted_name} missed: an input field lost its focus, and nothing else happened")
+                extra_warning = f"{acted_name} hit nothing. {_way_out(previous, *clicked_at)}"
+                done_before = done_before[:-1] if done_before and done_before[-1][0] == previous_sig else done_before
             clicked_at = None
             previous = work
 
@@ -603,10 +643,8 @@ def run_local_goal(
                         "Click into the empty box itself with click X Y, not on its label, then type again."
                     )
                 elif not extra_warning:
-                    extra_warning = (
-                        f"{acted_name} caused NO visible change within {since_s:.1f} s. "
-                        "Do NOT repeat it. If a banner or dialog is in front, close it first. The control may also be beside or below that spot, "
-                        "or further down the page: then scroll down. Otherwise try a key or click_text, or reply stuck."
+                    extra_warning = f"{acted_name} caused NO visible change within {since_s:.1f} s. Do NOT repeat it. " + (
+                        _way_out(work, *acted_place) if acted_place else "Try a click, a key or click_text, or reply stuck."
                     )
 
             if same_in_a_row >= 3 and not extra_warning:
@@ -744,20 +782,28 @@ def run_local_goal(
                 continue
 
             step_dict = _map_action_to_step(action, ox, oy, ww, wh)
-            label = ""
+            label = beside = ""
             if op == "click" and ocr_mode != "0":
-                label = _label_at(work, step_dict["x"] - ox, step_dict["y"] - oy)
+                label, beside = _label_at(work, step_dict["x"] - ox, step_dict["y"] - oy)
             if any(sig == old_sig for old_sig, _before in done_before):
                 # It worked before. Once more may undo it or hit what has moved into its place, such as the next file.
                 if _done_unnoticed(work, enc["data_base64"]):
                     return _finished(i, _UNNOTICED, vlm_ms)
-                if sig not in repeat_held and policy.is_risky(label or str(action.get("text", ""))):
+                if policy.is_risky(label or str(action.get("text", ""))):
+                    if sig in repeat_held:
+                        trace.append({"step": i, "op": "stuck", "reason": "risky repeat", "vlm_ms": vlm_ms})
+                        return {
+                            "ok": False,
+                            "status": "stuck",
+                            "reason": f"{_name(action)} ({label or action.get('text', '')}) worked already and was about to be repeated, which could hit "
+                            "something else. Check the screen: the goal may be reached. If it has to be done several times, start again for the rest.",
+                            "steps_run": i + 1,
+                            "trace": trace,
+                            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                        }
                     repeat_held.add(sig)
                     trace.append({"step": i, "action": action, "held_back": True, "vlm_ms": vlm_ms})
-                    extra_warning = (
-                        f"{_name(action)} worked already. Once more could hit something else. "
-                        "Reply done if the goal is reached, and repeat it only if the goal needs it more than once."
-                    )
+                    extra_warning = f"{_name(action)} worked already. Once more could hit something else. Reply done if the goal is reached."
                     continue
             same_in_a_row = same_in_a_row + 1 if sig == previous_sig else 1
             previous_sig = sig
@@ -775,10 +821,9 @@ def run_local_goal(
             acted_at = time.monotonic()
             react_until = acted_at + (_REACT_S if res.get("ok") else 0.0)  # a refused or failed action has no effect to wait for
             acted_name = _name(action)
-            if op == "click" and res.get("ok"):
-                clicked_at = (step_dict["x"] - ox, step_dict["y"] - oy)
+            acted_place = clicked_at = (step_dict["x"] - ox, step_dict["y"] - oy) if op == "click" and res.get("ok") else None
             if label:
-                acted_name += f" ({label})"
+                acted_name += f" ({label}, beside {beside})" if beside else f" ({label})"
             need_words = op == "click_text" and not res.get("ok")
             # Brief reactive wait for a changed frame before the next VLM call
             changed = _wait_for_change(rt, work, seen_seq, eff_roi, max(0.05, float(settle_timeout_ms) / 1000.0), _stopped)
