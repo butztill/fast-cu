@@ -154,14 +154,7 @@ def handle_jsonrpc(req: dict, runtime: FastCuRuntime) -> Optional[dict]:
             runtime._busy = runtime._call_running = False
             if name not in {"cu_pause"}:
                 runtime.safety.write_status("paused" if runtime.safety.is_paused() else name, busy=False)
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)})}],
-                    "isError": True,
-                },
-            }
+            return _tool_result(req_id, *_with_user(runtime, {"ok": False, "error": str(exc)}, None, False))
 
     if req_id is None:
         return None

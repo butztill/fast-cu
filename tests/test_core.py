@@ -3310,6 +3310,16 @@ class TestUserSteersWhileWorking(unittest.TestCase):
         self.assertIn("user_note", res)
         self.assertEqual([w["name"] for w in res["watchers"]], ["r"])
 
+    def test_a_note_comes_with_a_failed_call_too(self):
+        self._send("cu_status")
+        self._result()
+        self.rt.safety.write_status("cu_status")
+        self.overlay.send_note("hello")
+        self._batch(*[{"op": "sleep_ms", "ms": 1}] * 301)  # more steps than allowed
+        res = self._result()
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["user_note"]["messages"][0]["text"], "hello")
+
     def test_an_unread_note_goes_out_before_any_new_input(self):
         self._send("cu_status")
         self._result()

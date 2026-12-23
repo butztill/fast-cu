@@ -175,7 +175,6 @@ class FastCuLayerOverlay(Gtk.Window):
         self._note_entry.set_name("note-entry")
         self._note_entry.set_width_chars(34)
         self._note_entry.set_placeholder_text("Nachricht an den Agenten")
-        self._note_entry.set_no_show_all(True)  # only visible while writing
         self._note_entry.connect("activate", self._on_note_send)
         self._note_entry.connect("changed", self._on_note_changed)
         self._note_entry.connect("key-press-event", self._on_note_key)
@@ -184,7 +183,7 @@ class FastCuLayerOverlay(Gtk.Window):
         self._note_asked = self._guard.note_requested_at()
         self._note_sent: Path | None = None
         self._note_msg = ("", 0.0)  # what the label says about the last note, and until when
-        pill.pack_start(self._note_entry, False, False, 0)
+        self._note_win = self._build_note_window(visual)
 
         self._note_btn = Gtk.Button(label="Nachricht")
         self._note_btn.set_name("toggle-btn")
@@ -246,28 +245,48 @@ class FastCuLayerOverlay(Gtk.Window):
         self._rules_btn.hide()
         self._rules_ts = time.monotonic()  # give the servers a moment to drop them
 
+    def _build_note_window(self, visual) -> Gtk.Window:
+        """The text field has its own surface: KWin gives it the keyboard when it appears, and the window
+        that was active before gets it back when it goes. The pill itself never takes the focus."""
+        win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        win.set_title("fast-cu")
+        win.set_decorated(False)
+        win.set_resizable(False)
+        win.set_app_paintable(True)
+        if visual is not None:
+            win.set_visual(visual)
+        box = Gtk.Box()
+        box.set_name("pill")
+        box.pack_start(self._note_entry, True, True, 0)
+        win.add(box)
+        box.show_all()
+        if self._use_layer:
+            GtkLayerShell.init_for_window(win)
+            GtkLayerShell.set_namespace(win, "fast-cu-note")
+            GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY)
+            GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+            GtkLayerShell.set_exclusive_zone(win, 0)
+            GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.TOP, True)
+            GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.LEFT, True)
+        return win
+
     def _open_note(self) -> None:
         """Show the text field. The agent holds still while it is open, or its keys would end up in it."""
         self._guard.hold()
         self._note_open = True
         self._note_last_key = time.monotonic()
         self._note_msg = ("", 0.0)
-        self.set_accept_focus(True)
-        if self._use_layer:
-            # exclusive: also gets the keyboard when opened by shortcut, without a click
-            GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.EXCLUSIVE)
         self._note_btn.set_label("Abbrechen")
-        self._note_entry.show()
+        if self._use_layer:
+            GtkLayerShell.set_margin(self._note_win, GtkLayerShell.Edge.LEFT, self._margin_left)
+            GtkLayerShell.set_margin(self._note_win, GtkLayerShell.Edge.TOP, self._margin_top + self.get_allocated_height() + 4)
+        self._note_win.present()
         self._note_entry.grab_focus()
 
     def _close_note(self) -> None:
         self._note_open = False
-        self._note_entry.hide()
+        self._note_win.hide()
         self._note_btn.set_label("Nachricht")
-        if self._use_layer:
-            GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
-        self.set_accept_focus(False)
-        self.resize(1, 1)  # shrink back around the pill
         self._guard.hold(False)
 
     def _on_note_send(self, _entry) -> None:
