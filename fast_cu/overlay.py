@@ -11,6 +11,7 @@ Fixes all three Wayland/KWin normal-window limitations:
 
 from __future__ import annotations
 
+import fcntl
 import json
 import time
 from pathlib import Path
@@ -24,10 +25,12 @@ from gi.repository import Gdk, GLib, Gtk, GtkLayerShell
 
 from .capture import CACHE_DIR
 from .safety import SafetyGuard
+from .voice import VoiceInput, installed as voice_installed
 
 POS_FILE = CACHE_DIR / "overlay_pos.json"
 NOTE_IDLE_S = 20.0  # an untouched empty note field closes by itself after this long, or it would hold the agent forever
 NOTE_IDLE_TEXT_S = 60.0  # with text in it; the text is kept
+VOICE_READ_S = 0.6  # recognised text cannot be sent sooner, so a second press cannot send what nobody has seen
 
 CSS = b"""
 window {
@@ -68,6 +71,10 @@ window {
     border-radius: 11px;
     padding: 2px 10px;
     font-size: 12px;
+}
+#note-entry.recording {
+    background: #ffd9d9;
+    color: #8a0000;
 }
 #close-btn {
     background: transparent;
@@ -192,6 +199,16 @@ class FastCuLayerOverlay(Gtk.Window):
         self._note_btn.connect("clicked", lambda _w: self._cancel_note() if self._note_open else self._open_note())
         pill.pack_start(self._note_btn, False, False, 0)
 
+        self._voice = VoiceInput()
+        self._voice_asked = self._guard.voice_requested_at()
+        self._voice_text_at = 0.0  # when recognised text came into the field; 0: the field holds none
+        self._voice_btn = Gtk.Button(label="Sprechen")
+        self._voice_btn.set_name("toggle-btn")
+        self._voice_btn.set_can_focus(False)
+        self._voice_btn.set_no_show_all(True)  # only visible when speech input is installed
+        self._voice_btn.connect("clicked", lambda _w: self._on_voice(time.time(), shortcut=False))
+        pill.pack_start(self._voice_btn, False, False, 0)
+
         close_btn = Gtk.Button(label="×")
         close_btn.set_name("close-btn")
         close_btn.set_can_focus(False)
@@ -286,23 +303,33 @@ class FastCuLayerOverlay(Gtk.Window):
 
     def _close_note(self) -> None:
         self._note_open = False
+        self._voice.cancel()
+        self._show_voice_state()
         self._note_win.hide()
         self._note_btn.set_label("Nachricht")
         self._guard.hold(False)
 
     def _cancel_note(self) -> None:
-        self._note_entry.set_text("")
+        self._clear_note()
         self._close_note()
 
+    def _clear_note(self) -> None:
+        self._note_entry.set_text("")
+        self._voice_text_at = 0.0
+
     def _on_note_send(self, _entry) -> None:
+        if self._voice.state != "idle":
+            return self._voice.finish()
+        if time.monotonic() - self._voice_text_at < VOICE_READ_S:
+            return
         if not self._note_entry.get_text().strip():
             return self._close_note()
-        sent = self._guard.send_note(self._note_entry.get_text())
+        sent = self._guard.send_note(self._note_entry.get_text(), spoken=self._voice_text_at > 0)
         if sent is None:  # keep the text, it can be sent once an agent is there
             self._note_msg = ("kein Agent verbunden", time.monotonic() + 4.0)
             return
         self._note_sent = sent
-        self._note_entry.set_text("")
+        self._clear_note()
         self._close_note()
 
     def _on_note_changed(self, _entry) -> None:
@@ -313,6 +340,55 @@ class FastCuLayerOverlay(Gtk.Window):
             self._cancel_note()
             return True
         return False
+
+    def _on_voice(self, at: float, shortcut: bool) -> None:
+        """The button or the shortcut: speak, then done speaking, then send."""
+        if self._voice.state != "idle":
+            self._voice.finish()
+        elif self._note_open and self._voice_text_at:
+            self._on_note_send(self._note_entry)
+        elif not voice_installed():
+            self._note_msg = ("Sprache ist nicht installiert", time.monotonic() + 4.0)
+        elif self._guard.maybe_agent(at, shortcut):  # the agent must not switch on the microphone
+            self._guard.hold()  # it stands still for a moment, so the next press is certainly the user's
+            self._note_msg = ("Agent war am Zug, bitte nochmal", time.monotonic() + 3.0)
+        elif not self._voice.start():
+            self._note_msg = ("Mikrofon nicht verfügbar", time.monotonic() + 4.0)
+        else:
+            if not self._note_open:
+                self._open_note()
+            self._show_voice_state()
+
+    def stop_voice(self) -> None:
+        self._voice.close()
+
+    def _show_voice_state(self) -> None:
+        state = self._voice.state
+        self._note_entry.set_editable(state == "idle")
+        ctx = self._note_entry.get_style_context()
+        (ctx.add_class if state == "recording" else ctx.remove_class)("recording")
+
+    def _refresh_voice(self) -> None:
+        asked = self._guard.voice_requested_at()
+        if asked > self._voice_asked:
+            self._voice_asked = asked
+            self._on_voice(asked, shortcut=True)
+        if (result := self._voice.poll()) is not None:
+            kind, text = result
+            if kind == "text":
+                before = self._note_entry.get_text().rstrip()
+                self._note_entry.set_text(f"{before} {text}".lstrip())
+                self._note_entry.set_position(-1)
+                self._voice_text_at = time.monotonic()
+                self._note_msg = ("prüfen, Enter sendet", time.monotonic() + 4.0)
+            else:
+                self._note_msg = (text, time.monotonic() + 4.0)
+        if self._voice.state != "idle":
+            self._note_last_key = time.monotonic()
+        self._show_voice_state()
+        self._voice_btn.set_visible(voice_installed())
+        self._voice_btn.set_label(
+            "Fertig" if self._voice.state != "idle" else "Senden" if self._note_open and self._voice_text_at else "Sprechen")
 
     def _refresh_note(self) -> None:
         asked = self._guard.note_requested_at()
@@ -367,6 +443,7 @@ class FastCuLayerOverlay(Gtk.Window):
 
     def _refresh(self) -> bool:
         self._refresh_rules()
+        self._refresh_voice()
         self._refresh_note()
         st = self._guard.read_status()
         paused = bool(st.get("paused"))
@@ -395,7 +472,14 @@ class FastCuLayerOverlay(Gtk.Window):
             ctx.add_class("idle")
             self._label.set_text("fast-cu · bereit")
             self._toggle_btn.set_label("Pause")
-        if time.monotonic() < self._note_msg[1]:
+        if self._voice.state == "recording":
+            for cls in ("idle", "busy"):
+                ctx.remove_class(cls)
+            ctx.add_class("paused")
+            self._label.set_text(f"MIKROFON AN · {self._voice.seconds()} s")
+        elif self._voice.state == "recognizing":
+            self._label.set_text("fast-cu · erkenne Sprache …")
+        elif time.monotonic() < self._note_msg[1]:
             self._label.set_text(f"fast-cu · {self._note_msg[0]}")
         elif self._note_sent is not None:
             self._label.set_text(f"{self._label.get_text()} · Nachricht noch ungelesen")
@@ -531,12 +615,17 @@ class FastCuGhostCursor(Gtk.Window):
 def main() -> None:
     import os
 
+    # Every server starts an overlay. Only one may answer the shortcuts, or two would record; the others wait their turn.
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    only_one = open(CACHE_DIR / "overlay.lock", "w")
+    fcntl.flock(only_one, fcntl.LOCK_EX)
     win = FastCuLayerOverlay()
     win.show_all()
     if os.environ.get("FAST_CU_GHOST_CURSOR", "").strip() in ("1", "true", "yes"):
         ghost = FastCuGhostCursor()
         ghost.show_all()
     Gtk.main()
+    win.stop_voice()
 
 
 if __name__ == "__main__":

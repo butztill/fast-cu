@@ -28,6 +28,10 @@ def checks() -> list[tuple[bool, bool, str, str]]:
     shim = Path(__file__).with_name("libfast_cu_eis.so")
     out.append((shim.exists(), False, "EIS shim", "optional, see README 'Build the Wayland EIS Shim'"))
 
+    from . import voice
+
+    out.append((voice.installed(), False, "speech input", "optional: python3 -m fast_cu.voice install (700 MB)"))
+
     from .policy import Policy
 
     policy = Policy.load()

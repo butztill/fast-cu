@@ -3,6 +3,7 @@
 # Bind this script to a KDE Global Shortcut (e.g. Pause or Ctrl+Alt+P)
 # to immediately stop/resume fast-cu automation at any time.
 # `fast-cu-toggle stop-rules` ends all running cu_watch rules instead.
+# `fast-cu-toggle voice` starts speaking to the agent; again: done speaking; again: send (needs `python3 -m fast_cu.voice install`).
 # `fast-cu-toggle note` opens the text field for a message to the agent (bind it to a shortcut too).
 
 set -euo pipefail
@@ -17,6 +18,11 @@ fi
 
 if [[ "${1:-}" == "note" ]]; then
   touch "$HOME/.cache/fast-cu/STATUS-note-open"
+  exit 0
+fi
+
+if [[ "${1:-}" == "voice" ]]; then
+  touch "$HOME/.cache/fast-cu/STATUS-voice"
   exit 0
 fi
 

@@ -20,6 +20,7 @@ PAUSE_FILE = CACHE_DIR / "PAUSE"
 STATUS_FILE = CACHE_DIR / "STATUS.json"
 QUIET_S = 3.0  # the user counts as active until mouse and keyboard were quiet this long
 _MAX_NOTE_CHARS = 2000
+AGENT_INPUT_S = 1.0  # a shortcut or a click on the bar this soon after input from the agent may be the agent's
 DEFAULT_TAKEOVER_COUNTS = int(os.environ.get("FAST_CU_TAKEOVER_COUNTS", "220"))
 
 
@@ -155,6 +156,27 @@ class SafetyGuard:
             return "the user is writing you a note"
         return "the user is using the mouse or keyboard" if self.user_active() else ""
 
+    # Speech (voice.py): only the user may switch on the microphone, so servers leave a mark whenever they send input.
+
+    def mark_agent_input(self, key: bool) -> None:
+        self._touch("agent-key" if key else "agent-pointer")
+
+    def maybe_agent(self, at: float, shortcut: bool) -> bool:
+        """Could the shortcut or the click on the bar at this time have come from the agent?"""
+        if self.user_active():  # then the agent stands still
+            return False
+        try:
+            sent = self._side_file("agent-key" if shortcut else "agent-pointer").stat().st_mtime
+        except OSError:
+            return False
+        return abs(at - sent) < AGENT_INPUT_S
+
+    def voice_requested_at(self) -> float:
+        try:
+            return self._side_file("voice").stat().st_mtime
+        except OSError:
+            return 0.0
+
     # Notes from the user to the agent, one file each, removed when the agent gets them.
 
     def request_note(self) -> None:
@@ -166,7 +188,7 @@ class SafetyGuard:
         except OSError:
             return 0.0
 
-    def send_note(self, text: str, pid: Optional[int] = None) -> Optional[Path]:
+    def send_note(self, text: str, pid: Optional[int] = None, spoken: bool = False) -> Optional[Path]:
         """Leave a note for the agent that used fast-cu last; None if no agent is running."""
         text = text.strip()[:_MAX_NOTE_CHARS]
         pid = pid or self.read_status().get("pid")
@@ -177,7 +199,7 @@ class SafetyGuard:
             f = self._side_file(f"note-{int(pid)}-{time.time_ns()}.json")
             tmp = f.with_suffix(".tmp")
             with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as out:
-                json.dump({"text": text, "ts": time.time()}, out, ensure_ascii=False)
+                json.dump({"text": text, "ts": time.time(), "spoken": spoken}, out, ensure_ascii=False)
             tmp.replace(f)
         except (OSError, ValueError):
             return None
@@ -195,6 +217,8 @@ class SafetyGuard:
             try:
                 note = json.loads(f.read_text(encoding="utf-8"))
                 notes.append({"text": str(note["text"]), "ago_s": round(max(0.0, time.time() - float(note["ts"])), 1)})
+                if note.get("spoken"):
+                    notes[-1]["spoken"] = "from speech recognition: a word may be misheard, ask if it makes no sense"
             except (OSError, ValueError, KeyError, TypeError):
                 pass
             f.unlink(missing_ok=True)

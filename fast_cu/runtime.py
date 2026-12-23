@@ -146,8 +146,13 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
             aw = aw["window"]
         return str(aw.get("app_id") or "")
 
-    def _gate(self, kind: str, x: Optional[int] = None, y: Optional[int] = None, combo: str = "", button: str = "left", label: str = "") -> None:
-        """Every input passes here; raises Denied. Settings come from the user's policy file, never from tool arguments."""
+    def _gate(self, kind: str, **target: Any) -> None:
+        """Every input passes here; raises Denied."""
+        self._check_input(kind, **target)
+        self.safety.mark_agent_input(key=kind == "key" or bool(self.uinput._held_ui_keys))
+
+    def _check_input(self, kind: str, x: Optional[int] = None, y: Optional[int] = None, combo: str = "", button: str = "left", label: str = "") -> None:
+        """Raises Denied. Settings come from the user's policy file, never from tool arguments."""
         app = self._active_app_id()
         if why := self.policy.blocked(app):
             raise Denied(why)
