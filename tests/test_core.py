@@ -1339,7 +1339,7 @@ class TestServerJsonRpc(unittest.TestCase):
         rt.capture.inject_frame(img)
 
         def _push():
-            time.sleep(0.02)
+            time.sleep(0.1)  # the step must have taken its baseline by then
             c = img.copy()
             c[20:60, 20:100] = 255
             rt.capture.inject_frame(c)
