@@ -63,10 +63,11 @@ def _run_tesseract_cached(
     timeout_s: float = 3.0,
     roi_key: Optional[tuple[int, int]] = None,
     exact_lang: bool = False,
+    incremental: bool = True,
 ) -> list[tuple[str, int, int, int, int, float]]:
     """Words with at least `min_conf`. Callers want different limits, so the picture is read once with a low one."""
     floor = min(float(min_conf), _CONF_FLOOR)
-    boxes = _ocr_words(work_img, lang, floor, timeout_s=timeout_s, roi_key=roi_key, exact_lang=exact_lang)
+    boxes = _ocr_words(work_img, lang, floor, timeout_s=timeout_s, roi_key=roi_key, exact_lang=exact_lang, incremental=incremental)
     return [b for b in boxes if b[5] >= min_conf]
 
 
@@ -77,6 +78,7 @@ def _ocr_words(
     timeout_s: float = 3.0,
     roi_key: Optional[tuple[int, int]] = None,
     exact_lang: bool = False,
+    incremental: bool = True,  # False for unrelated pictures of one size: do not take over what the last one said
 ) -> list[tuple[str, int, int, int, int, float]]:
     """Run dark-UI-aware Tesseract (--oem 1, --psm 11, PGM stdin) with an LRU frame-hash cache."""
     use_lang = lang if (exact_lang and lang) else (detect_default_lang() if not lang or lang == "auto" else lang)
@@ -98,7 +100,7 @@ def _ocr_words(
         eng = get_tess_engine(use_lang)
         if eng is not None:
             incr_key = (work_img.shape, roi_key, use_lang, round(min_conf, 1))
-            prev_entry = _INCR_STATE.get(incr_key)
+            prev_entry = _INCR_STATE.get(incr_key) if incremental else None
             used_incremental = False
             if prev_entry is not None:
                 prev_img, prev_boxes = prev_entry
@@ -128,8 +130,9 @@ def _ocr_words(
             if not used_incremental:
                 proc_img, scale, _is_dark = preprocess_for_ocr(work_img)
                 boxes = eng.recognize_gray(proc_img, min_conf=min_conf, coord_scale=scale)
-            _INCR_STATE[incr_key] = (work_img.copy(), list(boxes))
-            _INCR_STATE.move_to_end(incr_key)
+            if incremental:
+                _INCR_STATE[incr_key] = (work_img.copy(), list(boxes))
+                _INCR_STATE.move_to_end(incr_key)
             while len(_INCR_STATE) > _INCR_STATE_MAX:
                 _INCR_STATE.popitem(last=False)
             _OCR_CACHE[cache_key] = boxes
@@ -662,6 +665,33 @@ def ocr_read_text(
     boxes = _run_tesseract_cached(work_img, lang=lang, min_conf=min_conf, timeout_s=timeout_s, roi_key=roi_k)
     lines = extract_text_lines(boxes, min_conf=min_conf, y_tol=y_tol)
     return {"ok": True, "text": "\n".join(lines), "lines": lines, "count": len(boxes)}
+
+
+def read_label(gray: np.ndarray, spot: tuple[int, int]) -> tuple[str, tuple[int, int], str]:
+    """The text on the button or line at `spot`: (the words that belong together there, from which column to which, all words).
+
+    Tesseract takes the frame of a button for part of the letters and reads nothing, so this reads a narrow, enlarged
+    strip that leaves the frame out."""
+    x, y = spot
+    top, left, zoom = max(0, y - 12), max(0, x - 70), 3
+    strip = gray[top:y + 12, left:x + 70]
+    if min(strip.shape) < 8:
+        return "", (0, 0), ""
+    big = cv2.cvtColor(cv2.resize(strip, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_CUBIC), cv2.COLOR_GRAY2RGB)
+    words = sorted((b for b in _run_tesseract_cached(big, lang="auto", min_conf=45.0, incremental=False) if any(ch.isalnum() for ch in b[0])), key=lambda b: b[1])
+    groups: list[list[tuple]] = []
+    for word in words:
+        gap = word[1] - (groups[-1][-1][1] + groups[-1][-1][3]) if groups else 0
+        if groups and gap < 0.9 * max(word[4], groups[-1][-1][4]):
+            groups[-1].append(word)
+        else:
+            groups.append([word])
+    at = (x - left) * zoom
+    here = next((g for g in groups if g[0][1] - 6 * zoom <= at <= g[-1][1] + g[-1][3] + 6 * zoom), None)
+    everything = " ".join(w[0] for w in words)
+    if here is None:
+        return "", (0, 0), everything
+    return " ".join(w[0] for w in here), (left + here[0][1] // zoom, left + (here[-1][1] + here[-1][3]) // zoom + 1), everything
 
 
 def read_phrases(image: np.ndarray) -> list[str]:

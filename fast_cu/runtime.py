@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from . import __version__, deps, grounding, kwin_bridge
+from . import __version__, deps, grounding, kwin_bridge, look
 from .atspi_tree import AtSpiCache
 from .batch_helpers import window_hit
 from .capture import PipeWireFrameCache
@@ -22,9 +22,11 @@ from .fast_start import EpochController, PrefetchManager
 from .icons import IconStore
 from .input_ctrl import UInputController
 from .policy import MODIFIERS, Denied, Policy, is_browser, is_enter, key_names
+from .recorder import Recorder
 from .runtime_batch import BatchMixin
 from .runtime_click import ClickMixin
 from .runtime_observe import ObserveMixin
+from .runtime_replay import ReplayMixin
 from .runtime_steps import StepMixin
 from .runtime_text import TextMixin
 from .runtime_tools import ToolMixin
@@ -38,11 +40,11 @@ _SEARCH_LABEL = r"\W*(?:\w\s)?(?:search|such(?:e|en|begriff)|durchsuchen)\b"
 _FOCUS_SEARCH = [key_names(c) for c in ("ctrl+l", "alt+d", "ctrl+t", "ctrl+k", "ctrl+f")]
 _EDIT_KEYS = [key_names(c) for c in ("ctrl+a", "ctrl+v", "backspace", "delete", "home", "end")]
 _SEARCH_FIELD_TTL_S = 30.0
-_READ_W, _READ_H = 180, 36  # around the pointer, to recognise the button under it
+_READ_W, _READ_H = look.SIZE  # around the pointer, to recognise the button under it
 _USER_WAIT_S = 20.0  # then the call returns, because MCP clients give up on calls that take too long
 
 
-class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, BatchMixin):
+class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, BatchMixin, ReplayMixin):
     """Shared runtime state across MCP tool calls."""
 
     def __init__(self) -> None:
@@ -64,6 +66,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         self.call_lock = threading.Lock()  # one source of input at a time: a tool call or a watcher
         self.watchers = Watchers(self, lambda: deps.active_window_kwin())
         self.skills = SkillStore()
+        self.recorder = Recorder(self)
         self.icons = IconStore()
         self.ui_map = UiMapStore()
         self.safety = SafetyGuard()
@@ -192,13 +195,25 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         cached = self.capture.get_latest()
         if cached is None or not (0 <= x < cached.image.shape[1] and 0 <= y < cached.image.shape[0]):
             return ""
-        return str(grounding.ocr_read_text(cached.image, roi=[x - _READ_W // 2, y - _READ_H // 2, _READ_W, _READ_H]).get("text", ""))
+        text = str(grounding.ocr_read_text(cached.image, roi=[x - _READ_W // 2, y - _READ_H // 2, _READ_W, _READ_H]).get("text", ""))
+        return text if text.strip() else grounding.read_label(*look.cut(cached.image, x, y))[2]
+
+    def pointer_near(self, x: int, y: int) -> Optional[tuple[int, int]]:
+        """The pointer's tip, counted from (x, y), if it is in the picture that `look.cut` takes there."""
+        spot = self.uinput.cursor()
+        if spot is None:
+            return None
+        px, py = self.uinput.to_capture(*spot)
+        dx, dy = int(px) - x, int(py) - y
+        w, h = look.SIZE
+        return (dx, dy) if -w // 2 - look.POINTER < dx < w // 2 + 6 and -h // 2 - look.POINTER < dy < h // 2 + 6 else None
 
     def _gate(self, kind: str, *args: Any, **target: Any) -> None:
         """Every input passes here; raises Denied."""
         self._check_input(kind, *args, **target)
         if kind == "key" or self.uinput._held_ui_keys:
             self.safety.mark_agent_key()
+        self.recorder.on_input(kind, *args, **target)
 
     def _check_input(self, kind: str, x: Optional[int] = None, y: Optional[int] = None, dx: int = 0, dy: int = 0, combo: str = "",
                      button: str = "left", label: str = "", node: Any = None, nested: bool = False) -> None:

@@ -280,34 +280,38 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "cu_skill_save",
-        "description": "Save a parameterized semantic skill (list of steps with {param} placeholders) for fast local replay with live LLM fallback on UI drift.",
+        "description": "Save the task you just finished under a name, so that cu_skill_run can repeat it without you. Leave out steps: fast-cu remembers what it did (in memory only) and returns the saved steps for you to check. Typed text that never showed on the screen (passwords) is not stored, it becomes a param. Or pass your own steps with {param} placeholders.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "name": {"type": "string"},
                 "description": {"type": "string", "default": ""},
-                "steps": {"type": "array", "items": {"type": "object"}},
+                "params": {"type": "object", "description": "What differs next time, as {name: value as used now}, e.g. {\"city\": \"Berlin\"}."},
+                "check": {"type": "object", "description": "How the finished task looks: text, gone, window, color or vlm as in `expect`. Must hold now; tested after every run."},
+                "drop": {"type": "array", "items": {"type": "integer"}, "description": "Numbers of recorded steps to leave out; also works on the skill just saved."},
+                "steps": {"type": "array", "items": {"type": "object"}, "description": "Only for a skill you write yourself."},
                 "triggers": {"type": "array", "items": {"type": "string"}, "description": "Optional lowercase trigger phrases for Stage-0 hot-path matching in cu_start."},
                 "keep": {"type": "boolean", "default": False, "description": "Pin the skill; otherwise it is deleted after 30 days without use (FAST_CU_SKILL_TTL_DAYS)."},
             },
-            "required": ["name", "steps"],
+            "required": ["name"],
         },
     },
     {
         "name": "cu_skill_run",
-        "description": "Run a saved semantic skill locally in milliseconds with 0 LLM tokens; returns structured failure context if UI changed.",
+        "description": "Repeat a saved task locally, without model calls. A recorded one looks for each place on the screen first and stops with the reason if something is different; repair that step, then go on with from_step. It needs no require_window: each step is tied to its window.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "name": {"type": "string"},
                 "params": {"type": "object"},
+                "from_step": {"type": "integer", "default": 0, "description": "Recorded skills only."},
             },
             "required": ["name"],
         },
     },
     {
         "name": "cu_skill_list",
-        "description": "List saved self-healing semantic skills (also removes skills unused for 30 days unless pinned).",
+        "description": "List saved skills with their params (also removes skills unused for 30 days unless pinned).",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {

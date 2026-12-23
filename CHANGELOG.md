@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Save a finished task and repeat it**: `cu_skill_save` with only a name keeps what was just done, and `cu_skill_run` repeats it without the model. Before each click it compares the place on the screen with the recorded picture: it waits for slow programs, finds buttons and windows that moved, and stops if a button says something else. A step that no longer fits is reported with its number; after repairing it, continue with `from_step` and save again under the same name. `params` names what differs next time, `check` how the finished task looks, `drop` leaves out steps. Works with any MCP client.
+  - **Passwords are not stored.** Typed text goes into the file only if it could be read on the screen afterwards; anything else becomes a parameter. Until you save, the recording exists in memory only.
+  - **Your limits apply to every replay**: app permissions, questions before risky actions, pause and cancel work as for any other action, and an earlier "yes" is not remembered.
+- **Questions before risky clicks also on framed buttons**: for a click by position, text inside a button's frame was often not recognised, so a click on "Delete" could pass without a question.
 - **Reading text no longer stalls while the computer is busy**: Tesseract split its work over 4 threads that blocked each other when all cores were in use, so one read could take minutes instead of under a second. It now uses one thread: as fast on an idle machine, with about a third of the CPU time.
 - **`cu_goal` waits for slow programs**: it gave a program 250 ms to react, told the model not to repeat the action, and gave up after three tries, before many programs open a window. The model can now answer `wait` (ends at the first change on the screen, after 2 seconds at most) and is told how long ago its last action was. Repeating an action that shows no effect yet is held back for up to 1.5 seconds, because a second press often undoes the first. If nothing happens at all, `cu_goal` still stops as `stuck`, now after about 5 seconds instead of 1, plus the model's own time.
 

@@ -241,6 +241,7 @@ class BatchMixin:
         my_epoch = self.epoch.ensure_epoch(args.get("epoch")) if args.get("epoch") is not None else self.epoch.advance(f"cu_start: {input_text[:40]}")
         if self.epoch.is_stale(my_epoch):
             return self.epoch.abort_dict(my_epoch, kind="batch", detail="cu_start"), None
+        self.recorder.clear()  # a new request is a new task
         app_id, win_rect = self._active_app_and_rect({})
         pf_frame_sig = compute_frame_sig(self.capture.get_latest(), win_rect)
         pf = self.prefetch.peek(
@@ -264,7 +265,15 @@ class BatchMixin:
         if matched_skill is not None:
             skill_steps = matched_skill.get("steps") or []
             optimistic = bool(args.get("optimistic", True))
-            if optimistic:
+            if matched_skill.get("recorded") and (not optimistic or check_batch_optimistic(skill_steps)[0]):
+                self.epoch.record_stage0("skill")
+                sres, _ = self.handle_tool("cu_skill_run", {
+                    "name": matched_skill["name"], "epoch": my_epoch,
+                    **{k: args[k] for k in ("require_window", "unguarded_reason") if k in args},
+                })
+                out_s["stage0"] = {"kind": "skill", "skill": matched_skill["name"], "result": sres}
+                out_s["ok"] = bool(sres.get("ok"))
+            elif optimistic:
                 opt_ok, bad_idx, opt_why = check_batch_optimistic(skill_steps)
                 if not opt_ok:
                     self.epoch.record_optimistic(False)
