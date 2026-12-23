@@ -15,7 +15,7 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-from . import local_vlm, vision
+from . import grounding, local_vlm, vision
 
 _JSON_OBJ_RE = re.compile(r"\{[^{}]*\}")
 
@@ -39,6 +39,9 @@ _WAIT_MIN_S = 0.3  # a spinner or blinking cursor must not use up all steps with
 _MAX_IDLE_WAITS = 3
 _CHANGED_PIXELS = 40  # a ticked box is about 100 pixels, a blinking text cursor up to 40
 _MAX_REVIEWS = 3  # looks back when the model is stuck or goes in circles; a rejected "done" has its own limit
+_MAX_READ_AREA = 0.4  # part of the picture that is read after a change; a whole new page takes too long and is seen anyway
+_LINE_PAD = 250
+_MAX_NEW_TEXT = 160
 _CIRCLE_STEPS = 8  # how far back the same action on the same picture counts as going in circles
 
 _SYSTEM_PROMPT = (
@@ -71,7 +74,7 @@ _QUOTED = r'"((?:[^"\\]|\\.)*)"'
 _COMMANDS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = tuple(
     (re.compile(pattern, re.IGNORECASE), keys)
     for pattern, keys in (
-        (rf"(click)\s+\(?{_INT}{_SEP}{_INT}\)?(?:\s+(left|right|middle))?", ("op", "x", "y", "button")),
+        (rf"(click)\s+\(?{_INT}{_SEP}{_INT}\)?(?:\s+(left|right|middle))?(?:\s+\(.*\))?", ("op", "x", "y", "button")),
         (rf"(click_text|type)\s+{_QUOTED}(?:\s+(enter))?", ("op", "text", "submit")),
         (r"(key)\s+\"?([^\s\"]+)\"?", ("op", "combo")),
         (rf"(key_hold)\s+\"?([^\s\"]+)\"?(?:\s+{_INT})?", ("op", "combo", "hold_ms")),
@@ -225,9 +228,7 @@ def _map_action_to_step(
 def _ocr_labels_hint(image: np.ndarray, max_labels: int = 20) -> str:
     """Best-effort compact list of visible UI labels via local OCR so the VLM avoids guessing pixels."""
     try:
-        from .grounding import _run_tesseract_cached
-
-        boxes = _run_tesseract_cached(image, lang="auto", min_conf=55.0, timeout_s=1.0)
+        boxes = grounding._run_tesseract_cached(image, lang="auto", min_conf=55.0, timeout_s=1.0)
         seen: list[str] = []
         used: set[str] = set()
         for text, _x, _y, _w, _h, _c in boxes:
@@ -244,6 +245,43 @@ def _ocr_labels_hint(image: np.ndarray, max_labels: int = 20) -> str:
         return ", ".join(seen)
     except Exception:
         return ""
+
+
+def _new_text(before: np.ndarray, after: np.ndarray) -> str:
+    """Text that a change brought onto the screen, such as `Cart: Lamp`. "" if there is none or too much changed to read quickly."""
+    rect = vision.changed_rect(before, after)
+    h, w = after.shape[:2]
+    if rect is None or before.shape != after.shape or rect.w * rect.h > _MAX_READ_AREA * w * h:
+        return ""
+    # Whole lines: a counter that goes from 2 to 3 says nothing without the words beside it.
+    x0 = max(0, rect.x - _LINE_PAD)
+    roi = [x0, rect.y, min(w, rect.x + rect.w + _LINE_PAD) - x0, rect.h]
+    try:
+        old, new = (grounding.ocr_read_text(img, roi=roi, min_conf=55.0, timeout_s=1.0)["lines"] for img in (before, after))
+    except Exception:
+        return ""
+    return " / ".join(line for line in new if line not in old and any(ch.isalnum() for ch in line))[:_MAX_NEW_TEXT]
+
+
+def _label_at(image: np.ndarray, x: int, y: int) -> str:
+    """The words at or right beside a point, to tell the model what it clicked. "" if there are none."""
+    h, w = image.shape[:2]
+    x0, y0 = max(0, x - 200), max(0, y - 24)
+    crop = image[y0 : min(h, y + 24), x0 : min(w, x + 200)]
+    try:
+        boxes = grounding._run_tesseract_cached(crop, lang="auto", min_conf=55.0, timeout_s=0.5)
+    except Exception:
+        return ""
+    phrases: list[list[tuple]] = []
+    for b in sorted((b for b in boxes if b[0].strip() and abs(b[2] + b[4] / 2 + y0 - y) <= b[4]), key=lambda b: b[1]):
+        if phrases and b[1] - (phrases[-1][-1][1] + phrases[-1][-1][3]) <= b[4]:
+            phrases[-1].append(b)
+        else:
+            phrases.append([b])
+    for words in phrases:
+        if words[0][1] + x0 - 24 <= x <= words[-1][1] + words[-1][3] + x0 + 24:
+            return " ".join(b[0].strip() for b in words)[:40]
+    return ""
 
 
 def _differs(a: np.ndarray, b: np.ndarray) -> bool:
@@ -315,6 +353,8 @@ def run_local_goal(
     rt._batch_require_window = require_window
     last_sig: Optional[tuple] = None
     repeat_count = 0
+    previous_sig: Optional[tuple] = None
+    same_in_a_row = 0  # also counts actions that had an effect
     done_rejects = 0
     idle_waits = 0
     extra_warning = ""
@@ -324,6 +364,7 @@ def run_local_goal(
     checked: Optional[tuple[np.ndarray, bool]] = None  # last picture checked against the goal, and the answer
     ocr_mode = os.environ.get("FAST_CU_GOAL_OCR", "").strip()
     need_words = False  # a click_text missed: show the model which words are readable
+    previous: Optional[np.ndarray] = None  # picture of the last decision
     acted_at: Optional[float] = None
     acted_name = ""
     react_until = 0.0  # until then the last action may still show its effect
@@ -481,6 +522,10 @@ def run_local_goal(
             wh, ww = work.shape[:2]
             enc = local_vlm._encode_aligned_cached(work, eff_roi, max_side=max_side, align=28, quality=75)
 
+            if previous is not None and ocr_mode != "0" and _differs(previous, work) and (text := _new_text(previous, work)):
+                history.append(f"new on the screen: {text}")
+            previous = work
+
             since_s = time.monotonic() - acted_at if acted_at is not None else 0.0
             if unanswered is not None:
                 if _differs(unanswered, work):
@@ -509,7 +554,9 @@ def run_local_goal(
                         "Do NOT repeat it — switch to a different tool (e.g. key shortcut like f3/esc/tab, click_text, type, or move_rel) or return 'stuck'."
                     )
 
-            hist_txt = "\n".join(f"- {h}" for h in history[-5:]) if history else "(none yet)"
+            if same_in_a_row >= 3 and not extra_warning:
+                extra_warning = f"{acted_name} was done {same_in_a_row} times in a row. Do it again only if the goal needs it that often."
+            hist_txt = "\n".join(f"- {h}" for h in history[-8:]) if history else "(none yet)"
             labels_txt = _ocr_labels_hint(work) if ocr_mode == "1" or (need_words and ocr_mode != "0") else ""
             need_words = False
             label_block = f"\nVisible OCR labels: {labels_txt}" if labels_txt else ""
@@ -636,6 +683,8 @@ def run_local_goal(
                 continue
 
             step_dict = _map_action_to_step(action, ox, oy, ww, wh)
+            same_in_a_row = same_in_a_row + 1 if sig == previous_sig else 1
+            previous_sig = sig
             res = rt.execute_step(step_dict)
             if res.get("paused"):
                 trace.append({"step": i, "action": action, "result": res, "vlm_ms": vlm_ms})
@@ -650,6 +699,8 @@ def run_local_goal(
             acted_at = time.monotonic()
             react_until = acted_at + (_REACT_S if res.get("ok") else 0.0)  # a refused or failed action has no effect to wait for
             acted_name = _name(action)
+            if op == "click" and ocr_mode != "0" and (label := _label_at(work, step_dict["x"] - ox, step_dict["y"] - oy)):
+                acted_name += f" ({label})"
             need_words = op == "click_text" and not res.get("ok")
             # Brief reactive wait for a changed frame before the next VLM call
             changed = _wait_for_change(rt, work, seen_seq, eff_roi, max(0.05, float(settle_timeout_ms) / 1000.0), _stopped)
@@ -671,7 +722,7 @@ def run_local_goal(
                 reviews += 1
                 history.append(f"{acted_name} 3x without any effect")
                 trace.append({"step": i, "action": action, "ok": bool(res.get("ok")), "changed": False, "vlm_ms": vlm_ms})
-                advice = _look_back(i, f"{acted_name} was tried 3 times and changed nothing", enc["data_base64"], acted_name)
+                advice = _look_back(i, f"{acted_name} was tried 3 times and changed nothing", enc["data_base64"], _name(action))
                 if advice or _stopped():
                     repeat_count = 2  # the same action once more ends it
                     continue
