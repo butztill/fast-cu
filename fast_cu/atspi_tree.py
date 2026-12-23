@@ -279,14 +279,16 @@ class AtSpiCache:
         nodes: list[TreeNode] = []
         filt = app_filter.casefold().strip() if app_filter else ""
 
-        def _bounds(obj, role: str, pid: int, toolkit: str, title: str) -> Optional[tuple[int, int, int, int]]:
+        def _bounds(obj, role: str, states: list[str], pid: int, toolkit: str, title: str) -> Optional[tuple[int, int, int, int]]:
             """On Wayland a program does not know where its window is, so SCREEN coordinates are wrong for every window
             away from 0,0. The position in the window is right, except where a toolkit counts from somewhere else:
             GTK 4 leaves out the shadow, and GTK 3 counts menu entries from the menu. Those are left to OCR."""
             if self._place is None or toolkit not in ("qt", "gtk3", "gecko") or (toolkit != "qt" and "menu item" in role):
                 return None
+            if "showing" not in states:  # e.g. the entries of a closed menu, which keep some old position
+                return None
             ext = obj.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
-            if ext.width <= 0 or ext.height <= 0 or (ext.x, ext.y) == (0, 0) and role not in _TOPLEVEL_ROLES:
+            if ext.width <= 0 or ext.height <= 0 or toolkit == "gtk3" and (ext.x, ext.y) == (0, 0) and role not in _TOPLEVEL_ROLES:
                 return None
             return self._place(pid, title, (int(ext.x), int(ext.y), int(ext.width), int(ext.height)))
 
@@ -343,7 +345,7 @@ class AtSpiCache:
                 title = name
             bounds: Optional[tuple[int, int, int, int]] = None
             try:
-                bounds = _bounds(obj, role, pid, toolkit, title)
+                bounds = _bounds(obj, role, states, pid, toolkit, title)
             except Exception:
                 pass
 

@@ -12,7 +12,7 @@ from pathlib import Path
 from . import grounding, hybrid, local_vlm, vision
 from .agent_loop import run_local_goal, run_local_plan
 from .grounding import find_text_in_image, ocr_extract_marks, tesseract_available
-from .hybrid import clipboard_get, clipboard_set, dbus_action, resolve_palette
+from .hybrid import clipboard_restore, clipboard_save, clipboard_set, dbus_action, resolve_palette
 from .kwin_bridge import active_window_kwin, cursor_pos_kwin, focus_window_kwin, is_fast_cu_window, list_windows_kwin, screen_locked, wait_cursor_pos_update, window_rect_in_capture, window_table_kwin
 from .local_vlm import check_with_local_vlm, compare_with_local_vlm, ground_with_local_vlm, query_local_vlm, vlm_status
 from .policy import CONFIRM_LOCK, ask_user, confirm_pending_elsewhere
@@ -48,7 +48,7 @@ def _stale_core_files() -> list[str]:
 def _maybe_hot_reload() -> list[str]:
     """Reload pure-logic submodules when their .py file changes on disk (keeps PipeWire/uinput live)."""
     global find_text_in_image, ocr_extract_marks, tesseract_available
-    global clipboard_get, clipboard_set, dbus_action, resolve_palette
+    global clipboard_restore, clipboard_save, clipboard_set, dbus_action, resolve_palette
     global check_with_local_vlm, compare_with_local_vlm, ground_with_local_vlm, query_local_vlm, vlm_status
     global Mark, Rect, clamp_roi, compute_dirty_rect, compute_frame_diff_ratio, crop_rect
     global changed_rect, same_pixels, encode_jpeg_base64, render_coord_grid, render_som_overlay, wait_until_settled
@@ -75,7 +75,8 @@ def _maybe_hot_reload() -> list[str]:
         find_text_in_image = grounding.find_text_in_image
         ocr_extract_marks = grounding.ocr_extract_marks
         tesseract_available = grounding.tesseract_available
-        clipboard_get = hybrid.clipboard_get
+        clipboard_restore = hybrid.clipboard_restore
+        clipboard_save = hybrid.clipboard_save
         clipboard_set = hybrid.clipboard_set
         dbus_action = hybrid.dbus_action
         resolve_palette = hybrid.resolve_palette

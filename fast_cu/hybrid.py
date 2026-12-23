@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-from typing import Optional
+from typing import Optional, Union
 
 COMMAND_PALETTES: dict[str, dict] = {
     "kde": {"combo": "ctrl+alt+i", "note": "KDE Command Bar (Dolphin, Kate, Konsole, Okular, etc.)"},
@@ -108,6 +108,43 @@ def clipboard_set(text: str) -> dict:
         if not qdbus:
             return {"ok": False, "error": "klipper D-Bus unavailable and qdbus not found"}
         return _run_cmd([qdbus, "org.kde.klipper", "/klipper", "setClipboardContents", text])
+
+
+_MAX_IMAGE_BYTES = 64 * 1024 * 1024
+
+
+def clipboard_image() -> Optional[tuple[str, bytes]]:
+    """The copied image as (type, data), if the clipboard holds one. Klipper only hands out text, so this needs wl-clipboard."""
+    if not (shutil.which("wl-paste") and shutil.which("wl-copy")):
+        return None
+    try:
+        kinds = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=1.0, check=False).stdout.split()
+        images = [k for k in kinds if k.startswith("image/")]
+        if not images or any(k.startswith("text/plain") for k in kinds):
+            return None
+        kind = "image/png" if "image/png" in images else images[0]
+        data = subprocess.run(["wl-paste", "--type", kind], capture_output=True, timeout=3.0, check=True).stdout
+        return (kind, data) if 0 < len(data) <= _MAX_IMAGE_BYTES else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def clipboard_save() -> Union[str, tuple[str, bytes], None]:
+    """What the user had copied, for clipboard_restore. None if it cannot be read."""
+    if image := clipboard_image():
+        return image
+    text = clipboard_get()
+    return str(text.get("output", "")) if text.get("ok") else None
+
+
+def clipboard_restore(saved: Union[str, tuple[str, bytes]]) -> None:
+    if isinstance(saved, str):
+        clipboard_set(saved)
+        return
+    try:  # wl-copy stays in the background to serve the image, so it must not hold our pipes
+        subprocess.run(["wl-copy", "--type", saved[0]], input=saved[1], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3.0, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def kde_shortcut_info() -> dict:

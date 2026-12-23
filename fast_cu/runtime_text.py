@@ -97,13 +97,10 @@ class TextMixin:
 
         if self._in_batch_clip:
             if self._batch_saved_clip is None:
-                prev_clip = deps.clipboard_get()
-                if prev_clip.get("ok"):
-                    self._batch_saved_clip = prev_clip.get("output", "")
+                self._batch_saved_clip = deps.clipboard_save()
             prev_clip_restore = None
         else:
-            prev_clip = deps.clipboard_get()
-            prev_clip_restore = prev_clip.get("output", "") if prev_clip.get("ok") else None
+            prev_clip_restore = deps.clipboard_save()
 
         # Set clipboard BEFORE select-all so Klipper propagates to Wayland while we focus/select.
         set_res = deps.clipboard_set(text)
@@ -124,7 +121,7 @@ class TextMixin:
             time.sleep(0.04 if fast_prof else 0.075)
         if prev_clip_restore is not None:
             time.sleep(0.02 if submit else 0.06)
-            deps.clipboard_set(prev_clip_restore)
+            deps.clipboard_restore(prev_clip_restore)
         return {**paste_res, "text_len": len(text), "submit": submit, "method": "clipboard_paste"}
 
     def command_palette(self, target: str) -> dict:

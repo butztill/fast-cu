@@ -81,7 +81,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         self._last_obs_meta: dict[str, Any] = {"offset": (0, 0), "scale": 1.0}
         self._anchors: dict[str, tuple[int, int]] = {}
         self._in_batch_clip: bool = False
-        self._batch_saved_clip: Optional[str] = None
+        self._batch_saved_clip: Any = None
         self._last_marks: dict[int, dict] = {}
         self._prev_tree_nodes: list = []
         self._batch_require_window = ""
@@ -390,7 +390,8 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         None if it is not clear which window that is."""
         wins = [w for w in (deps.window_table_kwin() or ([], 0.0))[0] if pid and w.get("pid") == pid and w.get("target") and w.get("surface")]
         if len(wins) > 1:
-            wins = [w for w in wins if title and str(w.get("caption") or "").startswith(title)]
+            title = " ".join(title.split())  # KWin also shortens repeated spaces
+            wins = [w for w in wins if title and " ".join(str(w.get("caption") or "").split()).startswith(title)]
         if len(wins) != 1:
             return None
         self._sync_screen_size()

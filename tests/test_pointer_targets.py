@@ -109,13 +109,18 @@ class TestHeldClick(_PointerTest):
         self.assertFalse(self.rt.click({"text": "Save", "hold_ms": 300})[0]["ok"])
 
 
+class _States:
+    def __getattr__(self, name): return name
+
+
 class _Element:
     """The few AT-SPI calls that snapshot() makes, as an app with one button answers them."""
 
-    def __init__(self, role, name, toolkit=("Qt", "6.8"), box=(72, 32, 100, 30), pid=42, children=()):
-        self.role, self.name, self.toolkit, self.box, self.pid, self.children = role, name, toolkit, box, pid, children
+    def __init__(self, role, name, toolkit=("Qt", "6.8"), box=(72, 32, 100, 30), pid=42, children=(), showing=True):
+        self.role, self.name, self.toolkit, self.box, self.pid, self.children, self.showing = role, name, toolkit, box, pid, children, showing
 
     def get_role_name(self): return self.role
+    def get_state_set(self): return SimpleNamespace(contains=lambda state: state == "SHOWING" and self.showing)
     def get_name(self): return self.name
     def get_toolkit_name(self): return self.toolkit[0]
     def get_toolkit_version(self): return self.toolkit[1]
@@ -127,10 +132,10 @@ class _Element:
 
 
 class TestElementPositions(_PointerTest):
-    def bounds(self, toolkit=("Qt", "6.8"), role="button", title="Notes", box=(72, 32, 100, 30), windows=None):
-        button = _Element(role, "Open", toolkit, box)
+    def bounds(self, toolkit=("Qt", "6.8"), role="button", title="Notes", box=(72, 32, 100, 30), windows=None, showing=True):
+        button = _Element(role, "Open", toolkit, box, showing=showing)
         app = _Element("application", "app", toolkit, children=[_Element("frame", title, toolkit, (0, 0, 500, 400), children=[button])])
-        coords = SimpleNamespace(CoordType=SimpleNamespace(WINDOW="window", SCREEN="screen"), get_desktop=lambda _i: _Element("desktop", "", children=[app]))
+        coords = SimpleNamespace(CoordType=SimpleNamespace(WINDOW="window", SCREEN="screen"), StateType=_States(), get_desktop=lambda _i: _Element("desktop", "", children=[app]))
         windows = windows or [_win("app", 1417, 91, 500, 400, 1, pid=42, caption="Notes", surface=[1391, 68])]
         with patch.object(self.rt.atspi, "_ensure_atspi", return_value=coords), \
              patch("fast_cu.deps.window_table_kwin", return_value=(windows, 0.0)):
@@ -147,10 +152,39 @@ class TestElementPositions(_PointerTest):
     def test_no_position_is_better_than_a_wrong_one(self):
         self.assertIsNone(self.bounds(("GTK", "4.16")))
         self.assertIsNone(self.bounds(("gtk", "3.24.43"), role="menu item"))
-        self.assertIsNone(self.bounds(box=(0, 0, 100, 30)))
+        self.assertIsNone(self.bounds(("gtk", "3.24.43"), box=(0, 0, 100, 30)))
+        self.assertIsNone(self.bounds(role="menu item", showing=False))  # a closed menu
         two = [_win("app", x, 0, 500, 400, 1, pid=42, caption=c, surface=[x, 0]) for x, c in ((0, "Notes"), (600, "Letters"))]
         self.assertEqual(self.bounds(windows=two, title="Letters"), (672, 32, 100, 30))
+        self.assertEqual(self.bounds(windows=two, title="Letters  "), (672, 32, 100, 30))
         self.assertIsNone(self.bounds(windows=two, title="Other"))
+
+
+class TestCopiedImage(_PointerTest):
+    def test_typing_by_paste_puts_a_copied_image_back(self):
+        clipboard = {"image/png": b"picture"}
+
+        def run(cmd, input=None, **_kw):
+            if cmd[0] == "wl-copy":
+                clipboard.clear()
+                clipboard[cmd[2]] = input
+            return SimpleNamespace(stdout="\n".join(clipboard) if "--list-types" in cmd else clipboard.get(cmd[-1]), returncode=0)
+
+        def set_text(text):
+            clipboard.clear()
+            clipboard["text/plain"] = text
+            return {"ok": True}
+
+        self.rt.uinput.press_combo = lambda *_a, **_kw: {"ok": True}
+        with patch("fast_cu.hybrid.shutil.which", side_effect=lambda c: f"/usr/bin/{c}"), \
+             patch("fast_cu.hybrid.subprocess.run", side_effect=run), patch("fast_cu.deps.clipboard_set", side_effect=set_text):
+            self.rt.type_text({"text": "hello", "method": "clipboard"})
+            self.assertEqual(clipboard, {"image/png": b"picture"})
+            steps = [{"op": "type", "text": t, "method": "clipboard"} for t in ("one", "two")]
+            with patch("fast_cu.deps.focus_window_kwin", return_value={"ok": True}):
+                res, _ = self.rt.handle_tool("cu_batch", {"steps": steps, "require_window": "kate", "wait_settled": False})
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(clipboard, {"image/png": b"picture"})
 
 
 class TestSameSizeMonitors(unittest.TestCase):
