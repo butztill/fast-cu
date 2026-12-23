@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.9.0 — Talk to the agent while it works, and a permission for each app
 
 - **Settings window with a permission per app**: the menu button in the overlay (or `./fast-cu-toggle settings`) sets each app to never touch, always ask, free, or the standard rules, and how long the agent waits after you used the mouse. Changes apply at once. The agent cannot reach that window or the overlay, and a settings file changed by anything else refuses all input.
 - **Blocked apps are out of reach even when another window is active**: clicks, scrolls and both ends of a drag are now judged by the window they land in. Before, a click into a visible password manager went through while the browser was active. Menus and dialogs count as the window that opened them; accessibility actions and `focus_window` are covered too.
