@@ -6,7 +6,7 @@ What decides is the "ink", the thin strokes of text, icons and frames: every bit
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Callable, Optional
 
 import cv2
 import numpy as np
@@ -98,7 +98,7 @@ def is_blank(gray: np.ndarray) -> bool:
     return float(np.abs(_strokes(gray)).max()) < _INK
 
 
-def alike(image: np.ndarray, look: np.ndarray, spot: Spot, x: int, y: int) -> bool:
+def alike(image: np.ndarray, look: np.ndarray, spot: Spot, x: int, y: int, score: float = 0.85) -> bool:
     """The same shapes at first sight; what is written there may differ."""
     m = _SHIFT
     left, top = x - spot[0] - m, y - spot[1] - m
@@ -107,7 +107,7 @@ def alike(image: np.ndarray, look: np.ndarray, spot: Spot, x: int, y: int) -> bo
     here = image[top:top + look.shape[0] + 2 * m, left:left + look.shape[1] + 2 * m]
     if here.shape[0] < look.shape[0] or here.shape[1] < look.shape[1]:
         return False
-    return cv2.minMaxLoc(cv2.matchTemplate(_gray(here), look, cv2.TM_CCOEFF_NORMED))[1] >= 0.85
+    return cv2.minMaxLoc(cv2.matchTemplate(_gray(here), look, cv2.TM_CCOEFF_NORMED))[1] >= score
 
 
 def middle(look: np.ndarray, spot: Spot) -> tuple[np.ndarray, Spot]:
@@ -123,8 +123,32 @@ def word_of(look: np.ndarray, spot: Spot, columns: Spot) -> tuple[np.ndarray, Sp
     return look[top:bottom, left:right], (spot[0] - left, spot[1] - top)
 
 
-def find(image: np.ndarray, look: np.ndarray, spot: Spot, area: tuple[int, int, int, int]) -> tuple[Optional[Spot], str]:
-    """Where `look` is now inside `area` (left, top, right, bottom): the point, or None and the reason."""
+def same_state(image: np.ndarray, look: np.ndarray, spot: Spot, x: int, y: int) -> bool:
+    """An empty checkbox is not a ticked one: the inside of the box is as bright as before."""
+    if not (4 <= x < image.shape[1] - 4 and 4 <= y < image.shape[0] - 4):
+        return False
+    then, now = look[max(0, spot[1] - 4):spot[1] + 5, max(0, spot[0] - 4):spot[0] + 5], _gray(image[y - 4:y + 5, x - 4:x + 5])
+    return abs(float(then.mean()) - float(now.mean())) < 12.0
+
+
+def blank_near(image: np.ndarray, area: tuple[int, int, int, int], x: int, y: int, taken: Callable[[int, int], bool]) -> Optional[Spot]:
+    """The nearest place inside `area` where the pointer covers nothing."""
+    left, top = max(0, area[0]), max(0, area[1])
+    part = image[top:max(top, area[3]), left:max(left, area[2])]
+    size = POINTER + 14
+    if part.shape[0] < size or part.shape[1] < size:
+        return None
+    ink = cv2.boxFilter((np.abs(_strokes(_gray(part))) > _INK / 4).astype(np.float32), -1, (size, size), normalize=False, borderType=cv2.BORDER_CONSTANT)
+    half = size // 2
+    ys, xs = np.nonzero(ink[half:-half:8, half:-half:8] < 0.5)
+    spots = [(left + int(cx) * 8 + half - POINTER // 2, top + int(cy) * 8 + half - POINTER // 2) for cy, cx in zip(ys, xs)]
+    spots.sort(key=lambda s: (s[0] - x) ** 2 + (s[1] - y) ** 2)
+    return next((s for s in spots if not taken(*s)), None)
+
+
+def find(image: np.ndarray, look: np.ndarray, spot: Spot, area: tuple[int, int, int, int], sure: Optional[Callable[[int, int], bool]] = None) -> tuple[Optional[Spot], str]:
+    """Where `look` is now inside `area` (left, top, right, bottom): the point, or None and the reason.
+    `sure` decides about a candidate; without it, `is_there` does."""
     left, top = max(0, area[0]), max(0, area[1])
     part = image[top:max(top, area[3]), left:max(left, area[2])]
     h, w = look.shape
@@ -140,7 +164,7 @@ def find(image: np.ndarray, look: np.ndarray, spot: Spot, area: tuple[int, int, 
         if best < _CANDIDATE:
             break
         at = (left + bx + spot[0], top + by + spot[1])
-        if is_there(image, look, spot, *at):
+        if sure(*at) if sure else is_there(image, look, spot, *at):
             hits.append(at)
             if len(hits) > 1:
                 return None, SEVERAL

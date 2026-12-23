@@ -47,12 +47,25 @@ def _phrases(gray: np.ndarray) -> list[tuple[str, Box]]:
 
 
 def _borders(gray: np.ndarray, start: int, end: int, y: int) -> int:
-    """How many upright lines (the sides of fields) stand between two columns."""
-    rows = gray[max(0, y - 6):y + 7, max(0, start):max(0, end)].astype(np.int16)
+    """How many upright lines (the sides of fields) stand between two columns. The text cursor in a field is shorter and does not count."""
+    top, half = max(0, y - 24), 6
+    rows = gray[top:y + 25, max(0, start):max(0, end)].astype(np.int16)
     if min(rows.shape) < 2:
         return 0
-    edges = np.flatnonzero((np.abs(np.diff(rows, axis=1)) > 5).mean(0) > 0.9)
-    return int((np.diff(edges) > 5).sum()) + 1 if edges.size else 0  # a line has two edges
+    middle = y - top
+    edge = np.abs(np.diff(rows, axis=1)) > 5
+    heights: list[int] = []
+    last = -10
+    for x in np.flatnonzero(edge[max(0, middle - half):middle + half + 1].mean(0) > 0.9):
+        gaps = np.flatnonzero(~edge[:, x])
+        above, below = gaps[gaps < middle - half], gaps[gaps > middle + half]
+        height = int((below[0] if below.size else edge.shape[0]) - (above[-1] if above.size else -1) - 1)
+        if x - last <= 5:  # a line has two edges
+            heights[-1] = max(heights[-1], height)
+        else:
+            heights.append(height)
+        last = x
+    return sum(h >= 0.85 * max(heights) for h in heights)
 
 
 def _rank(gray: np.ndarray, spot: look.Spot, box: Box) -> tuple[int, int]:
@@ -69,24 +82,39 @@ def _rank(gray: np.ndarray, spot: look.Spot, box: Box) -> tuple[int, int]:
     return 5, abs(y - (top + bottom) // 2) + max(0, left - x, x - right)
 
 
-def choose(gray: np.ndarray, spot: look.Spot, avoid: Iterable[Box] = ()) -> list[dict]:
-    """The texts that have to stand at the same distance from `spot` again. `avoid`: what was typed, the pointer, the button itself."""
+def _mark(gray: np.ndarray, spot: look.Spot, box: Box) -> Optional[dict]:
+    x, y = (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
+    picture, at = look.cut(gray, x, y)
+    label, columns, _ = grounding.read_label(picture, at)
+    if sum(ch.isalnum() for ch in label) < 2:
+        return None
+    word, word_at = look.word_of(picture, at, columns)
+    return {"at": [x - spot[0], y - spot[1]], "label": label, "picture": word, "spot": list(word_at)}
+
+
+def choose(gray: np.ndarray, spot: look.Spot, avoid: Iterable[Box] = (), enclose: bool = False) -> list[dict]:
+    """The texts that have to stand at the same distance from `spot` again. `avoid`: what was typed, the pointer, the button itself.
+    `enclose`: without a label in its own row, take the nearest text above and below too, so that nothing can come in between."""
     phrases = _phrases(gray)
     usable = [p for p in phrases if not any(p[1][0] < b[2] and b[0] < p[1][2] and p[1][1] < b[3] and b[1] < p[1][3] for b in avoid)]
     usable.sort(key=lambda p: _rank(gray, spot, p[1]))
     texts = [t.casefold() for t, _ in phrases]
+    if enclose and usable and _rank(gray, spot, usable[0][1])[0] not in (0, 1):
+        middles = [((p[1][1] + p[1][3]) // 2 - spot[1], p) for p in usable]
+        above = max((m for m in middles if m[0] < -_ROW), key=lambda m: m[0], default=None)
+        below = min((m for m in middles if m[0] > _ROW), key=lambda m: m[0], default=None)
+        if above is None or below is None:
+            return []
+        return [m for _, p in (above, below) if (m := _mark(gray, spot, p[1]))]
     marks: list[dict] = []
-    for text, (left, top, right, bottom) in usable:
+    for text, box in usable:
         single = texts.count(text.casefold()) == 1
         if marks and not single:  # the best one stands there more than once; this one has to tell them apart
             continue
-        x, y = (left + right) // 2, (top + bottom) // 2
-        picture, at = look.cut(gray, x, y)
-        label, columns, _ = grounding.read_label(picture, at)
-        if sum(ch.isalnum() for ch in label) < 2:
+        mark = _mark(gray, spot, box)
+        if mark is None:
             continue
-        word, word_at = look.word_of(picture, at, columns)
-        marks.append({"at": [x - spot[0], y - spot[1]], "label": label, "picture": word, "spot": list(word_at)})
+        marks.append(mark)
         if single:
             break
     return marks

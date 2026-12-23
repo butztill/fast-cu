@@ -36,6 +36,7 @@ class _Form:
         self.buttons = ["Save", "Discard"]
         self.log: list[str] = []
         self.active = True
+        self.pointer = (20, 20)
         self.reset()
 
     def reset(self) -> None:
@@ -62,13 +63,19 @@ class _Form:
                 x, y = self._place(n)
                 d.text((self.x + 60, y - 10), name, fill=(20, 20, 20), font=font)
                 d.rectangle((x - 100, y - 16, x + 300, y + 16), fill=(255, 255, 255), outline=(30, 110, 220) if self.focus == name else (150, 150, 150), width=2)
-                d.text((x - 92, y - 11), "•" * len(value) if name == "Password" else value, fill=(20, 20, 20), font=font)
+                shown = "•" * len(value) if name == "Password" else value
+                d.text((x - 92, y - 11), shown, fill=(20, 20, 20), font=font)
+                if self.focus == name:
+                    end = x - 91 + round(d.textlength(shown, font=font))
+                    d.line((end, y - 9, end, y + 9), fill=(20, 20, 20))
             for n, name in enumerate(self.buttons):
                 x, y = self._button(n)
                 d.rectangle((x - 70, y - 18, x + 70, y + 18), fill=(225, 228, 232), outline=(120, 120, 120))
                 d.text((x, y), name, fill=(20, 20, 20), font=font, anchor="mm")
         else:
             d.text((self.x + 60, self.y + 60), self.page, fill=(20, 20, 20), font=font)
+        px, py = self.pointer
+        d.polygon([(px, py), (px, py + 18), (px + 12, py + 12)], fill=(0, 0, 0), outline=(255, 255, 255))
         self.rt.capture.inject_frame(np.asarray(picture).copy())
 
     def _later(self) -> None:
@@ -81,6 +88,7 @@ class _Form:
     kbd_ready = ready
 
     def move_and_click(self, x, y, button="left", count=1, **_kw) -> bool:
+        self.pointer = int(x), int(y)
         self.log.append(f"click {int(x) - self.x},{int(y) - self.y}")
         if self.page == "form":
             for n, name in enumerate(self.values):
@@ -111,6 +119,8 @@ class _Form:
         return True
 
     def move_abs(self, x, y) -> bool:
+        self.pointer = int(x), int(y)
+        self._later()
         return True
 
     def spot(self, name: str) -> dict:
@@ -285,6 +295,24 @@ class TestTheRightField(_ReplayTest):
         self.assertIn("could land in another field", res["error"])
         self.assertNotIn("geheim", self.app.values.values())
 
+    def test_the_pointer_does_not_hide_a_button_one_row_further_down(self):
+        self.record()
+        draw_button = self.app._button
+        self.app._button = lambda n: (draw_button(n)[0], draw_button(n)[1] + 42)
+        self.app.reset()
+        self.tool("run", params={"pw": "geheim", "city": "Oslo"})
+        self.assertEqual(self.app.page, "Stored Martha Jones in Oslo")
+
+    def test_a_password_that_went_to_an_unknown_place_is_not_typed(self):
+        with patch("fast_cu.recorder._typed_places", return_value=[]):
+            self.fill_form()
+            saved = self.tool("save", params={"pw": _PASSWORD})
+        self.assertEqual([w["step"] for w in saved["warnings"]], [3])
+        self.app.reset()
+        res = self.tool("run", ok=False, params={"pw": "geheim"})
+        self.assertEqual(res["failed_step"], 3)
+        self.assertEqual(self.app.values["Password"], "")
+
     def test_a_missing_label_sends_nothing(self):
         self.record()
         self.app.reset()
@@ -301,12 +329,16 @@ class _List(_Form):
     rows = ["Invoice 17", "Invoice 18", "Invoice 21"]
     blur = False
 
+    ticked = ""
+
     def draw(self) -> None:
         picture = Image.new("RGB", (_W, _H), (245, 245, 245))
         d, font = ImageDraw.Draw(picture), ImageFont.truetype(_FONT, 15)
         for n, name in enumerate(self.rows):
             y = self.y + 60 + 40 * n
             d.rectangle((self.x + 40, y - 8, self.x + 56, y + 8), fill=(255, 255, 255), outline=(110, 110, 110))
+            if name == self.ticked:
+                d.line([(self.x + 43, y), (self.x + 47, y + 5), (self.x + 53, y - 5)], fill=(20, 20, 20), width=2)
             d.text((self.x + 70, y), name, fill=(20, 20, 20), font=font, anchor="lm")
             d.rounded_rectangle((self.x + 400, y - 13, self.x + 480, y + 13), 4, fill=(225, 228, 232), outline=(120, 120, 120))
             d.text((self.x + 440, y), "Edit", fill=(20, 20, 20), font=font, anchor="mm")
@@ -347,6 +379,9 @@ class TestManyThatLookTheSame(_ReplayTest):
         self.app.blur = True
         self.assertEqual(self.replay(["Invoice 17", "Invoice 18", "Invoice 21"]), ["box Invoice 18"])
         self.assertEqual(self.replay(["Invoice 17", "Invoice 19", "Invoice 21"], ok=False), [])
+        for self.app.blur in (True, False):  # ticked already: a click would take it away
+            self.app.ticked = "Invoice 18"
+            self.assertEqual(self.replay(["Invoice 17", "Invoice 18", "Invoice 21"], ok=False), [])
 
     def replay(self, rows: list[str], ok: bool = True, **run) -> list[str]:
         self.app.rows = rows
