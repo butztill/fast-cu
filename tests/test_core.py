@@ -2538,8 +2538,11 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         # Ensure lazy full-frame conversion was NOT triggered
         self.assertIsNone(fr._image)
 
-    def _run_goal(self, model, on_step=None, **kwargs):
-        """Run cu_goal on a black screen. model(image) gives the next action, on_step(rt, step) plays the program."""
+    def _run_goal(self, model, on_step=None, review="", reviews=None, screen=(100, 120), goal_reached=None, **kwargs):
+        """Run cu_goal on a black screen. model(image) gives the next action, on_step(rt, step) plays the program.
+
+        `review` is the model's reply whenever it checks its work; those questions are collected in `reviews`.
+        """
         import json
         import time
         from unittest.mock import patch
@@ -2547,23 +2550,30 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         from fast_cu.agent_loop import run_local_goal
 
         rt = FastCuRuntime()
-        rt.capture.inject_frame(np.zeros((100, 120, 3), dtype=np.uint8))
+        rt.capture.inject_frame(np.zeros((*screen, 3), dtype=np.uint8))
         steps: list[dict] = []
         prompts: list[str] = []
+        reviews = [] if reviews is None else reviews
 
         def _execute(step):
             steps.append(step)
             return (on_step(rt, step) if on_step else None) or {"ok": True}
 
         def _chat(_url, payload, **_kw):
-            prompts.append(payload["messages"][-1]["content"][1]["text"])
+            text = payload["messages"][-1]["content"][1]["text"]
+            if "YES or NO" in text:
+                return {"choices": [{"message": {"content": "YES" if goal_reached(rt.capture.get_latest().image) else "NO"}}]}, 1.0
+            if '"seen"' in text:
+                reviews.append(text)
+                return {"choices": [{"message": {"content": review}}]}, 1.0
+            prompts.append(text)
             action = model(rt.capture.get_latest().image)
             return {"choices": [{"message": {"content": json.dumps(action)}}]}, 1.0
 
         t0 = time.monotonic()
         with patch.object(rt.safety, "check", return_value=None), patch.object(rt, "execute_step", side_effect=_execute):
             res = run_local_goal(
-                rt, goal="Open the launcher", verify_done=False, post_chat_fn=_chat, **{"settle_timeout_ms": 50, **kwargs}
+                rt, goal="Open the launcher", verify_done=goal_reached is not None, post_chat_fn=_chat, **{"settle_timeout_ms": 50, **kwargs}
             )
         return res, steps, prompts, time.monotonic() - t0
 
@@ -2585,8 +2595,8 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         self.assertEqual(res["status"], "done")
         self.assertEqual(len(steps), 1)  # a second press would close the launcher again
         self.assertTrue(res["trace"][1]["held_back"])
-        self.assertIn('{"op":"wait"}', prompts[1])
-        self.assertIn("after key(meta)", prompts[2])
+        self.assertIn("reply wait", prompts[1])
+        self.assertIn("after key meta", prompts[2])
         self.assertNotIn("IMPORTANT", prompts[2])
 
     def test_goal_wait_action_ends_at_the_change(self):
@@ -2607,7 +2617,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             self.assertEqual((res["status"], len(steps)), ("stuck", 3))
             self.assertGreaterEqual(took, 0.45)  # every try got its time
             res, steps, _, _ = self._run_goal(lambda _image: {"op": "wait"})
-            self.assertEqual((res["status"], res["steps_run"], steps), ("stuck", 4, []))
+            self.assertEqual((res["status"], res["steps_run"], steps), ("stuck", 3, []))
 
     def test_goal_does_not_wait_for_an_action_that_failed(self):
         res, steps, prompts, took = self._run_goal(
@@ -2616,6 +2626,111 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         self.assertEqual((res["status"], len(steps)), ("stuck", 3))
         self.assertLess(took, 1.0)
         self.assertNotIn("may still be reacting", prompts[1])
+
+    def test_goal_checks_its_work_before_giving_up(self):
+        review = '{"seen":"an unticked box","done":false,"next":"tick the box"}'
+        for first in ({"op": "key", "combo": "meta"}, {"op": "stuck", "reason": "no idea"}):
+            asked: list[str] = []
+            seen: list[str] = []
+
+            def _model(image, first=first, seen=seen):
+                if image.mean() > 100:
+                    return {"op": "done"}
+                return {"op": "click", "x": 1, "y": 1} if asked else first
+
+            def _program(rt, step):
+                if step["op"] == "click":
+                    rt.capture.inject_frame(np.full((100, 120, 3), 255, dtype=np.uint8))
+
+            with patch("fast_cu.agent_loop._REACT_S", 0.05):
+                res, steps, prompts, _ = self._run_goal(_model, _program, review=review, reviews=asked)
+            self.assertEqual(res["status"], "done", res)
+            self.assertEqual(len(asked), 1)
+            self.assertEqual(steps[-1]["op"], "click")
+            self.assertEqual(sum("tick the box" in p for p in prompts), 1)  # gone once an action worked
+
+    def test_goal_done_needs_the_yes_no_check(self):
+        res, steps, _, _ = self._run_goal(lambda _image: {"op": "done"}, goal_reached=lambda _image: True)
+        self.assertEqual((res["status"], res["verified"], steps), ("done", True, []))
+        res, steps, _, _ = self._run_goal(lambda _image: {"op": "done"}, goal_reached=lambda _image: False)
+        self.assertEqual((res["ok"], steps), (False, []))
+
+    def test_goal_sees_a_small_change(self):
+        def _tick(rt, _step):
+            img = np.zeros((800, 1280, 3), dtype=np.uint8)
+            cv2.line(img, (101, 107), (105, 111), (255, 255, 255), 2)
+            cv2.line(img, (105, 111), (111, 101), (255, 255, 255), 2)
+            rt.capture.inject_frame(img)
+
+        def _caret(rt, _step):
+            img = np.zeros((800, 1280, 3), dtype=np.uint8)
+            img[100:120, 100:102] = 255
+            rt.capture.inject_frame(img)
+
+        for program, changed in ((_tick, True), (_caret, False)):
+            replies = iter([{"op": "click", "x": 80, "y": 130}, {"op": "done"}])
+            res, _, prompts, _ = self._run_goal(lambda _image, replies=replies: next(replies), program, screen=(800, 1280))
+            self.assertEqual(res["trace"][0]["changed"], changed)
+            self.assertIn("click 80 130", prompts[1])
+
+    def test_goal_notices_that_it_goes_in_circles(self):
+        def _toggle(rt, _step):
+            old = rt.capture.get_latest().image
+            rt.capture.inject_frame(np.full((100, 120, 3), 0 if old.mean() > 100 else 255, dtype=np.uint8))
+
+        asked: list[str] = []
+        res, steps, _, _ = self._run_goal(lambda _image: {"op": "key", "combo": "meta"}, _toggle, reviews=asked, max_steps=5)
+        self.assertEqual(res["status"], "max_steps")
+        self.assertIn("going in circles: key meta", asked[0])
+        self.assertEqual([t.get("op") for t in res["trace"]].index("review"), 2)  # open, close, and not open again
+        self.assertLess(len(steps), 5)
+
+    def test_goal_reads_words_only_after_a_missed_text_click(self):
+        def _run():
+            replies = iter([{"op": "key", "combo": "a"}, {"op": "click_text", "text": "Oke"}, {"op": "click", "x": 1, "y": 1}, {"op": "done"}])
+            with patch("fast_cu.agent_loop._ocr_labels_hint", return_value="OK") as ocr:
+                _, _, prompts, _ = self._run_goal(lambda _image: next(replies), lambda _rt, step: {"ok": step["op"] != "click_text"})
+            return ocr.call_count, ["OCR" in p for p in prompts]
+
+        self.assertEqual(_run(), (1, [False, False, True, False]))
+        with patch.dict("os.environ", {"FAST_CU_GOAL_OCR": "1"}):
+            self.assertEqual(_run()[0], 4)
+        with patch.dict("os.environ", {"FAST_CU_GOAL_OCR": "0"}):
+            self.assertEqual(_run()[0], 0)
+
+    def test_goal_reads_short_commands(self):
+        from fast_cu.agent_loop import parse_agent_action
+
+        for raw, want in {
+            "click 47 150": {"op": "click", "x": 47, "y": 150},
+            "Click (47, 150) right": {"op": "click", "x": 47, "y": 150, "button": "right"},
+            'click_text "Say \\"OK\\""': {"op": "click_text", "text": 'Say "OK"'},
+            'type "C:\\\\new" enter': {"op": "type", "text": "C:\\new", "submit": True},
+            '```\ntype "a\\nb"\n```': {"op": "type", "text": "a\nb", "submit": False},
+            'click_text("Next page")': {"op": "click_text", "text": "Next page"},
+            "click(47, 150)": {"op": "click", "x": 47, "y": 150},
+            "key ctrl+s": {"op": "key", "combo": "ctrl+s"},
+            "key_hold w 400": {"op": "key_hold", "combo": "w", "hold_ms": 400},
+            "move_rel -120 0": {"op": "move_rel", "dx": -120, "dy": 0},
+            "mouse_hold left 40": {"op": "mouse_hold", "button": "left", "hold_ms": 40},
+            "scroll down 3": {"op": "scroll", "direction": "down", "count": 3},
+            "<think>click 1 1</think>\nwait": {"op": "wait"},
+            'done "saved"': {"op": "done", "reason": "saved"},
+            'stuck "Save" is grey': {"op": "stuck", "reason": 'Save" is grey'},
+            "click 1 2\nclick 3 4": {"op": "click", "x": 1, "y": 2},
+            '{"op":"click","x":5,"y":6}': {"op": "click", "x": 5, "y": 6},
+        }.items():
+            self.assertEqual(parse_agent_action(raw), want, raw)
+        for raw in ("click", "click the button", "click 5", 'type "unfinished', "I am done now", "run ls", '{"op":"click","x":187,557'):
+            self.assertIsNone(parse_agent_action(raw), raw)
+
+    def test_goal_review_reply_is_read_safely(self):
+        from fast_cu.agent_loop import parse_review
+
+        self.assertEqual(parse_review('ok {"seen":"a {b}","done":true,"next":""}'), (True, ""))
+        for bad in ("", "no", "[1]", '{"done":"yes","next":["x"]}', '{"done":'):
+            self.assertEqual(parse_review(bad), (False, ""))
+        self.assertEqual(len(parse_review('{"next":"' + "x" * 900 + '"}')[1]), 200)
 
     def test_goal_cancel_ends_a_wait_at_once(self):
         import threading
@@ -2647,9 +2762,17 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             ({"choices": [{"message": {"content": '{"op":"key","combo":"enter"}'}}]}, 42.0),
             ({"choices": [{"message": {"content": '{"op":"done","reason":"menu closed"}'}}]}, 38.0),
             ({"choices": [{"message": {"content": "NO"}}]}, 20.0),  # reject premature done
+            ({"choices": [{"message": {"content": '{"seen":"a dialog","done":false,"next":"press Escape"}'}}]}, 60.0),
             ({"choices": [{"message": {"content": '{"op":"done","reason":"really closed"}'}}]}, 35.0),
             ({"choices": [{"message": {"content": "YES"}}]}, 19.0),  # accept verified done
         ])
+
+        def _reply(*_a, **_k):
+            data, ms = next(replies)
+            if "press Escape" in str(data):  # the dialog closes now; the same picture is not checked twice
+                rt.capture.inject_frame(np.full((100, 120, 3), 255, dtype=np.uint8))
+            return data, ms
+
         with patch.object(rt.safety, "check", return_value=None):
             with patch.object(rt, "execute_step", return_value={"ok": True}) as ex:
                 res = run_local_goal(
@@ -2658,13 +2781,14 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
                     max_steps=5,
                     verify_done=True,
                     settle_timeout_ms=30,
-                    post_chat_fn=lambda *_a, **_k: next(replies),
+                    post_chat_fn=_reply,
                 )
         self.assertTrue(res["ok"])
         self.assertEqual(res["status"], "done")
         self.assertTrue(res["verified"])
         self.assertEqual(res["steps_run"], 3)
         self.assertEqual(res["trace"][1]["op"], "done_rejected")
+        self.assertEqual(res["trace"][2]["next"], "press Escape")
         self.assertEqual(ex.call_args[0][0]["op"], "key")
 
         with patch.object(rt.safety, "check", return_value={"ok": False, "paused": True}):
