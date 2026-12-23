@@ -21,13 +21,16 @@ import numpy as np
 # Eliminates repeated ~25ms libtesseract calls when batches run multiple checks on the same frame.
 _OCR_CACHE: "OrderedDict[tuple, list[tuple[str, int, int, int, int, float]]]" = OrderedDict()
 _OCR_CACHE_MAX = 16
+SURE_SCORE = 0.85  # what fuzzy_find_boxes gives when the text itself is there, perhaps with more around it
+_CONF_FLOOR = 10.0  # the lowest limit any caller uses (read_phrases)
 
 # Incremental dirty-rect OCR patch state (per shape+roi_key+lang+min_conf):
 # If < 35% of the frame changed, OCR ONLY the dirty ROI and merge updated word boxes.
 _INCR_STATE: "OrderedDict[tuple, tuple[np.ndarray, list[tuple[str, int, int, int, int, float]]]]" = OrderedDict()
-_INCR_STATE_MAX = 4
+_INCR_STATE_MAX = 6
 
 # Secondary cache for the morphological top-hat 0-match fallback (gradients & colored pills).
+_DARK_BELOW = 115.0  # mean brightness
 _TOPHAT_KERNEL = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
 _OCR_FB_CACHE: "OrderedDict[tuple, list[tuple[str, int, int, int, int, float]]]" = OrderedDict()
 
@@ -46,6 +49,20 @@ def _encode_pgm(gray: np.ndarray) -> bytes:
 
 
 def _run_tesseract_cached(
+    work_img: np.ndarray,
+    lang: str,
+    min_conf: float,
+    timeout_s: float = 3.0,
+    roi_key: Optional[tuple[int, int]] = None,
+    exact_lang: bool = False,
+) -> list[tuple[str, int, int, int, int, float]]:
+    """Words with at least `min_conf`. Callers want different limits, so the picture is read once with a low one."""
+    floor = min(float(min_conf), _CONF_FLOOR)
+    boxes = _ocr_words(work_img, lang, floor, timeout_s=timeout_s, roi_key=roi_key, exact_lang=exact_lang)
+    return [b for b in boxes if b[5] >= min_conf]
+
+
+def _ocr_words(
     work_img: np.ndarray,
     lang: str,
     min_conf: float,
@@ -94,8 +111,11 @@ def _run_tesseract_cached(
                     patch_gray, p_scale, _ = preprocess_for_ocr(patch_rgb)
                     p_boxes = eng.recognize_gray(patch_gray, min_conf=min_conf, coord_scale=p_scale)
                     shifted = [(t, x, y + ey0, w, h, c) for (t, x, y, w, h, c) in p_boxes]
-                    kept = [b for b in prev_boxes if b[2] + b[4] <= ey0 or b[2] >= ey1]
-                    boxes = sorted(kept + shifted, key=lambda b: (b[2] // 8, b[1]))
+                    # Keep Tesseract's order: phrases are searched in neighbouring words, and the words of one line
+                    # start at slightly different heights, so sorting by position would tear them apart.
+                    outside = [b[2] + b[4] <= ey0 or b[2] >= ey1 for b in prev_boxes]
+                    cut = outside.index(False) if False in outside else len(prev_boxes)
+                    boxes = prev_boxes[:cut] + shifted + [b for b, out in zip(prev_boxes[cut:], outside[cut:]) if out]
                     used_incremental = True
             if not used_incremental:
                 proc_img, scale, _is_dark = preprocess_for_ocr(work_img)
@@ -248,7 +268,7 @@ def preprocess_for_ocr(image: np.ndarray) -> tuple[np.ndarray, float, bool]:
     """Prepare RGB image for Tesseract; auto-inverts, stretches faint contrast, & 2x cubic-upscales dark UIs."""
     gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
     mean_lum = float(np.mean(gray))
-    is_dark = mean_lum < 115.0
+    is_dark = mean_lum < _DARK_BELOW
     scale = 1.0
     work = gray
     if is_dark:
@@ -273,6 +293,24 @@ def _preprocess_tophat(image: np.ndarray) -> tuple[np.ndarray, float]:
     alpha = min(4.0, 255.0 / max(hi * 0.75, 1.0))
     work = cv2.bitwise_not(cv2.convertScaleAbs(th, alpha=alpha))
     return cv2.resize(work, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC), 2.0
+
+
+def _light_areas(image: np.ndarray) -> Optional[np.ndarray]:
+    """On a mostly dark picture, only its light areas (a light menu on a dark desktop) on white; None if there are none.
+    Such a picture is inverted as a whole before it is read, and dark text on a light menu gets lost in that."""
+    small = cv2.resize(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY), None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+    if float(np.mean(small)) >= _DARK_BELOW:
+        return None
+    _n, labels, stats, _centers = cv2.connectedComponentsWithStats((small > 150).astype(np.uint8))
+    out = None
+    for x, y, w, h, area in stats[1:]:
+        if w < 12 or h < 5 or area < 0.5 * w * h:  # text and thin lines are not areas
+            continue
+        if out is None:
+            out = np.full_like(image, 255)
+        part = np.s_[y * 4 : (y + h) * 4, x * 4 : (x + w) * 4]
+        out[part] = image[part]
+    return out
 
 
 def _run_tesseract_tophat_cached(
@@ -332,6 +370,15 @@ def numbers_present(query: str, text: str) -> bool:
     return True
 
 
+def contains_text(query: str, text: str) -> bool:
+    """Substring test, but words of up to three letters must stand alone: "ok" is not in "bookmarks", nor "no" in "now"."""
+    if query not in text:
+        return False
+    if len(query) > 3 or not query.isalpha() or max(query) > "\u024f":  # other scripts do not separate words
+        return True
+    return re.search(rf"(?<![^\W\d_]){re.escape(query)}(?![^\W\d_])", text) is not None
+
+
 def fuzzy_find_boxes(
     query: str,
     boxes: list[tuple[str, int, int, int, int, float]],
@@ -357,7 +404,9 @@ def fuzzy_find_boxes(
             if q == cand:
                 score = 1.0
             elif q in cand:
-                score = max(0.85, len(q) / max(1, len(cand)))
+                if not contains_text(q, cand):
+                    continue
+                score = max(SURE_SCORE, len(q) / max(1, len(cand)))
             else:
                 score = difflib.SequenceMatcher(None, q, cand).ratio()
             if score >= min_score:
@@ -434,6 +483,11 @@ def find_text_in_image(
     if not matches and allow_tophat:
         fb_boxes = _run_tesseract_tophat_cached(work_img, lang=lang, min_conf=20.0, timeout_s=timeout_s)
         matches = fuzzy_find_boxes(query, fb_boxes, min_score=min_score, offset=(ox, oy))
+    if allow_tophat and (not matches or matches[0].score < SURE_SCORE) and (light := _light_areas(work_img)) is not None:
+        fb_boxes = _run_tesseract_cached(light, lang=lang, min_conf=20.0, timeout_s=timeout_s, roi_key=(-1 - ox, -1 - oy))
+        light_matches = fuzzy_find_boxes(query, fb_boxes, min_score=min_score, offset=(ox, oy))
+        if light_matches and (not matches or light_matches[0].score > matches[0].score):
+            matches = light_matches
     return matches
 
 

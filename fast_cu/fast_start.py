@@ -16,7 +16,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import threading
 import time
 from pathlib import Path
@@ -467,10 +466,12 @@ class PrefetchManager:
                     from .grounding import _run_tesseract_cached
 
                     img = cached.image
+                    roi_key = None
                     if win_rect and hasattr(cached, "crop_rgb"):
+                        roi_key = (win_rect["x"], win_rect["y"])
                         roi = [win_rect["x"], win_rect["y"], win_rect["w"], win_rect["h"]]
                         img = cached.crop_rgb(roi)
-                    boxes = _run_tesseract_cached(img, lang="auto", min_conf=55.0, timeout_s=0.8)
+                    boxes = _run_tesseract_cached(img, lang="auto", min_conf=55.0, timeout_s=0.8, roi_key=roi_key)
                     ocr_labels = len(boxes)
                 except Exception:
                     ocr_labels = 0

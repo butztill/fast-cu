@@ -8,7 +8,10 @@ import numpy as np
 
 from . import deps, kwin_bridge
 from .batch_helpers import window_hit
+from .grounding import SURE_SCORE
 from .servo import servo_drag, servo_hold_until, servo_scroll_to
+
+_MENU_REACH = 200  # pixels
 
 
 class ClickMixin:
@@ -49,8 +52,26 @@ class ClickMixin:
         lang: str,
         min_score: float,
         roi: Optional[list[int]],
+        prefer_window: bool = True,
     ) -> tuple[list[Any], Optional[str]]:
+        """Without a roi, look in the active window first: the same word may also stand in another window.
+        The rest of the screen comes second, for menus and dialogs that reach out of the window. It also wins
+        when the window only has something similar ("Zebra Hold") and the menu has the text itself ("Zebra tools")."""
+        in_window: list[Any] = []
+        if not roi and prefer_window and (win_roi := self._resolve_vlm_roi({}, image)):
+            in_window = deps.find_text_in_image(image, query, lang=lang, min_score=min_score, roi=win_roi)
+            if in_window and in_window[0].score >= SURE_SCORE:
+                return in_window, None
+            # menus open next to their window, and small text is read better in a part than on the whole screen
+            x, y, w, h = (int(v) for v in win_roi)
+            left, top = max(0, x - _MENU_REACH), max(0, y - _MENU_REACH)
+            near = [left, top, x + w + _MENU_REACH - left, y + h + _MENU_REACH - top]
+            matches = deps.find_text_in_image(image, query, lang=lang, min_score=min_score, roi=near)
+            if matches and matches[0].score >= SURE_SCORE:
+                return matches, None
         matches = deps.find_text_in_image(image, query, lang=lang, min_score=min_score, roi=roi)
+        if in_window and not (matches and matches[0].score >= SURE_SCORE):
+            return in_window, None
         if matches or not roi:
             return matches, None
         win_roi = self._resolve_vlm_roi({}, image)
@@ -109,12 +130,13 @@ class ClickMixin:
         cached = self.capture.get_latest()
         if cached is None:
             return {"ok": False, "error": f"'{query}' not found in AT-SPI and no PipeWire frame cached"}
-        matches, roi_fallback = self._find_text_with_roi_fallback(cached.image, query, lang=lang, min_score=min_score, roi=roi)
+        prefer_window = args.get("occurrence") is None  # saved occurrence numbers count matches on the whole screen
+        matches, roi_fallback = self._find_text_with_roi_fallback(cached.image, query, lang=lang, min_score=min_score, roi=roi, prefer_window=prefer_window)
         if not matches:
             return {"ok": False, "error": f"'{query}' not found via AT-SPI or local OCR"}
         below = str(args.get("below") or "").strip()
         if below:
-            below_hits, _ = self._find_text_with_roi_fallback(cached.image, below, lang=lang, min_score=min_score, roi=roi)
+            below_hits, _ = self._find_text_with_roi_fallback(cached.image, below, lang=lang, min_score=min_score, roi=roi, prefer_window=prefer_window)
             if not below_hits:
                 return {"ok": False, "error": f"below anchor '{below}' not found via local OCR"}
             anchor_y = min(h.center[1] for h in below_hits)
@@ -150,6 +172,8 @@ class ClickMixin:
         text = str(step.get("text") or "").strip()
         query = str(step.get("query") or text).strip()
         key = str(step.get("key") or step.get("name") or query).strip()
+        # The learned spot already includes dx/dy, so it gets a key of its own and dx/dy is not added again.
+        spot_key = f"{key}@{dx},{dy}" if key and (dx or dy) else key
         learn = bool(step.get("learn", True))
         context = step.get("context")
         cached = self.capture.get_latest()
@@ -158,7 +182,7 @@ class ClickMixin:
         def _maybe_learn(cx: int, cy: int) -> Optional[str]:
             if not learn or not key:
                 return None
-            saved = self.ui_map.remember(app_id, key, int(cx), int(cy), win_rect=win_rect, image=img, context=context)
+            saved = self.ui_map.remember(app_id, spot_key, int(cx), int(cy), win_rect=win_rect, image=img, context=context)
             return str(saved.get("status")) if saved.get("ok") else None
 
         # 1) AT-SPI (exact, fastest, 0 pixels)
@@ -182,9 +206,13 @@ class ClickMixin:
 
         # 2) ui_map (only stable entries, verified with median RGB + optional template NCC)
         if key:
-            hit = self._ui_map_lookup(app_id, key, win_rect, img, step, default_min_tpl=0.55)
+            hit = self._ui_map_lookup(app_id, spot_key, win_rect, img, step, default_min_tpl=0.55)
+            add_x = add_y = 0
+            if not hit and spot_key != key and not any(step.get(k) for k in ("text", "query", "icon", "hex", "color")):
+                hit = self._ui_map_lookup(app_id, key, win_rect, img, step, default_min_tpl=0.55)  # a spot saved with remember_ui
+                add_x, add_y = dx, dy
             if hit:
-                cx, cy = int(hit["cx"]) + dx, int(hit["cy"]) + dy
+                cx, cy = int(hit["cx"]) + add_x, int(hit["cy"]) + add_y
                 res = self._click_at(cx, cy, button=button, count=count)
                 return {**res, "source": "ui_map", "key": key, "cx": cx, "cy": cy, "coord_mode": hit["coord_mode"]}
 
@@ -416,7 +444,7 @@ class ClickMixin:
                 button=button,
                 count=count,
                 hold_ms=hold_ms,
-                cancel_check=self.safety.is_paused,
+                cancel_check=self._cancel_check(self.epoch.current_epoch if self._active_epoch is None else None),
             )
         else:
             return {"ok": False, "error": "provide mark, element_index, text, x+y, rx+ry, or button"}, None

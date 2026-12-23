@@ -139,6 +139,17 @@ class TextMixin:
         # Accept the aliases models commonly guess; canonical name is "combo".
         return str(step.get("combo") or step.get("keys") or step.get("key") or "")
 
+    @staticmethod
+    def _crop(frame: Any, box: list[int]) -> Any:
+        if hasattr(frame, "crop_rgb"):
+            return frame.crop_rgb(box).copy()
+        x, y, w, h = box
+        return frame.image[y : y + h, x : x + w].copy()
+
+    def _still_shows(self, frame: Any, box: list[int], seen: Any) -> bool:
+        """Is the label still where it was read? A panel that scrolled has another field there now."""
+        return frame is not None and deps.same_pixels(self._crop(frame, box), seen)
+
     def set_fields(self, step: dict) -> dict:
         """Click (or locate by label + dx/dy) a field, then type values via Tab/Enter, or fill multi-label fields."""
         count = max(1, int(step.get("count", 2)))
@@ -207,7 +218,7 @@ class TextMixin:
                 roi_key,
                 dx_val,
                 dy_val,
-                int(step.get("occurrence", 0)),
+                step.get("occurrence"),
                 str(step.get("below", "")).strip().lower(),
             )
             cache = getattr(self, "_label_cache", None)
@@ -220,6 +231,7 @@ class TextMixin:
                 and step.get("use_cache", True)
                 and (time.monotonic() - entry[3]) < 30.0
                 and entry[2] == win_rect
+                and self._still_shows(frame_before, *entry[4])
             ):
                 res = self.execute_step({"op": "click", "x": entry[0], "y": entry[1], "count": count})
                 res["x"], res["y"] = entry[0], entry[1]
@@ -236,10 +248,12 @@ class TextMixin:
                     if step.get(opt_k) is not None:
                         click_args[opt_k] = step[opt_k]
                 res = self.click_text(click_args)
-                if res.get("ok") and "x" in res and "y" in res:
+                box = (res.get("match") or {}).get("box")
+                if res.get("ok") and "x" in res and "y" in res and box and frame_before is not None:
                     if len(cache) >= 64:
                         cache.pop(next(iter(cache)))
-                    cache[label_cache_key] = (int(res["x"]), int(res["y"]), win_rect, time.monotonic())
+                    seen = (box, self._crop(frame_before, box))
+                    cache[label_cache_key] = (int(res["x"]), int(res["y"]), win_rect, time.monotonic(), seen)
         else:
             pt = self._resolve_point(step)
             if pt is None:

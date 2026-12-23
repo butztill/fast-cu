@@ -15,6 +15,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from .batch_helpers import expand_repeat
+from .policy import Denied
+
 SKILLS_DIR = Path.home() / ".local" / "share" / "fast-cu" / "skills"
 # Unused skills expire so one-off workflows do not pile up; pin with keep=true.
 SKILL_TTL_DAYS = float(os.environ.get("FAST_CU_SKILL_TTL_DAYS", "30"))
@@ -168,9 +171,13 @@ class SkillStore:
             return {"ok": False, "error": f"skill '{name}' not found"}
         p = params or {}
         results: list[dict] = []
-        for idx, raw_step in enumerate(skill.get("steps", [])):
-            step = _substitute(raw_step, p)
-            res = execute_step(step)
+        for idx, step in enumerate(expand_repeat(_substitute(skill.get("steps", []), p))):
+            try:
+                res = execute_step(step)
+            except Denied as exc:
+                res = {"ok": False, "denied": True, "error": str(exc)}
+            except Exception as exc:
+                res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             results.append({"step": idx, "op": step.get("op"), "result": res})
             if not res.get("ok", False):
                 return {
@@ -178,6 +185,7 @@ class SkillStore:
                     "skill": skill["name"],
                     "failed_step": idx,
                     "step_def": step,
+                    **({"denied": True} if res.get("denied") else {}),
                     "error": res.get("error", "step failed"),
                     "completed": results[:-1],
                     "hint": "UI state diverged; observe current state, adapt live, and re-save updated skill if needed.",

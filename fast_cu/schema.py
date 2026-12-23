@@ -175,7 +175,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "cu_click_text",
-        "description": "Locate text locally via AT-SPI2 first, then dark-UI-aware Tesseract OCR + fuzzy match on the cached RAM frame (with optional ROI & dx/dy label offset), and click it with 0 cloud vision tokens.",
+        "description": "Locate text locally (active window first, then the rest of the screen) via AT-SPI2 first, then dark-UI-aware Tesseract OCR + fuzzy match on the cached RAM frame (with optional ROI & dx/dy label offset), and click it with 0 cloud vision tokens.",
         "inputSchema": {
             "type": "object",
             "properties": {

@@ -23,7 +23,7 @@ Fast, token-efficient, universal live computer-use MCP server for **KDE Plasma 6
 - Linux with **KDE Plasma 6 (Wayland)** and `xdg-desktop-portal-kde`
 - Python `3.11+` with system bindings: `PyGObject` (`gi`, `GLib`, `Gio`, `Gst`, optional `GstVideo`), `numpy`, `opencv-python` (`cv2`), `Pillow`, `evdev`
 - `tesseract` + `tessdata` (`deu`, `eng`)
-- Optional for `FAST_CU_INPUT=eis`: `gcc`, `pkg-config`, `libei-1.0` headers (to build `fast_cu/libfast_cu_eis.so`)
+- Optional for `FAST_CU_INPUT=eis`: `gcc`, `pkg-config`, `libei-1.0` and `xkbcommon` headers (to build `fast_cu/libfast_cu_eis.so`)
 - Optional for fast JSON serialization: `orjson`
 - Optional for local VLM: `llama-server` (`llama.cpp` with Vulkan/ROCm/CUDA) + a compact VLM such as `GUI-Owl-1.5-4B-Instruct` (`i1-Q4_K_M` + `mmproj-Q8_0`)
 
@@ -31,7 +31,7 @@ Fast, token-efficient, universal live computer-use MCP server for **KDE Plasma 6
 
 ```bash
 gcc -O2 -Wall -Wextra -shared -fPIC fast_cu/eis_shim.c \
-  $(pkg-config --cflags --libs libei-1.0) \
+  $(pkg-config --cflags --libs libei-1.0 xkbcommon) \
   -o fast_cu/libfast_cu_eis.so
 ```
 
