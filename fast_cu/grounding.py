@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import os
 import re
 import subprocess
 from collections import OrderedDict
@@ -48,6 +49,11 @@ def _encode_pgm(gray: np.ndarray) -> bytes:
     arr = np.ascontiguousarray(gray, dtype=np.uint8)
     h, w = arr.shape
     return f"P5\n{w} {h}\n255\n".encode("ascii") + arr.tobytes()
+
+
+def _tesseract_env() -> dict[str, str]:
+    """One OpenMP thread, for the reason given in tess_ffi._one_openmp_thread."""
+    return {**os.environ, "OMP_THREAD_LIMIT": "1"}
 
 
 def _run_tesseract_cached(
@@ -139,13 +145,13 @@ def _ocr_words(
     img_bytes = _encode_pgm(proc_img)
     cmd = ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", "11", "-l", use_lang, "tsv"]
     try:
-        proc = subprocess.run(cmd, input=img_bytes, capture_output=True, timeout=timeout_s, check=False)
+        proc = subprocess.run(cmd, input=img_bytes, capture_output=True, timeout=timeout_s, env=_tesseract_env(), check=False)
     except (subprocess.TimeoutExpired, OSError):
         return []
     if proc.returncode != 0:
         cmd_fb = ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", "11", "-l", detect_default_lang(), "tsv"]
         try:
-            proc = subprocess.run(cmd_fb, input=img_bytes, capture_output=True, timeout=timeout_s, check=False)
+            proc = subprocess.run(cmd_fb, input=img_bytes, capture_output=True, timeout=timeout_s, env=_tesseract_env(), check=False)
         except (subprocess.TimeoutExpired, OSError):
             return []
         if proc.returncode != 0:
@@ -371,7 +377,7 @@ def _run_tesseract_tophat_cached(
     img_bytes = _encode_pgm(proc_img)
     cmd = ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", "11", "-l", use_lang, "tsv"]
     try:
-        proc = subprocess.run(cmd, input=img_bytes, capture_output=True, timeout=timeout_s, check=False)
+        proc = subprocess.run(cmd, input=img_bytes, capture_output=True, timeout=timeout_s, env=_tesseract_env(), check=False)
     except (subprocess.TimeoutExpired, OSError):
         return []
     if proc.returncode != 0:

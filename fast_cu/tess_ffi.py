@@ -7,15 +7,37 @@ cold OCR on Ryzen 5 9600X). Falls back gracefully if libtesseract.so.5 is missin
 from __future__ import annotations
 
 import atexit
+import contextlib
 import ctypes
 import threading
-from typing import Optional
+from typing import Iterator, Optional
 
 import numpy as np
 
 _RIL_WORD = 3
 _OEM_LSTM_ONLY = 1
 _PSM_SPARSE_TEXT = 11
+
+
+@contextlib.contextmanager
+def _one_openmp_thread(lib) -> Iterator[None]:
+    """Keep Tesseract on the calling thread.
+
+    Builds with OpenMP split tiny pieces of work over 4 threads that wait for each other by spinning: not faster
+    on an idle machine, three times the CPU time, and minutes per picture when all cores are busy. Tesseract asks
+    for its 4 threads explicitly, so only the nesting limit stops it. It is set per thread, hence around each call.
+    """
+    try:
+        get_levels, set_levels = lib.omp_get_max_active_levels, lib.omp_set_max_active_levels
+    except AttributeError:  # built without OpenMP
+        yield
+        return
+    before = get_levels()
+    set_levels(0)
+    try:
+        yield
+    finally:
+        set_levels(before)
 
 
 class _TessEngine:
@@ -109,7 +131,9 @@ class _TessEngine:
             lib = self._lib
             api = self._api
             lib.TessBaseAPISetImage(api, arr.ctypes.data, w, h, 1, w)
-            if lib.TessBaseAPIRecognize(api, None) != 0:
+            with _one_openmp_thread(lib):
+                failed = lib.TessBaseAPIRecognize(api, None) != 0
+            if failed:
                 return []
             it = lib.TessBaseAPIGetIterator(api)
             if not it:
