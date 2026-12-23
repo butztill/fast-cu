@@ -15,7 +15,7 @@ from evdev import ecodes
 from PIL import Image, ImageDraw, ImageFont
 
 from fast_cu import grounding, look
-from fast_cu.recorder import _is_shown, _portable, _short_runs, _without_secrets, Entry
+from fast_cu.recorder import _is_shown, _portable, _short_runs, _typed_places, _without_secrets, Entry
 from fast_cu.runtime import FastCuRuntime
 from fast_cu.settings import NEVER
 from fast_cu.skills import SkillStore
@@ -302,6 +302,17 @@ class TestTheRightField(_ReplayTest):
         self.app.reset()
         self.tool("run", params={"pw": "geheim", "city": "Oslo"})
         self.assertEqual(self.app.page, "Stored Martha Jones in Oslo")
+
+    def test_a_scroll_bar_that_fades_out_is_not_where_the_text_went(self):
+        before = np.full((400, 600, 3), 245, np.uint8)
+        after = before.copy()
+        after[100:112, 200:300] = 20
+        text = _typed_places(before, after)
+        self.assertEqual(len(text), 1)
+        after[60:320, 580:597] = 200
+        self.assertEqual(_typed_places(before, after), text)
+        after[60:320, 300:500] = 200  # something opened
+        self.assertEqual(_typed_places(before, after), [])
 
     def test_a_password_that_went_to_an_unknown_place_is_not_typed(self):
         with patch("fast_cu.recorder._typed_places", return_value=[]):

@@ -30,6 +30,7 @@ _POINT = {"x", "y", "rx", "ry", "start_x", "start_y", "anchor", "mark", "element
 _NOT_KEPT = {"require_window", "unguarded_reason", "observe_after", "tree_after", "wait_settled", "effect", "detect_dialog", "epoch", "wx", "wy"}
 _READ_HALF = 12
 _KEEPS_FOCUS = {"ctrl+a", "ctrl+v", "home", "end", "ctrl+home", "ctrl+end", "backspace", "delete", "left", "right"}
+_SCROLL_BAR = 24  # pixels; it may fade out while text is typed
 _ONE_LINE = 48  # pixels; a change this high after typing is the field, a higher one something that opened
 _BRANCHES = ("then", "else", "do", "steps")
 _PLAIN_KEY = re.compile(r"(?:shift\+)?(?:\w|kp\d)$")
@@ -240,9 +241,10 @@ def _typed_places(before: np.ndarray, after: np.ndarray) -> list[landmark.Box]:
     if before.shape != after.shape:
         return []
     changed = (cv2.absdiff(before, after).max(2) > 8).astype(np.uint8)
-    count, _, boxes, _ = cv2.connectedComponentsWithStats(cv2.dilate(changed, np.ones((5, 25), np.uint8)))
+    _, _, boxes, _ = cv2.connectedComponentsWithStats(cv2.dilate(changed, np.ones((5, 25), np.uint8)))
     places = [(int(x) + 12, int(y) + 2, int(x + w) - 12, int(y + h) - 2) for x, y, w, h, _ in boxes[1:]]
-    return places if count <= 5 and all(b - t <= _ONE_LINE for _, t, _, b in places) else []
+    places = [(left, t, right, b) for left, t, right, b in places if right - left > _SCROLL_BAR or b - t <= _ONE_LINE]
+    return places if len(places) <= 4 and all(b - t <= _ONE_LINE for _, t, _, b in places) else []
 
 
 def pack(gray: np.ndarray) -> str:
