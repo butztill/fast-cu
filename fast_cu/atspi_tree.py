@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -134,6 +137,20 @@ def nodes_to_marks(nodes: list[TreeNode], max_marks: int = 40) -> list[Mark]:
     return marks
 
 
+def _reachable_bus(gio: Any) -> str:
+    """Address of the accessibility bus after a test connection; raises if it cannot be reached."""
+    address = os.environ.get("AT_SPI_BUS_ADDRESS")
+    if not address:
+        session = gio.bus_get_sync(gio.BusType.SESSION, None)
+        reply = session.call_sync(
+            "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", None, None, gio.DBusCallFlags.NONE, 3000, None
+        )
+        address = str(reply.unpack()[0])
+    flags = gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
+    gio.DBusConnection.new_for_address_sync(address, flags, None, None).close_sync(None)
+    return address
+
+
 class AtSpiCache:
     """Reads and caches scoped AT-SPI2 trees with diff & semantic action support."""
 
@@ -143,22 +160,40 @@ class AtSpiCache:
         self._last_by_index: dict[int, TreeNode] = {}
         self._last_snapshot_id = 0
         self._atspi = None
+        self._init_lock = threading.Lock()
         self._init_error: Optional[str] = None
+        self._retry_at = 0.0
 
     def _ensure_atspi(self):
-        if self._atspi is not None:
+        """The Atspi library, connected; None if there is none. libatspi ends the whole process when its first
+        connection fails, so the bus is tried before, and the library gets exactly the address that worked."""
+        with self._init_lock:
+            if self._atspi is not None or time.monotonic() < self._retry_at:
+                return self._atspi
+            try:
+                import gi
+
+                gi.require_version("Atspi", "2.0")
+                from gi.repository import Atspi, Gio
+
+                before = os.environ.get("AT_SPI_BUS_ADDRESS")
+                os.environ["AT_SPI_BUS_ADDRESS"] = _reachable_bus(Gio)
+                try:
+                    Atspi.init()
+                finally:
+                    if before is None:
+                        del os.environ["AT_SPI_BUS_ADDRESS"]  # programs started later must ask for themselves
+                    else:
+                        os.environ["AT_SPI_BUS_ADDRESS"] = before
+                self._atspi, self._init_error = Atspi, None
+            except Exception as exc:
+                self._init_error = str(exc)
+                self._retry_at = time.monotonic() + 10.0  # the service may come back
             return self._atspi
-        try:
-            import gi
 
-            gi.require_version("Atspi", "2.0")
-            from gi.repository import Atspi
-
-            self._atspi = Atspi
-            return Atspi
-        except Exception as exc:
-            self._init_error = str(exc)
-            return None
+    @property
+    def error(self) -> Optional[str]:
+        return self._init_error
 
     @property
     def available(self) -> bool:

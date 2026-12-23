@@ -24,6 +24,7 @@
 - **Searching for a text that is not on the screen is several times faster** on light pages, and `servo_scroll_to` reads only the window under the pointer.
 - `cu_click` with a position and `hold_ms` holds the button; before, it clicked at once.
 - Typing by paste puts a copied image back (needs `wl-clipboard`).
+- **No crash when KDE's accessibility service cannot be reached**: its library ends the whole program then, so the server stopped at the first click on a text. The connection is now tried first; without it, texts are found by OCR, and `cu_status` shows `atspi_error`.
 - `focus_window` says when a window did not come to the front, regions beyond the edge of the screen are cut instead of moved, the screen-share session is closed on every stop, and malformed `params` no longer end the server's reader.
 
 ## 1.8.0 — Watching in the background, for as long as wanted

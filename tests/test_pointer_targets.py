@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import sys
+import types
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,12 +14,15 @@ from unittest.mock import patch
 import numpy as np
 
 from fast_cu import kwin_bridge
+from fast_cu.atspi_tree import AtSpiCache
 from fast_cu.capture import PipeWireFrameCache
 from fast_cu.kwin_bridge import focus_window_kwin  # by name: test_core replaces it in its module
 from fast_cu.policy import Denied
 from fast_cu.rpc import serve
 from fast_cu.runtime import FastCuRuntime
 from fast_cu.vision import roi_edges
+
+_ensure_atspi = AtSpiCache._ensure_atspi  # test_core replaces it for all tests
 
 
 def _win(app: str, x: int, y: int, w: int, h: int, stack: int, **more) -> dict:
@@ -222,6 +228,50 @@ class TestFocus(unittest.TestCase):
             self.assertIn("stays active", res["error"])
             self.assertTrue(focus_window_kwin("kate")["ok"])
             self.assertIn("no window", focus_window_kwin("gimp")["error"])
+
+
+class TestAccessibilityBus(unittest.TestCase):
+    """libatspi ends the process if its first connection fails, so it must not be called before the bus answered."""
+
+    def setUp(self):
+        patcher = patch.object(AtSpiCache, "_ensure_atspi", _ensure_atspi)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _snapshot(self, connect) -> tuple[AtSpiCache, list]:
+        inits: list = []
+        atspi = SimpleNamespace(init=lambda: inits.append(os.environ["AT_SPI_BUS_ADDRESS"]), get_desktop=lambda _i: None)
+        gio = SimpleNamespace(
+            BusType=SimpleNamespace(SESSION=2),
+            DBusCallFlags=SimpleNamespace(NONE=0),
+            DBusConnectionFlags=SimpleNamespace(AUTHENTICATION_CLIENT=1, MESSAGE_BUS_CONNECTION=8),
+            DBusConnection=SimpleNamespace(new_for_address_sync=connect),
+            bus_get_sync=lambda *_a: SimpleNamespace(call_sync=lambda *_b: SimpleNamespace(unpack=lambda: ("unix:path=/x",))),
+        )
+        gi = types.ModuleType("gi")
+        gi.require_version = lambda *_a: None
+        repository = types.ModuleType("gi.repository")
+        repository.Atspi, repository.Gio = atspi, gio
+        cache = AtSpiCache()
+        with patch.dict(sys.modules, {"gi": gi, "gi.repository": repository}), patch.dict(os.environ):
+            os.environ.pop("AT_SPI_BUS_ADDRESS", None)
+            self.assertEqual(cache.snapshot(), [])
+            self.assertNotIn("AT_SPI_BUS_ADDRESS", os.environ)  # programs started later ask for themselves
+        return cache, inits
+
+    def test_an_unreachable_bus_is_not_given_to_the_library(self):
+        def refuse(*_args):
+            raise OSError("Could not connect: Connection refused")
+
+        cache, inits = self._snapshot(refuse)
+        self.assertEqual(inits, [])
+        self.assertFalse(cache.available)
+        self.assertIn("refused", cache.error)
+
+    def test_the_library_gets_the_address_that_answered(self):
+        cache, inits = self._snapshot(lambda *_a: SimpleNamespace(close_sync=lambda _c: None))
+        self.assertEqual(inits, ["unix:path=/x"])
+        self.assertTrue(cache.available)
 
 
 class TestServe(unittest.TestCase):

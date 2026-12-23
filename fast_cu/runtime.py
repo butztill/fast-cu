@@ -424,6 +424,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
             "uinput": self.uinput.status(),
             "eis": self.eis.status(),
             "atspi_available": self.atspi.available,
+            "atspi_error": self.atspi.error or "",
             "tesseract_available": deps.tesseract_available(),
             "saved_skills": len(self.skills.list_skills()),
             "saved_icons": len(self.icons.list_icons()),
