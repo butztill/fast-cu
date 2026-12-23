@@ -894,6 +894,7 @@ def _op_focus_window(rt: Any, step: dict, deps: Any) -> dict:
     match_target = target[6:].strip() if is_title else target
     if not match_target:
         return {"ok": False, "error": 'focus_window target must not be empty'}
+    rt._refuse_raising(target)
     if req_win:
         req_is_title = req_win.lower().startswith("title:")
         req_val = req_win[6:].strip() if req_is_title else req_win

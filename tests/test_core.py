@@ -17,6 +17,7 @@ from fast_cu.atspi_tree import TreeNode, compute_tree_diff, nodes_to_marks
 from fast_cu.grounding import fuzzy_find_boxes, parse_tesseract_tsv
 from fast_cu.hybrid import dbus_action, resolve_palette
 from fast_cu.server import FastCuRuntime, handle_jsonrpc
+from fast_cu.settings import Settings
 from fast_cu.skills import SkillStore
 from fast_cu.vision import (
     Mark,
@@ -52,7 +53,7 @@ def setUpModule():
     tmp_policy.write_text("allow_unguarded = true\n")
     _TMP_FILES.extend([tmp_pause, tmp_status, tmp_highlight, Path(tempfile.gettempdir()) / f"fast_cu_test_policy_{os.getpid()}.toml"])
     _ACCESS_PATCHES.extend([
-        patch.dict(os.environ, {"FAST_CU_POLICY": str(tmp_policy)}),
+        patch.dict(os.environ, {"FAST_CU_POLICY": str(tmp_policy), "FAST_CU_SETTINGS": str(tmp_policy.with_name(f"fast_cu_test_{os.getpid()}_settings.json"))}),
         patch("fast_cu.deps.ask_user", return_value=False),
         patch("fast_cu.deps.CONFIRM_LOCK", Path(str(tmp_status) + ".confirm")),
         patch("os.access", side_effect=lambda p, m, *a, **k: False if str(p) == "/dev/uinput" else real_access(p, m, *a, **k)),
@@ -1654,7 +1655,7 @@ class TestServerJsonRpc(unittest.TestCase):
         from fast_cu import deps, local_vlm
 
         rt, _ = self._rt_with_fake_input()
-        rt._active_app_id = lambda: "app.main"  # the gate must not consume the window sequence below
+        rt._active_window = lambda: {"app_id": "app.main"}  # the gate must not consume the window sequence below
         # (a) detect_dialog works with flat active_window_kwin() dict
         seq = iter([
             {"app_id": "app.main", "caption": "Main"},
@@ -2959,6 +2960,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
                 self.scrolls = 0
                 self.key_up_calls = 0
             def _ensure_rel_open(self): return True
+            def cursor(self): return None
             def scroll(self, dy=0, dx=0):
                 self.scrolls += 1
                 rt.epoch.cancel("Esc during scroll")
@@ -3243,7 +3245,7 @@ class TestUserSteersWhileWorking(unittest.TestCase):
 
         tmp = Path(tempfile.mkdtemp(prefix="fast_cu_steer_"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        for p in (patch("fast_cu.safety.QUIET_S", 0.4), patch.object(runtime_mod, "_USER_WAIT_S", 1.5)):
+        for p in (patch("fast_cu.settings.load", return_value=Settings(quiet_s=0.4)), patch.object(runtime_mod, "_USER_WAIT_S", 1.5)):
             p.start()
             self.addCleanup(p.stop)
         self.rt = rt = FastCuRuntime()
@@ -3447,8 +3449,9 @@ class TestServeLoop(unittest.TestCase):
 
         def handle(name, args):
             if name != "cu_batch":
+                res = real(name, args)
                 stopped.set()
-                return real(name, args)
+                return res
             ran.append(args["n"])
             epoch = rt.epoch.current_epoch
             started.set()
@@ -3910,7 +3913,7 @@ class TestPolicy(unittest.TestCase):
         rt = server.FastCuRuntime()
         rt.policy = Policy(**policy)
         rt.safety.check = lambda: None
-        rt._active_app_id = lambda: app
+        rt._active_window = lambda: {"app_id": app}
         rt._active_matches = lambda w, refocus=True: (True, {"app_id": app})
         return rt
 

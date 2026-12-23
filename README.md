@@ -79,6 +79,25 @@ On first run, call `cu_start_stream` once. KDE Plasma displays a single ScreenCa
 
 ## Policy and confirmation
 
+### Settings window
+
+The menu button in the overlay (or `./fast-cu-toggle settings`) opens a window with a permission for each app. Changes apply from the agent's next input on, without a restart:
+
+| Permission | Clicks and keys in this app |
+|---|---|
+| Standard | as described under [Policy file](#policy-file); the window shows what that means for the app |
+| Immer nachfragen (always ask) | like Standard, plus a question before every Enter |
+| Frei (free) | no questions, not even before delete, send or pay |
+| Nie anfassen (never touch) | refused |
+
+The same window sets how long the agent waits after you used the mouse (3 seconds by default). A permission set there wins over the lists in `policy.toml`.
+
+What counts is the window where a click, scroll, or the start or end of a drag lands, not only the active one: a visible password manager next to the browser is out of reach. A menu or dialog belongs to the window that opened it. Accessibility actions and bringing a window to the front are covered too. Moving the pointer across a window is not refused, and the agent can still see never-touch apps in screenshots.
+
+The agent cannot use the overlay or the settings window, and it holds still while you are in there. The window closes after 2 minutes without use. The settings lie in `~/.config/fast-cu/settings.json` (or `$FAST_CU_SETTINGS`) with a signature. If anything else edits or deletes that file, all input is refused until you open the settings and reset them. This stops an agent that edits the file with a shell or a text editor; it cannot stop a program that runs as you and forges the signature on purpose.
+
+### Policy file
+
 `~/.config/fast-cu/policy.toml` (or `$FAST_CU_POLICY`) is read when the server starts. Every key is optional; these are the defaults, lists shortened:
 
 ```toml
@@ -93,11 +112,13 @@ confirm_timeout_s = 60     # no answer means no
 
 A list you set replaces the default list. A file that cannot be parsed or has an unknown key refuses all input.
 
-A `zenity` dialog with "Deny" preselected appears for: Enter (or typing that submits) in a `confirm_apps` app, Enter in a browser when the page looks risky, `ctrl+enter` and `shift+delete` anywhere, and left clicks where the text under the pointer matches the word list. Without `zenity` these actions are refused.
+A `zenity` dialog with "Deny" preselected appears for: Enter (or typing that submits) in a `confirm_apps` app, Enter in a browser when the page looks risky, `ctrl+enter` and `shift+delete` anywhere, and left clicks, with or without coordinates, where the text under the pointer matches the word list. A drag or stroke so short that it may be a click counts as one. Without `zenity` these actions are refused.
 
-**Enter in a browser** goes through unasked when the address bar or a search field has just been focused (`ctrl+l`, `ctrl+t`, `ctrl+k`, `ctrl+f`, or a click on a field that reads "Search"). Otherwise fast-cu reads the window and asks if it shows an order, pay, send, publish, transfer or delete button, if the title names a chat site (WhatsApp, Discord, ...), or if nothing can be read, for example because the screen stream is not running. To be asked on every Enter, add the browser to `confirm_apps`.
+**Enter in a browser** goes through unasked when the address bar or a search field has just been focused (`ctrl+l`, `ctrl+t`, `ctrl+k`, `ctrl+f`, or a click on a field that reads "Search"). Otherwise fast-cu reads the window and asks if it shows an order, pay, send, publish, transfer or delete button, if the title names a chat site (WhatsApp, Discord, ...), or if nothing can be read, for example because the screen stream is not running. To be asked on every Enter, set the browser to "Immer nachfragen" in the settings window.
 
-Limits: icon-only buttons are not recognised, nor are risky buttons scrolled out of view, Space on a focused button, or Enter in other apps outside `confirm_apps`. Screenshots of blocked apps are not prevented. This governs fast-cu only: an agent that also has a shell can edit the file or send input by other means.
+Reading the text under the pointer takes up to about 80 ms where the picture changes with every click, as in games; "Frei" skips it.
+
+Limits: icon-only buttons are not recognised, nor are risky buttons scrolled out of view, Space on a focused button, or Enter in other apps outside `confirm_apps`. This governs fast-cu only: an agent that also has a shell can edit the file or send input by other means.
 
 ## Environment Variables
 
@@ -114,6 +135,7 @@ Limits: icon-only buttons are not recognised, nor are risky buttons scrolled out
 | `FAST_CU_ALLOW_AGENT_RESUME` | Set `1` to expose `cu_resume` to agents (hidden by default) |
 | `FAST_CU_ALLOW_CLIPBOARD_READ` | Set `1` to allow `clipboard_get` to return clipboard text (length-only by default) |
 | `FAST_CU_NO_OVERLAY` / `FAST_CU_NO_TAKEOVER` / `FAST_CU_NO_AUTO_LLAMA` | Disable overlay pill / evdev watchdog / automatic `llama-server` spawn |
+| `FAST_CU_POLICY` / `FAST_CU_SETTINGS` | Other places for `policy.toml` and `settings.json` |
 | `FAST_CU_MONITOR_ALL` | Set `1` to watch virtual mice in addition to physical `evdev` mice |
 | `FAST_CU_EVAL_DIR` | Screenshot directory for `bench/vlm_eval.py` |
 
@@ -121,7 +143,7 @@ Limits: icon-only buttons are not recognised, nor are risky buttons scrolled out
 
 - **Desktop overlay pill:** Starts automatically with the server (or run `./fast-cu-overlay` standalone). Click to toggle pause/resume.
 - **KDE global shortcut:** Bind `./fast-cu-toggle` in *System Settings → Shortcuts* (e.g. `Pause` or `Ctrl+Alt+P`).
-- **Physical takeover:** Using your mouse or keyboard while the agent acts stops the action. Once you have been quiet for 3 seconds, the agent is told to look at the screen again and carries on by itself. To stop it for good, use the pause button or shortcut. The mouse is usually readable; most systems do not let your account read the keyboard, and then typing alone does not stop the agent. Adding yourself to the `input` group changes that, but lets every program you run read all your keystrokes. If you stay active, a call returns after about 20 seconds and the agent has to call again.
+- **Physical takeover:** Using your mouse or keyboard while the agent acts stops the action. Once you have been quiet for 3 seconds (adjustable in the settings window), the agent is told to look at the screen again and carries on by itself. To stop it for good, use the pause button or shortcut. The mouse is usually readable; most systems do not let your account read the keyboard, and then typing alone does not stop the agent. Adding yourself to the `input` group changes that, but lets every program you run read all your keystrokes. If you stay active, a call returns after about 20 seconds and the agent has to call again.
 - **Message to the agent:** Click "Nachricht" in the overlay, or bind `./fast-cu-toggle note` to a shortcut. The agent holds still while you type; Enter sends, Esc closes. A running action stops and its result carries your text as `user_note`; otherwise it comes with the agent's next fast-cu call (the overlay says "noch ungelesen" until then, because an MCP server cannot wake an agent). It goes to the agent that used fast-cu last. Text on the screen cannot end up in `user_note`, and a message never answers a confirmation dialog. For a second after a message, further input is refused, so that agents which run many calls from one script stop and read it. Such an agent (seen with Codex) may end its turn there; tell it to continue.
 - **MCP tools:** `cu_pause` (and `cu_resume` when explicitly enabled).
 

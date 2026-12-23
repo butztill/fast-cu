@@ -18,10 +18,10 @@ class TextMixin:
     def type_text(self, args: dict) -> dict:
         text = str(args.get("text", "")).replace("\r\n", "\n").replace("\r", "\n")
         self._gate("input")  # the EIS typing path does not go through UInputController
-        if not self._approved and ("\n" in text or args.get("submit")) and self.policy.confirm:
-            app = self._active_app_id()
-            risk = "submit" if self.policy.confirm_app(app) else self._enter_risk(app)
-            if risk and not self.policy.blocked(app):
+        if not self._approved and ("\n" in text or args.get("submit")) and self.policy.asks(*self._active_names()):
+            app, desktop = self._active_names()
+            risk = "submit" if self.policy.confirm_app(app, desktop) else self._enter_risk(app)
+            if risk:
                 self._confirm(f"type and {risk}: {text[:200]}", app)
                 self._approved = True
                 try:
