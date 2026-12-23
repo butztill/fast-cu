@@ -609,22 +609,6 @@ def wait_cursor_pos_update(timeout_s: float = 0.03, after_seq: Optional[int] = N
         return _CURSOR_POS
 
 
-def find_window_kwin(query: str) -> Optional[dict]:
-    q = query.strip().casefold()
-    if not q:
-        return None
-    if q == "active":
-        return active_window_kwin()
-    wins = list_windows_kwin()
-    for w in wins:
-        if q == (w.get("app_id") or "").casefold():
-            return w
-    for w in wins:
-        if q in (w.get("caption") or "").casefold() or q in (w.get("app_id") or "").casefold():
-            return w
-    return None
-
-
 def focus_window_kwin(query: str, timeout_s: float = 1.5, class_only: bool = False, force: bool = False) -> dict:
     """Activate a window matching app_id or caption via KWin 6 scripting."""
     q_cmp = query.strip().casefold()
@@ -665,12 +649,16 @@ for (var i = 0; i < wins.length; i++) {{
             hay = f"{win.get('app_id', '')} {win.get('caption', '')}".casefold()
             if query.strip().casefold() in (str(win.get("app_id", "")).casefold() if class_only else hay):
                 return {"ok": True, "window": win}
-    else:
+    win = None
+    for _ in range(4):
         time.sleep(0.08)
-    win = find_window_kwin(query)
-    if win and win.get("active"):
-        return {"ok": True, "window": win}
-    return {"ok": win is not None, "window": win}
+        found = [w for w in list_windows_kwin() if q_cmp in f"{w.get('app_id', '')} {'' if class_only else w.get('caption', '')}".casefold()]
+        if active := next((w for w in found if w.get("active")), None):
+            return {"ok": True, "window": active}
+        win = next(iter(found), None)
+        if win is None:
+            return {"ok": False, "window": None, "error": f"no window matches '{query}'"}
+    return {"ok": False, "window": win, "error": f"'{query}' was asked to come to the front, but another window stays active"}
 
 
 if __name__ == "__main__":

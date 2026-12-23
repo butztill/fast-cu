@@ -17,6 +17,8 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from .vision import roi_edges
+
 # Tiny LRU cache keyed by (blake2b(raw_image_bytes), shape, lang, min_conf).
 # Eliminates repeated ~25ms libtesseract calls when batches run multiple checks on the same frame.
 _OCR_CACHE: "OrderedDict[tuple, list[tuple[str, int, int, int, int, float]]]" = OrderedDict()
@@ -461,12 +463,7 @@ def find_text_in_image(
     work_img = image
     ox, oy = offset
     if roi and len(roi) == 4:
-        rx, ry, rw, rh = [int(v) for v in roi]
-        ih, iw = image.shape[:2]
-        x0 = max(0, min(iw - 1, rx))
-        y0 = max(0, min(ih - 1, ry))
-        x1 = max(x0 + 1, min(iw, x0 + max(1, rw)))
-        y1 = max(y0 + 1, min(ih, y0 + max(1, rh)))
+        x0, y0, x1, y1 = roi_edges(image.shape[1], image.shape[0], roi)
         work_img = image[y0:y1, x0:x1]
         ox += x0
         oy += y0
@@ -547,12 +544,7 @@ def ocr_extract_marks(
     work_img = image
     ox, oy = 0, 0
     if roi and len(roi) == 4:
-        rx, ry, rw, rh = [int(v) for v in roi]
-        ih, iw = image.shape[:2]
-        x0 = max(0, min(iw - 1, rx))
-        y0 = max(0, min(ih - 1, ry))
-        x1 = max(x0 + 1, min(iw, x0 + max(1, rw)))
-        y1 = max(y0 + 1, min(ih, y0 + max(1, rh)))
+        x0, y0, x1, y1 = roi_edges(image.shape[1], image.shape[0], roi)
         work_img = image[y0:y1, x0:x1]
         ox, oy = x0, y0
 
@@ -633,12 +625,7 @@ def ocr_read_text(
     """Read text from an image/ROI in reading order (unlike ocr_extract_marks which sorts by conf)."""
     work_img = image
     if roi and len(roi) == 4:
-        rx, ry, rw, rh = [int(v) for v in roi]
-        ih, iw = image.shape[:2]
-        x0 = max(0, min(iw - 1, rx))
-        y0 = max(0, min(ih - 1, ry))
-        x1 = max(x0 + 1, min(iw, x0 + max(1, rw)))
-        y1 = max(y0 + 1, min(ih, y0 + max(1, rh)))
+        x0, y0, x1, y1 = roi_edges(image.shape[1], image.shape[0], roi)
         work_img = image[y0:y1, x0:x1]
 
     roi_k = (x0, y0) if roi and len(roi) == 4 else (0, 0)

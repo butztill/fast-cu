@@ -15,6 +15,7 @@ import numpy as np
 
 from . import __version__, deps, grounding, kwin_bridge
 from .atspi_tree import AtSpiCache
+from .batch_helpers import window_hit
 from .capture import PipeWireFrameCache
 from .eis_input import EisPointer
 from .fast_start import EpochController, PrefetchManager
@@ -83,6 +84,8 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         self._batch_saved_clip: Optional[str] = None
         self._last_marks: dict[int, dict] = {}
         self._prev_tree_nodes: list = []
+        self._batch_require_window = ""
+        self._call_require_window = ""
 
     def user_wants_stop(self) -> bool:
         """The user wrote a note, or is writing one: the running call has to end now."""
@@ -220,7 +223,9 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         elif kind in ("click", "drag", "scroll"):
             spot = self.uinput._to_logical(x, y) if x is not None and y is not None else self.uinput.cursor()
             if spot is not None:
-                win = self._refuse_at(spot, dx, dy) or win
+                landed = self._refuse_at(spot, dx, dy)
+                self._refuse_other_window(landed, win)
+                win = landed or win
         app, desktop = str(win.get("app_id") or ""), str(win.get("desktop") or "")
         if nested or self._approved or not self.policy.asks(app, desktop):
             return
@@ -252,6 +257,16 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
                 self._refuse(w, "" if w.get("active") else "nothing was sent, another window lies at that position: ")
                 first = first or (w if stacked and end is spot else None)
         return first
+
+    def _refuse_other_window(self, landed: Optional[dict], active: dict) -> None:
+        """With require_window, the pointer may not act in another app's window that lies beside or over the required one.
+        Menus count as the window that opened them, and panels, the desktop and dialogs of the active window stay open."""
+        want = self._batch_require_window or self._call_require_window
+        if not want or not landed or not landed.get("target") or landed.get("active") or window_hit(want, landed):
+            return
+        app = str(landed.get("app_id") or "")
+        if app and app != active.get("app_id") and not any(p["app_id"] == active.get("app_id") for p in landed.get("parents") or []):
+            raise Denied(f"nothing was sent: a window of '{app}' lies at that position, not '{want}'. Pass the window you mean as require_window")
 
     def _still_there(self, spot: tuple[float, float], dx: int, dy: int, app: str) -> None:
         """After the user said yes: the same app must still lie there. The dialog itself needs a moment to go."""

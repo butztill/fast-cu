@@ -210,6 +210,11 @@ def serve(runtime: FastCuRuntime, lines: Any, out: Any) -> None:
                 try:
                     req = json.loads(raw)
                     method, params = req.get("method"), req.get("params") or {}
+                    if not isinstance(params, dict):  # this thread must survive whatever a client sends
+                        rid = req.get("id")
+                        if rid is not None:
+                            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "params must be an object"}})
+                        continue
                 except (json.JSONDecodeError, AttributeError):
                     continue
                 if method == "notifications/cancelled":  # e.g. the user pressed Esc in the client

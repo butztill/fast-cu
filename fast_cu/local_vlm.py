@@ -19,7 +19,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
-from .vision import compute_frame_diff_ratio, count_changed_pixels, encode_jpeg_base64
+from .vision import compute_frame_diff_ratio, count_changed_pixels, encode_jpeg_base64, roi_edges
 
 _COORD_RE = re.compile(r"\(?\s*(\d{1,4})\s*[,; ]\s*(\d{1,4})\s*\)?")
 _YES_RE = re.compile(r"\b(yes|true|ja|wahr)\b", re.IGNORECASE)
@@ -108,12 +108,7 @@ def vlm_status() -> dict:
 def _crop_roi(image: np.ndarray, roi: Optional[list[int]]) -> tuple[np.ndarray, int, int]:
     if not roi or len(roi) != 4:
         return image, 0, 0
-    rx, ry, rw, rh = [int(v) for v in roi]
-    ih, iw = image.shape[:2]
-    x0 = max(0, min(iw - 1, rx))
-    y0 = max(0, min(ih - 1, ry))
-    x1 = max(x0 + 1, min(iw, x0 + max(1, rw)))
-    y1 = max(y0 + 1, min(ih, y0 + max(1, rh)))
+    x0, y0, x1, y1 = roi_edges(image.shape[1], image.shape[0], roi)
     return image[y0:y1, x0:x1], x0, y0
 
 

@@ -91,7 +91,7 @@ TOOLS: list[dict[str, Any]] = [
                 "ry": {"type": "integer"},
                 "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
                 "count": {"type": "integer", "default": 1},
-                "hold_ms": {"type": "integer", "default": 0},
+                "hold_ms": {"type": "integer", "default": 0, "description": "Keep the button down this long; with x/y, rx/ry or mark, or alone at the pointer."},
                 "delivery": {"type": "string", "enum": ["pointer", "pen"], "default": "pointer"},
                 "observe_after": {"type": "string", "enum": ["none", "dirty", "full", "window", "roi", "som"], "default": "none"},
                 "tree_after": {"type": "string", "enum": ["none", "diff", "minimal"], "default": "none"},

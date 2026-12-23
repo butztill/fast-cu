@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .capture import CACHE_DIR
+from .vision import roi_edges
 
 HIGHLIGHT_FILE = CACHE_DIR / "highlight_state.json"
 
@@ -231,10 +232,7 @@ def compute_frame_sig(cached: Any, win_rect: Optional[dict[str, Any]] = None) ->
                 return None
             if roi is not None:
                 h, w = img.shape[:2]
-                x0 = max(0, min(w - 1, roi[0]))
-                y0 = max(0, min(h - 1, roi[1]))
-                x1 = max(x0 + 1, min(w, x0 + max(1, roi[2])))
-                y1 = max(y0 + 1, min(h, y0 + max(1, roi[3])))
+                x0, y0, x1, y1 = roi_edges(w, h, roi)
                 sub = img[y0:y1:16, x0:x1:16]
             else:
                 sub = img[::16, ::16]

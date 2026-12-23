@@ -14,6 +14,8 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from .vision import roi_edges
+
 ICONS_DIR = Path.home() / ".local" / "share" / "fast-cu" / "icons"
 
 
@@ -85,12 +87,7 @@ class IconStore:
         work = image
         ox, oy = 0, 0
         if roi and len(roi) == 4:
-            rx, ry, rw, rh = [int(v) for v in roi]
-            ih, iw = image.shape[:2]
-            x0 = max(0, min(iw - 1, rx))
-            y0 = max(0, min(ih - 1, ry))
-            x1 = max(x0 + 1, min(iw, x0 + max(1, rw)))
-            y1 = max(y0 + 1, min(ih, y0 + max(1, rh)))
+            x0, y0, x1, y1 = roi_edges(image.shape[1], image.shape[0], roi)
             work = image[y0:y1, x0:x1]
             ox, oy = x0, y0
         work_src = work if use_color else cv2.cvtColor(work, cv2.COLOR_RGB2GRAY)
