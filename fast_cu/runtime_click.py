@@ -8,9 +8,8 @@ import numpy as np
 
 from . import deps, kwin_bridge
 from .batch_helpers import window_hit
+from .grounding import SURE_SCORE
 from .servo import servo_drag, servo_hold_until, servo_scroll_to
-
-_SURE_SCORE = 0.85  # what the text finder gives when the text itself is there, perhaps with more around it
 
 
 class ClickMixin:
@@ -59,10 +58,10 @@ class ClickMixin:
         in_window: list[Any] = []
         if not roi and prefer_window and (win_roi := self._resolve_vlm_roi({}, image)):
             in_window = deps.find_text_in_image(image, query, lang=lang, min_score=min_score, roi=win_roi)
-            if in_window and in_window[0].score >= _SURE_SCORE:
+            if in_window and in_window[0].score >= SURE_SCORE:
                 return in_window, None
         matches = deps.find_text_in_image(image, query, lang=lang, min_score=min_score, roi=roi)
-        if in_window and not (matches and matches[0].score >= _SURE_SCORE):
+        if in_window and not (matches and matches[0].score >= SURE_SCORE):
             return in_window, None
         if matches or not roi:
             return matches, None

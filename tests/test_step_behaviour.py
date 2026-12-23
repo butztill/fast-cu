@@ -89,6 +89,20 @@ class TestFindingText(_StepTest):
             self.assertTrue(self.rt.click_text({"text": "Zebra tools", "dx": 1})["ok"])
             self.assertGreater(self.clicks[-1][0], 800)
 
+    @unittest.skipUnless(Path(_FONT).exists(), "needs DejaVu Sans")
+    def test_light_menu_on_a_dark_screen(self):
+        font = ImageFont.truetype(_FONT, 13)
+        for left in (300, 701):  # the menu opens in one place, then in another
+            picture = Image.new("RGB", (1920, 1080))
+            draw = ImageDraw.Draw(picture)
+            draw.rectangle((left, 300, left + 190, 395), fill=(239, 239, 239))
+            draw.rectangle((900, 600, 1300, 800), fill=(239, 239, 239))
+            for text, x, y in (("Open file", left + 28, 306), ("Zebra tools", left + 28, 335), ("Rename all", left + 28, 364), ("Zebra", 930, 620), ("Hold", 1100, 620)):
+                draw.text((x, y), text, fill=(35, 38, 41), font=font)
+            hits = grounding.find_text_in_image(np.asarray(picture).copy(), "Rename all")
+        self.assertEqual(hits[0].text, "Rename all")
+        self.assertAlmostEqual(hits[0].center[1], 372, delta=6)
+
     def test_smart_click_offset_is_added_once(self):
         self.show(("Width", 100, 100), ("120", 300, 100))
         for _ in range(4):  # the spot counts as learned after two clicks
