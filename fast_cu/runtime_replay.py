@@ -13,7 +13,7 @@ from typing import Any, Optional
 from . import deps, grounding, landmark, look
 from .batch_helpers import window_hit
 from .policy import Denied
-from .recorder import NOTE, Entry, _portable_condition, brief, unpack, window_changed
+from .recorder import CHANGED, NOTE, Entry, _portable_condition, brief, unpack, window_changed
 
 _REACT_S = 6.0  # for a window to open, a page to load, a button to appear
 _RAISE_AFTER_S = 1.0  # a window that the last step opened comes by itself
@@ -189,13 +189,14 @@ class ReplayMixin:
                 return {"ok": False, "error": why}
             if note.get("typed") == [] and filled:
                 return {"ok": False, "error": "it is unknown which field this went to when it was recorded; click into the field and type it"}
-        before, rect = self.capture.get_latest(), self._active_app_and_rect({})[1]
+        before, cursor = self.capture.get_latest(), self.pointer_at()
+        rect = self._active_app_and_rect({})[1]
         res = self.execute_step(step)
         # The next picture shows by itself whether this step worked. Where none follows, the screen has to react as it did.
         if res.get("ok") and note.get("changes") and "look" not in ((following or {}).get(NOTE) or {}) and before is not None and rect:
             def _unchanged() -> str:
                 now = self.capture.get_latest()
-                return "" if now is not None and window_changed(before.image, now.image, rect) else "nothing changed on the screen, unlike when it was recorded"
+                return "" if now is not None and window_changed(before.image, now.image, rect, (cursor, self.pointer_at()), CHANGED // 2) else "nothing changed on the screen, unlike when it was recorded"
             if why := self._wait_for(_unchanged, _REACT_S):
                 return {**res, "ok": False, "error": why}
         return res

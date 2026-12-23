@@ -15,7 +15,7 @@ from evdev import ecodes
 from PIL import Image, ImageDraw, ImageFont
 
 from fast_cu import grounding, look
-from fast_cu.recorder import _is_shown, _portable, _short_runs, _typed_places, _without_secrets, Entry
+from fast_cu.recorder import _is_shown, _portable, _short_runs, _typed_places, _without_secrets, Entry, window_changed
 from fast_cu.runtime import FastCuRuntime
 from fast_cu.settings import NEVER
 from fast_cu.skills import SkillStore
@@ -313,6 +313,18 @@ class TestTheRightField(_ReplayTest):
         self.assertEqual(_typed_places(before, after), text)
         after[60:320, 300:500] = 200  # something opened
         self.assertEqual(_typed_places(before, after), [])
+
+    def test_the_frame_of_a_selected_field_is_a_reaction_the_pointer_is_not(self):
+        rect = {"x": 40, "y": 30, "w": 1500, "h": 1000}
+        before = np.full((1100, 1600, 3), 245, np.uint8)
+        moved = before.copy()
+        moved[300:318, 400:412] = 0
+        tips = ((900, 700), (400, 300))
+        self.assertFalse(window_changed(before, moved, rect, tips))
+        moved[309:327, 330] = 0  # the text cursor blinks
+        self.assertFalse(window_changed(before, moved, rect, tips))
+        moved[301, 321:620] = moved[333, 321:620] = (30, 110, 220)
+        self.assertTrue(window_changed(before, moved, rect, tips))
 
     def test_a_password_that_went_to_an_unknown_place_is_not_typed(self):
         with patch("fast_cu.recorder._typed_places", return_value=[]):

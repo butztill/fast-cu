@@ -11,7 +11,7 @@ import difflib
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 import cv2
 import numpy as np
@@ -21,7 +21,7 @@ from . import deps, grounding, landmark, look
 NOTE = "recorded"  # key in a saved step: where it happened and what the place looked like
 MAX_STEPS = 200
 _IDLE_S = 900.0  # after this long without a step, the next one starts a new recording
-CHANGED = 0.002  # share of the window's pixels, as in wait_for_dirty
+CHANGED = 60  # pixels; more than a blinking text cursor
 _KEPT_CHECKS = {"wait_for_text", "assert_text", "assert_window", "focus_window"}
 _CLICKS = {"click", "click_text", "click_ui", "smart_click", "click_color", "click_icon", "click_vlm"}
 _AT_A_POINT = {"move", "scroll", "drag_relative", "stroke", "set_fields"}
@@ -49,6 +49,7 @@ class Entry:
     wide: Optional[np.ndarray] = None
     look_at: tuple[int, int] = (0, 0)
     wide_at: tuple[int, int] = (0, 0)
+    cursor: Optional[tuple[int, int]] = None  # where the pointer is in `before`
     pointer: Optional[tuple[int, int]] = None  # its tip, counted from `spot`, if it is in the picture
     tip: Optional[tuple[int, int]] = None  # its tip, counted from `spot`, wherever it is
     typed: list[landmark.Box] = field(default_factory=list)  # in the window: where the screen changed when text was typed
@@ -122,6 +123,7 @@ class Recorder:
             entry.sent = True
             self._look_back(frame)
             entry.before = frame
+            entry.cursor = self._rt.pointer_at()
             entry.app = self._rt._active_names()[0]
             entry.rect = self._rt._active_app_and_rect({})[1]
         elif kind == "key" and combo.lower() == "enter" and entry.own_looks > 0:  # what was typed may be gone afterwards
@@ -165,7 +167,7 @@ class Recorder:
             return
         last = self.entries[-1]
         if last.before is not None:
-            last.changes = bool(last.rect) and window_changed(last.before.image, frame.image, last.rect)
+            last.changes = bool(last.rect) and window_changed(last.before.image, frame.image, last.rect, (last.cursor, self._rt.pointer_at()))
         for entry in self.entries[-3:]:
             entry.looks_left -= 1
             self._see_typed(entry, frame)
@@ -229,10 +231,22 @@ def window_of(image: np.ndarray, rect: dict) -> np.ndarray:
     return image[max(0, rect["y"]):rect["y"] + rect["h"], max(0, rect["x"]):rect["x"] + rect["w"]]
 
 
-def window_changed(before: np.ndarray, after: np.ndarray, rect: dict) -> bool:
+def window_changed(before: np.ndarray, after: np.ndarray, rect: dict, tips: Iterable[Optional[tuple[int, int]]] = (), pixels: int = CHANGED) -> bool:
+    """Did the program react? Every pixel counts, because the thin frame of a selected field is all that changes in a
+    large window. `tips`: where the pointer was and is; it does not count."""
     if before is after:
         return False
-    return before.shape != after.shape or deps.compute_frame_diff_ratio(window_of(before, rect), window_of(after, rect)) >= CHANGED
+    if before.shape != after.shape:
+        return True
+    old, new = window_of(before, rect), window_of(after, rect)
+    if not old.size:
+        return False
+    changed = cv2.absdiff(old, new).max(2) > 12
+    for tip in tips:
+        if tip is not None:
+            x, y = tip[0] - max(0, rect["x"]), tip[1] - max(0, rect["y"])
+            changed[max(0, y - 4):max(0, y + look.POINTER), max(0, x - 6):max(0, x + look.POINTER)] = False
+    return int(np.count_nonzero(changed)) >= pixels
 
 
 def _typed_places(before: np.ndarray, after: np.ndarray) -> list[landmark.Box]:
