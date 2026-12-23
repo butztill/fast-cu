@@ -45,9 +45,9 @@ _DONE_QUESTION = (
     "Be strictly honest. If the goal is completely reached, reply YES. If any action is still missing, "
     "for example a button that must be pressed, reply NO. Reply ONLY YES or NO:"
 )
-# Small models say no too often. Measured with bench/goal_judge.py, GUI-Owl-1.5-4B: at most 0.18 for an unfinished task.
+# Small models say no too often. Measured with bench/goal_judge.py, GUI-Owl-1.5-4B: at most 0.28 for all but one of 117 unfinished states.
 _LIKELY_DONE = 0.3  # enough when nothing works any more, or an action is about to be repeated
-_CLEARLY_DONE = 0.6  # enough to stop although the model has not said that it is done
+_CLEARLY_DONE = 0.8  # enough to stop although the model has not said that it is done
 _MAX_REVIEWS = 3  # looks back when the model is stuck or goes in circles; a rejected "done" has its own limit
 _MAX_READ_AREA = 0.4  # part of the picture that is read after a change; a whole new page takes too long and is seen anyway
 _MAX_ZOOM_PIXELS = 300_000
@@ -307,20 +307,19 @@ def _click_effect(before: np.ndarray, after: np.ndarray, x: int, y: int) -> str:
     changed = cv2.inRange(cv2.absdiff(before, after).max(axis=2), 13, 255)
     # Part by part, because one field can lose its frame while another gets one.
     _, _, parts, _ = cv2.connectedComponentsWithStats(changed, connectivity=8)
-    if not 2 <= len(parts) <= 5:
-        return ""
-    effect = "missed"
-    for left, top, w, h, _ in parts[1:]:
-        if w <= 4 and h >= 8:  # a text cursor, which also stands inside a frame
-            if abs(top + h / 2 - y) <= _FIELD_REACH:
-                effect = "field"
-            continue
+
+    def _is_frame(left: int, top: int, w: int, h: int) -> bool:
         inside = changed[top + _FRAME : top + h - _FRAME, left + _FRAME : left + w - _FRAME]
-        if w < 60 or not inside.size or cv2.countNonZero(inside) > 4 * h:
-            return ""
-        if left <= x < left + w and top <= y < top + h:
-            effect = "field"
-    return effect
+        return w >= 60 and inside.size > 0 and cv2.countNonZero(inside) <= 4 * h  # nothing in it but a text cursor
+
+    boxes = [tuple(int(v) for v in part[:4]) for part in parts[1:]]
+    # The program may redraw the text around the field a little differently, so other changes do not matter here.
+    if any(left <= x < left + w and top <= y < top + h and _is_frame(left, top, w, h) for left, top, w, h in boxes):
+        return "field"
+    cursors = [box for box in boxes if box[2] <= 4 and box[3] >= 8]
+    if not boxes or len(boxes) > 4 or not all(box in cursors or _is_frame(*box) for box in boxes):
+        return ""
+    return "field" if any(abs(top + h / 2 - y) <= _FIELD_REACH for _, top, _, h in cursors) else "missed"
 
 
 def _texts_near(image: np.ndarray, x: int, y: int, reach: int) -> list[tuple[str, int, int]]:
@@ -349,15 +348,36 @@ def _texts_near(image: np.ndarray, x: int, y: int, reach: int) -> list[tuple[str
     ]
 
 
-def _way_out(image: np.ndarray, x: int, y: int) -> str:
-    """What to try after a click that did nothing."""
-    texts = [t for t in _texts_near(image, x, y, 60) if not t[1] <= 0 <= t[2]] if os.environ.get("FAST_CU_GOAL_OCR", "").strip() != "0" else []
-    if texts:
-        nearest = min(texts, key=lambda t: max(t[1], -t[2]))[0]
-        hint = f"The nearest other text is {json.dumps(nearest, ensure_ascii=False)}. If you meant that, use click_text. "
-    else:
-        hint = ""
-    return hint + "If a banner or dialog is in front, close it first. If the control is not on the screen, scroll down."
+def _way_out(image: np.ndarray, x: int, y: int, goal: str) -> str:
+    """What to try after a click at x, y that did nothing."""
+    general = "If a banner or dialog is in front, close it first. If the control is not on the screen, scroll down."
+    if os.environ.get("FAST_CU_GOAL_OCR", "").strip() == "0":
+        return general
+    here = _texts_near(image, x, y, 60)
+    hit = " ".join(text for text, left, right in here if left <= 0 <= right).casefold()
+    hints = [text for text, left, right in sorted(here, key=lambda t: max(t[1], -t[2])) if not left <= 0 <= right][:1]
+    # Words of the goal that can be read elsewhere are the best guess of all, so they come first.
+    wanted = {w.casefold() for w in re.findall(r"\w+", goal) if len(w) >= 4 or w.isdigit()}
+    try:
+        words = [b[0].strip(" |[](){}<>_.,:;!?\"'") for b in grounding._run_tesseract_cached(image, lang="auto", min_conf=50.0, timeout_s=1.5)]
+    except Exception:
+        return general
+    named = list(dict.fromkeys(w for w in words if w.casefold() in wanted and w.casefold() not in hit))[:4]
+    if hints := list(dict.fromkeys([*named, *hints])):
+        return f"Other text that may be meant: {', '.join(json.dumps(h, ensure_ascii=False) for h in hints)}. Use click_text for that. {general}"
+    return general
+
+
+def _is_another_row(before: np.ndarray, beside: str, goal: str) -> bool:
+    """True if a button belongs to something that the goal does not name and that was on the screen before, such as the next file in a list."""
+    names = {w.casefold() for w in re.findall(r"\w{3,}", beside)}
+    if not names or names & {w.casefold() for w in re.findall(r"\w{3,}", goal)}:
+        return False
+    try:
+        words = {w.casefold() for b in grounding._run_tesseract_cached(before, lang="auto", min_conf=35.0, timeout_s=1.5) for w in re.findall(r"\w{3,}", b[0])}
+    except Exception:
+        return True
+    return bool(names & words)
 
 
 def _label_at(image: np.ndarray, x: int, y: int) -> tuple[str, str]:
@@ -438,7 +458,8 @@ def run_local_goal(
     last_sig: Optional[tuple] = None
     repeat_count = 0
     previous_sig: Optional[tuple] = None
-    repeat_held: set[tuple] = set()  # risky actions that were already held back once
+    repeat_held: set[tuple] = set()  # actions that were already held back once because they had worked before
+    risky_done: list[tuple[str, np.ndarray]] = []  # delete, send and similar buttons that had an effect, with the picture before
     same_in_a_row = 0  # also counts actions that had an effect
     done_rejects = 0
     idle_waits = 0
@@ -451,6 +472,8 @@ def run_local_goal(
     ocr_mode = os.environ.get("FAST_CU_GOAL_OCR", "").strip()
     need_words = False  # a click_text missed: show the model which words are readable
     previous: Optional[np.ndarray] = None  # picture of the last decision
+    typed = False  # the last action put text into a field
+    field_at: Optional[tuple[int, int]] = None  # last click that put the focus into an input field
     clicked_at: Optional[tuple[int, int]] = None  # place of the last click, until its effect has been looked at
     acted_place: Optional[tuple[int, int]] = None  # the same place, for as long as this is the last action
     acted_at: Optional[float] = None
@@ -571,7 +594,9 @@ def run_local_goal(
         if claims_done:
             return "the goal looks completed, reply done"
         # Neither giving up nor the action that has just failed is a new idea.
-        return "" if next_step.lower().startswith("stuck") or (tried and next_step.strip(" .") == tried) else next_step
+        if re.match(r"(wait|stuck)\b", next_step, re.IGNORECASE) or (tried and next_step.startswith(tried)):
+            return "scroll down 5, because the control may be further down" if "scroll down" not in " ".join(history[-8:]) else ""
+        return next_step
 
     def _action_sig(act: dict[str, Any]) -> tuple:
         op_n = act["op"]
@@ -638,14 +663,18 @@ def run_local_goal(
             if effect == "field":
                 history.append(f"{acted_name} put the focus into an input field")
                 advice = "the input field has the focus now, so type the text that belongs into it"
+                field_at = clicked_at
                 unanswered = None
                 last_sig = None
                 repeat_count = 0
             elif effect == "missed":
                 history.append(f"{acted_name} missed: an input field lost its focus, and nothing else happened")
-                extra_warning = f"{acted_name} hit nothing. {_way_out(previous, *clicked_at)}"
+                extra_warning = f"{acted_name} hit nothing. {_way_out(previous, *clicked_at, goal_text)}"
                 done_before = done_before[:-1] if done_before and done_before[-1][0] == previous_sig else done_before
             clicked_at = None
+            if typed:
+                advice = "the text is typed. Click into the next field if another one is still empty, otherwise confirm it with its button or with key enter"
+                typed = False
             previous = work
 
             since_s = time.monotonic() - acted_at if acted_at is not None else 0.0
@@ -665,6 +694,8 @@ def run_local_goal(
                     )
                 elif time.monotonic() >= react_until and _done_unnoticed(work, enc["data_base64"]):
                     return _finished(i, _UNNOTICED, 0.0)
+                elif not extra_warning and field_at and acted_place and np.hypot(field_at[0] - acted_place[0], field_at[1] - acted_place[1]) < _FIELD_REACH:
+                    extra_warning = "This input field already has the focus. Type into it, or reply key enter if the text is already in it."
                 elif not extra_warning and history and "FAILED" in history[-1]:
                     extra_warning = f"{history[-1]}. Do NOT repeat it — choose a different command, for example click with coordinates."
                 elif not extra_warning and acted_name.startswith("type "):
@@ -674,7 +705,7 @@ def run_local_goal(
                     )
                 elif not extra_warning:
                     extra_warning = f"{acted_name} caused NO visible change within {since_s:.1f} s. Do NOT repeat it. " + (
-                        _way_out(work, *acted_place) if acted_place else "Try a click, a key or click_text, or reply stuck."
+                        _way_out(work, *acted_place, goal_text) if acted_place else "Try a click, a key or click_text, or reply stuck."
                     )
 
             if same_in_a_row >= 3 and not extra_warning:
@@ -819,26 +850,33 @@ def run_local_goal(
             label = beside = ""
             if op == "click" and ocr_mode != "0":
                 label, beside = _label_at(work, step_dict["x"] - ox, step_dict["y"] - oy)
-            if any(sig == old_sig for old_sig, _before in done_before):
-                # It worked before. Once more may undo it or hit what has moved into its place, such as the next file.
-                if _done_unnoticed(work, enc["data_base64"]):
-                    return _finished(i, _UNNOTICED, vlm_ms)
-                if policy.is_risky(label or str(action.get("text", ""))):
-                    if sig in repeat_held:
-                        trace.append({"step": i, "op": "stuck", "reason": "risky repeat", "vlm_ms": vlm_ms})
-                        return {
-                            "ok": False,
-                            "status": "stuck",
-                            "reason": f"{_name(action)} ({label or action.get('text', '')}) worked already and was about to be repeated, which could hit "
-                            "something else. Check the screen: the goal may be reached. If it has to be done several times, start again for the rest.",
-                            "steps_run": i + 1,
-                            "trace": trace,
-                            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
-                        }
-                    repeat_held.add(sig)
-                    trace.append({"step": i, "action": action, "held_back": True, "vlm_ms": vlm_ms})
-                    extra_warning = f"{_name(action)} worked already. Once more could hit something else. Reply done if the goal is reached."
-                    continue
+            button = label or str(action.get("text", ""))
+            risky = op in ("click", "click_text") and policy.is_risky(button)
+            worked = any(sig == old_sig for old_sig, _before in done_before)
+            # It worked before. Once more may undo it or hit what has moved into its place, such as the next file.
+            if worked and _done_unnoticed(work, enc["data_base64"]):
+                return _finished(i, _UNNOTICED, vlm_ms)
+            next_row = risky and any(old == button.casefold() and _is_another_row(before, beside, goal_text) for old, before in risky_done)
+            if (worked or next_row) and (sig not in repeat_held or risky):
+                if sig in repeat_held:
+                    trace.append({"step": i, "op": "stuck", "reason": "risky repeat", "vlm_ms": vlm_ms})
+                    return {
+                        "ok": False,
+                        "status": "stuck",
+                        "reason": f"{_name(action)} ({button}{f', beside {beside}' if beside else ''}) was about to repeat something that worked already, "
+                        "and could hit something else. Check the screen: the goal may be reached. If it has to be done several times, start again for the rest.",
+                        "steps_run": i + 1,
+                        "trace": trace,
+                        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                    }
+                repeat_held.add(sig)
+                trace.append({"step": i, "action": action, "held_back": True, "vlm_ms": vlm_ms})
+                extra_warning = f"{_name(action)}{f' ({button})' if button else ''} worked already. " + (
+                    "Once more could hit something else. Reply done if the goal is reached."
+                    if risky
+                    else "Look at the screen: repeat it only if the goal needs it once more. Otherwise do the next step, or reply done."
+                )
+                continue
             same_in_a_row = same_in_a_row + 1 if sig == previous_sig else 1
             previous_sig = sig
             res = rt.execute_step(step_dict)
@@ -872,9 +910,12 @@ def run_local_goal(
             repeat_count = 0 if changed else tries
             last_sig = None if changed else sig
             unanswered = None if changed else work
+            typed = changed and op == "type" and not action.get("submit")
             if changed:
                 advice = ""
                 done_before = [*done_before, (sig, work)][-_CIRCLE_STEPS:]
+                if risky:
+                    risky_done.append((button.casefold(), work))
             if repeat_count >= 3 and _done_unnoticed(work, enc["data_base64"]):
                 trace.append({"step": i, "action": action, "ok": bool(res.get("ok")), "changed": False, "vlm_ms": vlm_ms})
                 return _finished(i, _UNNOTICED, 0.0)

@@ -2573,7 +2573,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         t0 = time.monotonic()
         with patch.object(rt.safety, "check", return_value=None), patch.object(rt, "execute_step", side_effect=_execute):
             res = run_local_goal(
-                rt, goal="Open the launcher", verify_done=goal_reached is not None, post_chat_fn=_chat, **{"settle_timeout_ms": 50, **kwargs}
+                rt, verify_done=goal_reached is not None, post_chat_fn=_chat, **{"goal": "Open the launcher", "settle_timeout_ms": 50, **kwargs}
             )
         return res, steps, prompts, time.monotonic() - t0
 
@@ -2726,6 +2726,35 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         self.assertEqual((res["status"], len(steps)), ("stuck", 1))
         self.assertIn("worked already", prompts[2])
 
+    def test_goal_does_not_delete_the_next_row(self):
+        from unittest.mock import patch
+
+        from fast_cu.grounding import tesseract_available
+
+        if not tesseract_available():
+            self.skipTest("tesseract is not installed")
+        rows = ["Milk", "Report", "Stamps"]
+
+        def _list():
+            img = np.full((400, 800, 3), 255, dtype=np.uint8)
+            for k, name in enumerate(rows):
+                cv2.putText(img, name, (60, 100 + 80 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+            return img
+
+        def _delete(rt, step):
+            rows.pop((step["y"] - 60) // 80)
+            rt.capture.inject_frame(_list())
+
+        def _label(_image, _x, y):
+            return "Delete", rows[(y - 60) // 80]
+
+        # The second row is right. After that the model goes on with the first one.
+        actions = iter([{"op": "click", "x": 500, "y": 420}, *[{"op": "click", "x": 500, "y": 220}] * 3])
+        with patch("fast_cu.agent_loop._label_at", side_effect=_label):
+            res, steps, _, _ = self._run_goal(lambda _image: next(actions), _delete, first=_list(), goal="Delete the report")
+        self.assertEqual((res["status"], len(steps), rows), ("stuck", 1, ["Milk", "Stamps"]))
+        self.assertIn("beside Milk", res["reason"])
+
     def test_goal_sees_a_small_change(self):
         def _tick(rt, _step):
             img = np.zeros((800, 1280, 3), dtype=np.uint8)
@@ -2753,7 +2782,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         res, steps, _, _ = self._run_goal(lambda _image: {"op": "key", "combo": "meta"}, _toggle, reviews=asked, max_steps=5)
         self.assertEqual(res["status"], "max_steps")
         self.assertIn("going in circles: key meta", asked[0])
-        self.assertEqual([t.get("op") for t in res["trace"]].index("review"), 2)  # open, close, and not open again
+        self.assertEqual([t.get("op") for t in res["trace"]].index("review"), 3)  # open, one question whether to repeat that, close, and not open again
         self.assertLess(len(steps), 5)
 
     def test_goal_reads_words_only_after_a_missed_text_click(self):
