@@ -198,14 +198,14 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         text = str(grounding.ocr_read_text(cached.image, roi=[x - _READ_W // 2, y - _READ_H // 2, _READ_W, _READ_H]).get("text", ""))
         return text if text.strip() else grounding.read_label(*look.cut(cached.image, x, y))[2]
 
-    def pointer_near(self, x: int, y: int) -> Optional[tuple[int, int]]:
+    def pointer_near(self, x: int, y: int, size: tuple[int, int] = look.SIZE) -> Optional[tuple[int, int]]:
         """The pointer's tip, counted from (x, y), if it is in the picture that `look.cut` takes there."""
         spot = self.uinput.cursor()
         if spot is None:
             return None
         px, py = self.uinput.to_capture(*spot)
         dx, dy = int(px) - x, int(py) - y
-        w, h = look.SIZE
+        w, h = size
         return (dx, dy) if -w // 2 - look.POINTER < dx < w // 2 + 6 and -h // 2 - look.POINTER < dy < h // 2 + 6 else None
 
     def _gate(self, kind: str, *args: Any, **target: Any) -> None:

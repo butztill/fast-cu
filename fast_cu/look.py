@@ -13,6 +13,8 @@ import numpy as np
 
 SIZE = (180, 36)  # as _READ_W and _READ_H in runtime.py
 AROUND = (400, 140)
+WIDE = (800, 240)  # where landmark.py looks for a text next to the place
+SEVERAL = "several places look like it"
 POINTER = 26  # the pointer is part of the picture; this much right and below its tip is ignored
 _FIELD_H = 44  # the middle of AROUND, left out: what an input field contains may differ
 _INK = 20.0  # difference to the surroundings, in grey values
@@ -39,7 +41,7 @@ def cut(image: np.ndarray, x: int, y: int, size: Spot = SIZE) -> tuple[Optional[
 
 
 def _gray(part: np.ndarray) -> np.ndarray:
-    return cv2.cvtColor(np.ascontiguousarray(part), cv2.COLOR_RGB2GRAY)
+    return part if part.ndim == 2 else cv2.cvtColor(np.ascontiguousarray(part), cv2.COLOR_RGB2GRAY)
 
 
 def _strokes(gray: np.ndarray) -> np.ndarray:
@@ -92,6 +94,10 @@ def is_there(image: np.ndarray, look: np.ndarray, spot: Spot, x: int, y: int, po
     return float(cv2.boxFilter(wrong.astype(np.float32), -1, (_CELL, _CELL), normalize=False, borderType=cv2.BORDER_CONSTANT).max()) <= _STRAY
 
 
+def is_blank(gray: np.ndarray) -> bool:
+    return float(np.abs(_strokes(gray)).max()) < _INK
+
+
 def alike(image: np.ndarray, look: np.ndarray, spot: Spot, x: int, y: int) -> bool:
     """The same shapes at first sight; what is written there may differ."""
     m = _SHIFT
@@ -102,6 +108,12 @@ def alike(image: np.ndarray, look: np.ndarray, spot: Spot, x: int, y: int) -> bo
     if here.shape[0] < look.shape[0] or here.shape[1] < look.shape[1]:
         return False
     return cv2.minMaxLoc(cv2.matchTemplate(_gray(here), look, cv2.TM_CCOEFF_NORMED))[1] >= 0.85
+
+
+def middle(look: np.ndarray, spot: Spot) -> tuple[np.ndarray, Spot]:
+    """The checkbox or icon itself, without the text beside it."""
+    left, top = max(0, spot[0] - 14), max(0, spot[1] - 14)
+    return look[top:spot[1] + 14, left:spot[0] + 14], (spot[0] - left, spot[1] - top)
 
 
 def word_of(look: np.ndarray, spot: Spot, columns: Spot) -> tuple[np.ndarray, Spot]:
@@ -116,7 +128,7 @@ def find(image: np.ndarray, look: np.ndarray, spot: Spot, area: tuple[int, int, 
     left, top = max(0, area[0]), max(0, area[1])
     part = image[top:max(top, area[3]), left:max(left, area[2])]
     h, w = look.shape
-    if float(np.abs(_strokes(look)).max()) < _INK:
+    if is_blank(look):
         return None, "it looks different, and there is nothing distinctive to look for"
     if part.shape[0] < h or part.shape[1] < w:
         return None, "the window is too small"
@@ -131,6 +143,6 @@ def find(image: np.ndarray, look: np.ndarray, spot: Spot, area: tuple[int, int, 
         if is_there(image, look, spot, *at):
             hits.append(at)
             if len(hits) > 1:
-                return None, "several places look like it"
+                return None, SEVERAL
         scores[max(0, by - h // 2):by + h // 2 + 1, max(0, bx - w // 4):bx + w // 4 + 1] = 0.0
     return (hits[0], "") if hits else (None, "it looks different now and is nowhere else in the window")

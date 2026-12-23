@@ -10,7 +10,7 @@ import re
 import time
 from typing import Any, Optional
 
-from . import deps, grounding, look
+from . import deps, grounding, landmark, look
 from .batch_helpers import window_hit
 from .policy import Denied
 from .recorder import NOTE, Entry, _portable_condition, brief, unpack, window_changed
@@ -102,6 +102,7 @@ class ReplayMixin:
             return {"ok": False, "error": "nothing was sent: the window of some steps is unknown; pass require_window"}
         if first == 0:
             self.recorder.clear()
+        self._shift = (0, 0)  # how far a scrolled page moved the places in the window
         started = time.monotonic()
         for i in range(first, len(steps)):
             sent = self.recorder.sent
@@ -173,6 +174,9 @@ class ReplayMixin:
                 return other
             if point is None:
                 return {"ok": False, "error": why}
+            rect = self._active_app_and_rect({})[1]
+            if rect is not None:
+                self._shift = (point[0] - rect["x"] - note["at"][0], point[1] - rect["y"] - note["at"][1])
             step = _at(step, *point)
         else:
             if "at" in note:
@@ -181,6 +185,8 @@ class ReplayMixin:
                     return {"ok": False, "error": "the position of the window is unknown"}
                 step = _at(step, rect["x"] + note["at"][0], rect["y"] + note["at"][1])
             self._let_settle()
+            if "typed" in note and (why := self._check_typing_place(note["typed"], self._shift)):
+                return {"ok": False, "error": why}
         before, rect = self.capture.get_latest(), self._active_app_and_rect({})[1]
         res = self.execute_step(step)
         # The next picture shows by itself whether this step worked. Where none follows, the screen has to react as it did.
@@ -215,25 +221,100 @@ class ReplayMixin:
         if _picture() is not None:
             deps.wait_until_settled(get_frame=_picture, stable_ms=80, timeout_ms=1000)
 
+    def _marks_there(self, image: Any, marks: list[dict], x: int, y: int) -> bool:
+        """Do the texts that stood next to the place stand next to (x, y)?"""
+        for m in marks:
+            mx, my = x + m["at"][0], y + m["at"][1]
+            if not landmark.is_there(image, m.get("picture"), tuple(m["spot"]), m["label"], mx, my, self.pointer_near(mx, my)):
+                return False
+        return True
+
+    def _move_aside(self, places: list[tuple[int, int]], size: tuple[int, int]) -> None:
+        """Take the pointer to where it hides none of the places."""
+        x, y = places[0]
+        for px, py in ((x, y + look.SIZE[1]), (x, y - look.SIZE[1] - look.POINTER), (x + look.SIZE[0], y + 2 * look.SIZE[1]), (x - look.SIZE[0], y - 3 * look.SIZE[1])):
+            if 0 <= px < size[0] and 0 <= py < size[1] - look.POINTER and not any(_hides(px - ox, py - oy) for ox, oy in places):
+                self.uinput.move_to(px, py)
+                return
+
+    def _check_typing_place(self, note: dict, shift: tuple[int, int]) -> str:
+        """Text without a click goes where the keyboard is. That cannot be seen, but a form with other rows can."""
+        marks = _unpacked(note["marks"])
+
+        def _missing() -> str:
+            frame, rect = self.capture.get_latest(), self._active_app_and_rect({})[1]
+            if frame is None or rect is None:
+                return "no picture of the window"
+            x, y = rect["x"] + note["at"][0], rect["y"] + note["at"][1]
+            if any(self._marks_there(frame.image, marks, x + dx, y + dy) for dx, dy in {shift, (0, 0)}):
+                return ""
+            return f"'{marks[0]['label']}' is not where it was, so the text could land in another field"
+
+        return self._wait_for(_missing, _REACT_S) if marks else ""
+
     def _find_again(self, note: dict, step: dict) -> tuple[Optional[tuple[int, int]], Optional[dict], str]:
         """Where the recorded place is now: (point, None, ""). Or the result of the step that looked for its text
         instead of the picture: (None, result, ""). Or (None, None, reason)."""
         picture, spot = unpack(note["look"]["png"]), tuple(note["look"]["spot"])
-        around = (unpack(note["field"]["png"]), tuple(note["field"]["spot"])) if "field" in note else None
         pointer = tuple(note["look"]["pointer"]) if "pointer" in note["look"] else None
         label = str(note.get("label") or "")
+        marks = _unpacked(note.get("marks") or [])
+        same = note.get("same")  # why its own picture does not say which place it is, if it does not
+        around = (unpack(note["around"]["png"]), tuple(note["around"]["spot"])) if "around" in note else None
         else_at = time.monotonic() + _ELSE_AFTER_S
         point = other = moved_to = None
-        uncovered = pointer is not None
+        uncovered = False
 
         def _is_it(image: Any, x: int, y: int) -> bool:
             sure = look.is_there(image, picture, spot, x, y, (pointer, self.pointer_near(x, y)))
-            if not label or not (sure or look.alike(image, picture, spot, x, y)):
-                return sure
+            if not label:  # drawn a little differently (another monitor), the text beside it has to confirm it
+                return sure or same is None and _similar(image, x, y) and bool(marks) and self._marks_there(image, marks, x, y)
+            if not (sure or look.alike(image, picture, spot, x, y)):
+                return False
             now = grounding.read_label(*look.cut(image, x, y))[0]
             if sure:  # one digit is hardly any ink; everything else was compared better than reading could
                 return not now or re.findall(r"\d+", now) == re.findall(r"\d+", label)
             return now == label and sum(ch.isalnum() for ch in now) > 1
+
+        def _similar(image: Any, x: int, y: int) -> bool:
+            middle, at = look.middle(picture, spot)
+            return look.alike(image, picture, spot, x, y) and look.alike(image, middle, at, x, y)
+
+        def _fits(image: Any, rect: dict, x: int, y: int) -> bool:
+            if same is None:
+                return _is_it(image, x, y)
+            if not (rect["x"] <= x < rect["x"] + rect["w"] and rect["y"] <= y < rect["y"] + rect["h"]):
+                return False
+            if same == "field":  # what is written in it may differ
+                if not (_is_it(image, x, y) or look.is_there(image, *around, x, y, field=True) or look.alike(image, picture, spot, x, y)):
+                    return False
+            elif not (_is_it(image, x, y) or not label and _similar(image, x, y)):
+                return False
+            if marks:
+                return self._marks_there(image, marks, x, y)
+            if look.is_blank(around[0]) and [rect["w"], rect["h"]] != note["around"]["window"]:
+                return False
+            return look.is_there(image, *around, x, y, field=same == "field")
+
+        def _elsewhere(image: Any, rect: dict, by_reading: bool) -> tuple[Optional[tuple[int, int]], str]:
+            window = (rect["x"], rect["y"], rect["x"] + rect["w"], rect["y"] + rect["h"])
+            if same is None:
+                reach = look.SIZE[0]  # menus reach out of their window
+                found, why = look.find(image, picture, spot, (window[0] - reach, window[1] - reach, window[2] + reach, window[3] + reach))
+                if found is None and "word" in note["look"] and len(label) > 1:
+                    word, word_spot = look.word_of(picture, spot, note["look"]["word"])
+                    found, why = look.find(image, word, word_spot, window)
+                return found, why
+            if not marks:
+                return None, "it looks like other places, and no text next to it tells them apart"
+            mark = marks[-1]
+            found, why = look.find(image, mark["picture"], tuple(mark["spot"]), window) if "picture" in mark else (None, "")
+            if found is None and by_reading and why != look.SEVERAL:
+                found, why = landmark.find_text(image, mark["label"], window)
+            if found is None:
+                return None, f"next to it stood '{mark['label']}': {why or 'not found'}"
+            at = (found[0] - mark["at"][0], found[1] - mark["at"][1])
+            return (at, "") if _fits(image, rect, *at) else (None, f"next to '{mark['label']}' it looks different now")
 
         def _missing() -> str:
             nonlocal point, other, moved_to, else_at, uncovered
@@ -242,19 +323,18 @@ class ReplayMixin:
                 return "no picture of the window"
             image = frame.image
             x, y = rect["x"] + note["at"][0], rect["y"] + note["at"][1]
-            if not uncovered and self.pointer_near(x, y) is not None:  # it would hide what is written there
+            if not uncovered:  # the pointer would hide what is written there
                 uncovered = True
-                below = y + look.SIZE[1]
-                self.uinput.move_to(x, below if below + look.POINTER < image.shape[0] else y - look.SIZE[1] - look.POINTER)
-                return "the pointer is in the way"
-            if _is_it(image, x, y) or around is not None and look.is_there(image, *around, x, y, field=True):
+                places = [(x, y), *((x + m["at"][0], y + m["at"][1]) for m in marks if same)]
+                tip = self.pointer_near(x, y, look.WIDE)
+                if pointer is None and self.pointer_near(x, y) is not None or tip is not None and any(_hides(x + tip[0] - px, y + tip[1] - py) for px, py in places[1:]):
+                    self._move_aside(places, (image.shape[1], image.shape[0]))
+                    return "the pointer is in the way"
+            if _fits(image, rect, x, y):
                 point = (x, y)
                 return ""
-            reach = look.SIZE[0]  # menus reach out of their window
-            found, why = look.find(image, picture, spot, (rect["x"] - reach, rect["y"] - reach, rect["x"] + rect["w"] + reach, rect["y"] + rect["h"] + reach))
-            if found is None and "word" in note["look"] and len(label) > 1:
-                word, word_spot = look.word_of(picture, spot, note["look"]["word"])
-                found, why = look.find(image, word, word_spot, (rect["x"], rect["y"], rect["x"] + rect["w"], rect["y"] + rect["h"]))
+            late = time.monotonic() >= else_at
+            found, why = _elsewhere(image, rect, late or moved_to is not None)
             if found:
                 if moved_to and max(abs(found[0] - moved_to[0]), abs(found[1] - moved_to[1])) <= 1:  # twice: it is not moving any more
                     point = found
@@ -263,26 +343,36 @@ class ReplayMixin:
                 time.sleep(0.12)
                 return "the place is still moving"
             moved_to = None
-            if "else" in note and time.monotonic() >= else_at:
+            if late:
                 else_at = time.monotonic() + 1.0
+            if late and "else" in note and same != "repeated":  # the text alone would take the first of several
                 sent = self.recorder.sent
                 res = self.execute_step({**note["else"], **({"expect": step["expect"]} if "expect" in step else {})})
                 if res.get("ok") or self.recorder.sent > sent or res.get("cancelled") or res.get("paused"):
                     other = res
                     return ""
                 self._batch_guard_checked = False
-            what = f"'{label}'" if label else "the place to click"
+            what = f"'{label}'" if label and same != "field" else "the place to click"
             return f"{what}: {why or 'something else is written there now'}"
 
         why = self._wait_for(_missing, _REACT_S)
         return point, other, why
 
 
+def _unpacked(marks: list[dict]) -> list[dict]:
+    return [{**m, **({"picture": unpack(m["png"])} if "png" in m else {})} for m in marks]
+
+
+def _hides(dx: int, dy: int) -> bool:
+    """Would a pointer with its tip at (dx, dy) from a text cover part of it?"""
+    return -look.SIZE[0] // 2 - look.POINTER < dx < look.SIZE[0] // 2 + 6 and -look.SIZE[1] // 2 - look.POINTER < dy < look.SIZE[1] // 2 + 6
+
+
 def _what_next(i: int, count: int, was_sent: bool) -> str:
     retry = "" if was_sent else f"If something was in the way, remove it and go on with cu_skill_run from_step:{i}. "
     own = "do this step yourself with cu_batch" if not was_sent else "correct it with cu_batch if necessary"
     after = f", then go on with from_step:{i + 1}" if i + 1 < count else ""
-    return f"Look at the screen. {retry}{'Otherwise ' if retry else ''}{own}{after}.{_SAVE_AGAIN}"
+    return f"Look at the screen, also at what the steps before this one filled in. {retry}{'Otherwise ' if retry else ''}{own}{after}.{_SAVE_AGAIN}"
 
 
 def _at(step: dict, x: int, y: int) -> dict:

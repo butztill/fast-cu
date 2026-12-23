@@ -16,7 +16,7 @@ from typing import Any, Callable, Iterator, Optional
 import cv2
 import numpy as np
 
-from . import deps, grounding, look
+from . import deps, grounding, landmark, look
 
 NOTE = "recorded"  # key in a saved step: where it happened and what the place looked like
 MAX_STEPS = 200
@@ -28,6 +28,9 @@ _AT_A_POINT = {"move", "scroll", "drag_relative", "stroke", "set_fields"}
 _FINDS_ITSELF = ("text", "query", "label", "icon", "key", "name", "hex", "color")
 _POINT = {"x", "y", "rx", "ry", "start_x", "start_y", "anchor", "mark", "element_index", "points"}
 _NOT_KEPT = {"require_window", "unguarded_reason", "observe_after", "tree_after", "wait_settled", "effect", "detect_dialog", "epoch", "wx", "wy"}
+_READ_HALF = 12
+_PAD = 18  # what deps.changed_rect adds on each side
+_ONE_LINE = 48  # pixels; a change this high after typing is the field, a higher one something that opened
 _BRANCHES = ("then", "else", "do", "steps")
 _PLAIN_KEY = re.compile(r"(?:shift\+)?(?:\w|kp\d)$")
 _TEXTS = ("text", "query", "label", "gone")  # what a step looks for
@@ -42,10 +45,12 @@ class Entry:
     element: str = ""  # pressed through accessibility, without the pointer
     before: Any = None  # the frame when the input went out; dropped once the effect is known
     look: Optional[np.ndarray] = None
-    around: Optional[np.ndarray] = None
+    wide: Optional[np.ndarray] = None  # around `spot`, or around what was typed
     look_at: tuple[int, int] = (0, 0)
-    around_at: tuple[int, int] = (0, 0)
+    wide_at: tuple[int, int] = (0, 0)
     pointer: Optional[tuple[int, int]] = None  # its tip, counted from `spot`, if it is in the picture
+    tip: Optional[tuple[int, int]] = None  # its tip, counted from `spot`, wherever it is
+    typed: Optional[tuple[int, int, int, int]] = None  # left, top, right, bottom in the window: where typed text appeared
     changes: bool = False
     pics: list[np.ndarray] = field(default_factory=list)  # what changed on the screen after typing, as JPEG
     looks_left: int = 3  # after the step
@@ -130,7 +135,8 @@ class Recorder:
             if frame is not None and kind in ("click", "move", "drag"):
                 entry.pointer = self._rt.pointer_near(*entry.spot)
                 entry.look, entry.look_at = look.cut(frame.image, *entry.spot)
-                entry.around, entry.around_at = look.cut(frame.image, *entry.spot, look.AROUND)
+                entry.wide, entry.wide_at = look.cut(frame.image, *entry.spot, look.WIDE)
+                entry.tip = self._rt.pointer_near(*entry.spot, look.WIDE)
 
     def _finish(self, entry: Entry, res: Any) -> None:
         op, ok = _op(entry.step), isinstance(res, dict) and bool(res.get("ok"))
@@ -169,6 +175,11 @@ class Recorder:
             return
         old, new = (window_of(f.image, entry.rect) for f in (entry.before, frame))
         if (r := deps.changed_rect(old, new)) is not None:
+            left, top, w, h = r.x, r.y, r.w, r.h
+            if entry.typed is None and h <= _ONE_LINE + 2 * _PAD:
+                entry.typed = (left + _PAD, top + _PAD, left + w - _PAD, top + h - _PAD)
+                if entry.wide is None:
+                    entry.wide, entry.wide_at = look.cut(old, left + w // 2, top + h // 2, look.WIDE)
             part = cv2.cvtColor(deps.crop_rect(new, r), cv2.COLOR_RGB2BGR)
             entry.pics.append(cv2.imencode(".jpg", part, [cv2.IMWRITE_JPEG_QUALITY, 92])[1])
 
@@ -187,8 +198,8 @@ class Recorder:
                 step = e.step
             else:
                 following = next((n for n in entries[i + 1:] if n.sent), None)
-                types_next = following is not None and (_op(following.step) == "type" or str(following.step.get("combo", "")).lower() == "ctrl+a")
-                step, why = _saved_form(e, types_next)
+                types_next = following is not None and (_op(following.step) == "type" or _combo(following.step).lower() in ("ctrl+a", "ctrl+v"))
+                step, why = _saved_form(e, types_next, _typed_before(entries, i))
                 if why:
                     broken.append({"step": numbers[i], "do": _op(step), "why": why})
                     out.append({**step, NOTE: {}})
@@ -314,7 +325,21 @@ def _portable_condition(cond: dict, rect: Optional[dict]) -> dict:
     return out
 
 
-def _saved_form(e: Entry, types_next: bool) -> tuple[dict, str]:
+def _typed_before(entries: list[Entry], i: int) -> list[landmark.Box]:
+    """Where typed text stood in the window when step `i` was done. It may be another one next time."""
+    e = entries[i]
+    return [o.typed for o in entries[:i] if o.typed and o.rect and e.rect and o.app == e.app]
+
+
+def _marks(e: Entry, at: tuple[int, int], typed: list[landmark.Box], *avoid: landmark.Box) -> list[dict]:
+    """The texts next to `at` (in the window), to be found in the wide picture."""
+    dx, dy = e.wide_at[0] - at[0], e.wide_at[1] - at[1]
+    boxes = [(left + dx, top + dy, right + dx, bottom + dy) for left, top, right, bottom in typed]
+    marks = landmark.choose(e.wide, e.wide_at, [*boxes, *avoid])
+    return [{"at": m["at"], "label": m["label"], "png": pack(m["picture"]), "spot": m["spot"]} for m in marks]
+
+
+def _saved_form(e: Entry, types_next: bool, typed: list[landmark.Box]) -> tuple[dict, str]:
     op = _op(e.step)
     if e.trouble:
         return e.step, e.trouble
@@ -347,9 +372,37 @@ def _saved_form(e: Entry, types_next: bool) -> tuple[dict, str]:
                 if label:
                     note["label"] = label
                     note["look"]["word"] = list(columns)
-            if (types_next or op == "set_fields") and e.around is not None:
-                note["field"] = {"png": pack(e.around), "spot": list(e.around_at)}
+            _tell_apart(e, note, types_next or op == "set_fields", typed)
+    elif op == "type" and e.typed and e.wide is not None:  # the keyboard went there, for example with Tab
+        left, top, right, bottom = e.typed
+        at = ((left + right) // 2, (top + bottom) // 2)
+        note["typed"] = {"at": list(at), "marks": _marks(e, at, typed)}
     return {**step, NOTE: note}, why
+
+
+def _tell_apart(e: Entry, note: dict, is_field: bool, typed: list[landmark.Box]) -> None:
+    """What distinguishes the place from others that look the same."""
+    if e.wide is None:
+        return
+    around, around_at = look.cut(e.wide, *e.wide_at, look.AROUND)
+    label = "word" in note["look"]
+    picture, spot = look.word_of(e.look, e.look_at, note["look"]["word"]) if label else (e.look, e.look_at)
+    h, w = e.wide.shape
+    repeated = look.find(e.wide, picture, spot, (0, 0, w, h))[1] == look.SEVERAL
+    if label and not repeated and not is_field:
+        return
+    if is_field or repeated or look.is_blank(e.look):
+        note["same"] = "field" if is_field else "repeated" if repeated else "empty"
+        note["around"] = {"png": pack(around), "spot": list(around_at), "window": [e.rect["w"], e.rect["h"]]}
+    x, y = e.wide_at
+    avoid = []
+    if e.tip is not None:
+        px, py = x + e.tip[0], y + e.tip[1]
+        avoid.append((px - 6, py - 4, px + look.POINTER, py + look.POINTER))
+    if label and not is_field:  # the button itself
+        left, right = (c - e.look_at[0] + x for c in note["look"]["word"])
+        avoid.append((left, y - _READ_HALF, right, y + _READ_HALF))
+    note["marks"] = _marks(e, tuple(note["at"]), typed, *avoid)
 
 
 # --- typed text ---
@@ -488,6 +541,10 @@ def _without_secrets(steps: list[dict], entries: list[Entry], given: dict[str, s
         note = step.get(NOTE) or {}
         name_texts(step)
         name_texts(step.get("expect"))
+        for mark in note.get("marks") or []:  # "Berlin [Edit]": next time it is the row of the new value
+            if (text := named(mark["label"])) != mark["label"]:
+                mark["label"] = text
+                mark.pop("png", None)
         if _op(step) != "click":
             return
         found = {k: named(v) if k in _TEXTS else v for k, v in (note.get("else") or {}).items()}

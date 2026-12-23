@@ -32,6 +32,7 @@ class _Form:
     def __init__(self, rt: FastCuRuntime, app: str = "kforms") -> None:
         self.rt, self.app, self.x, self.y = rt, app, 200, 100
         self.delay = 0.06
+        self.top, self.pitch, self.extra = 80, 90, []  # where the first field is, from row to row, fields added at the top
         self.buttons = ["Save", "Discard"]
         self.log: list[str] = []
         self.active = True
@@ -39,7 +40,7 @@ class _Form:
 
     def reset(self) -> None:
         self.page, self.focus = "form", ""
-        self.values = {"Name": "", "Password": "", "City": ""}
+        self.values = {**dict.fromkeys(self.extra, ""), "Name": "", "Password": "", "City": ""}
         self.draw()
 
     @property
@@ -47,7 +48,7 @@ class _Form:
         return {"app_id": self.app if self.active else "chat", "caption": "Form", "x": self.x, "y": self.y, "w": 700, "h": 500, "active": True}
 
     def _place(self, n: int) -> tuple[int, int]:
-        return self.x + 300, self.y + 80 + 90 * n
+        return self.x + 300, self.y + self.top + self.pitch * n
 
     def _button(self, n: int) -> tuple[int, int]:
         return self.x + 120 + 220 * n, self.y + 430
@@ -103,7 +104,7 @@ class _Form:
     def key(self, code: int, down: bool) -> bool:
         if down and code == ecodes.KEY_TAB:
             names = list(self.values)
-            self.focus = names[(names.index(self.focus) + 1) % 3] if self.focus else names[0]
+            self.focus = names[(names.index(self.focus) + 1) % len(names)] if self.focus else names[0]
         elif down and self.focus and code == ecodes.KEY_BACKSPACE:
             self.values[self.focus] = ""
         self._later()
@@ -253,6 +254,106 @@ class TestSaveAndReplay(_ReplayTest):
         self.app.reset()
         self.tool("run", params={"pw": "x", "city": "Oslo"})
         self.assertEqual(self.app.page, "Stored Martha Jones in Oslo")
+
+
+class TestTheRightField(_ReplayTest):
+    """Empty fields look the same; what stands next to them tells which one it is."""
+
+    def record(self) -> None:
+        self.app.top, self.app.pitch = 130, 42  # rows as close as in a real form
+        self.app.reset()
+        self.fill_form()
+        self.tool("save", params={"pw": _PASSWORD, "city": "Berlin"})
+        self.app.log.clear()
+
+    def test_rows_that_moved_by_exactly_one_or_more(self):
+        self.record()
+        for top in (130 - 42, 130 + 42, 130 - 84, 130 + 63):
+            with self.subTest(top=top):
+                self.app.top = top
+                self.app.reset()
+                self.tool("run", params={"pw": "geheim", "city": "Oslo"})
+                self.assertEqual(self.app.values, {"Name": "Martha Jones", "Password": "geheim", "City": "Oslo"})
+                self.assertEqual(self.app.page, "Stored Martha Jones in Oslo")
+
+    def test_a_field_that_was_put_in_between_does_not_get_the_password(self):
+        self.record()
+        self.app.reset()
+        self.app.values = {"Name": "", "Birthday": "", "Password": "", "City": ""}
+        self.app.draw()
+        res = self.tool("run", ok=False, params={"pw": "geheim", "city": "Oslo"})
+        self.assertIn("could land in another field", res["error"])
+        self.assertNotIn("geheim", self.app.values.values())
+
+    def test_a_missing_label_sends_nothing(self):
+        self.record()
+        self.app.reset()
+        self.app.values = {"Street": "", "Password": "", "City": ""}
+        self.app.draw()
+        self.app.log.clear()
+        res = self.tool("run", ok=False, params={"pw": "geheim", "city": "Oslo"})
+        self.assertEqual((res["failed_step"], self.app.log), (0, []))
+        self.assertIn("'Name'", res["error"])
+
+
+class _List(_Form):
+    """Rows with a checkbox, a text and the same button in each."""
+    rows = ["Invoice 17", "Invoice 18", "Invoice 21"]
+    blur = False
+
+    def draw(self) -> None:
+        picture = Image.new("RGB", (_W, _H), (245, 245, 245))
+        d, font = ImageDraw.Draw(picture), ImageFont.truetype(_FONT, 15)
+        for n, name in enumerate(self.rows):
+            y = self.y + 60 + 40 * n
+            d.rectangle((self.x + 40, y - 8, self.x + 56, y + 8), fill=(255, 255, 255), outline=(110, 110, 110))
+            d.text((self.x + 70, y), name, fill=(20, 20, 20), font=font, anchor="lm")
+            d.rounded_rectangle((self.x + 400, y - 13, self.x + 480, y + 13), 4, fill=(225, 228, 232), outline=(120, 120, 120))
+            d.text((self.x + 440, y), "Edit", fill=(20, 20, 20), font=font, anchor="mm")
+        if self.blur:  # as on a monitor with another scaling
+            picture = picture.resize((_W * 5 // 4, _H * 5 // 4), Image.BICUBIC).resize((_W, _H), Image.BILINEAR)
+        self.rt.capture.inject_frame(np.asarray(picture).copy())
+
+    def move_and_click(self, x, y, button="left", count=1, **_kw) -> bool:
+        n = round((y - self.y - 60) / 40)
+        self.log.append(f"{'Edit' if x > self.x + 300 else 'box'} {self.rows[n] if 0 <= n < len(self.rows) else None}")
+        return True
+
+
+class TestManyThatLookTheSame(_ReplayTest):
+    def setUp(self):
+        super().setUp()
+        self.app = self.rt.uinput._eis = self.rt.eis = _List(self.rt)
+
+    def test_the_row_of_another_value(self):
+        self.click(440, 1, params={"nr": "Invoice 18"})
+        self.assertEqual(self.replay(["Invoice 17", "Invoice 18", "Invoice 21"], params={"nr": "Invoice 21"}), ["Edit Invoice 21"])
+
+    def click(self, x: int, row: int, **save) -> None:
+        self.batch({"op": "click", "x": self.app.x + x, "y": self.app.y + 60 + 40 * row})
+        self.tool("save", **save)
+        self.app.log.clear()
+
+    def test_the_button_of_the_same_row(self):
+        self.click(440, 1)
+        self.assertEqual(self.replay(["Invoice 16", "Invoice 17", "Invoice 18", "Invoice 21"]), ["Edit Invoice 18"])
+        self.assertEqual(self.replay(["Invoice 18", "Invoice 21"]), ["Edit Invoice 18"])
+        self.assertEqual(self.replay(["Invoice 17", "Invoice 19", "Invoice 21"], ok=False), [])
+
+    def test_the_checkbox_of_the_same_row_also_when_drawn_differently(self):
+        self.click(48, 1)
+        self.assertEqual(self.replay(["Invoice 17", "Invoice 18", "Invoice 21"]), ["box Invoice 18"])
+        self.assertEqual(self.replay(["Invoice 16", "Invoice 17", "Invoice 18"]), ["box Invoice 18"])
+        self.app.blur = True
+        self.assertEqual(self.replay(["Invoice 17", "Invoice 18", "Invoice 21"]), ["box Invoice 18"])
+        self.assertEqual(self.replay(["Invoice 17", "Invoice 19", "Invoice 21"], ok=False), [])
+
+    def replay(self, rows: list[str], ok: bool = True, **run) -> list[str]:
+        self.app.rows = rows
+        self.app.log.clear()
+        self.app.draw()
+        self.tool("run", ok=ok, **run)
+        return self.app.log
 
 
 class TestLimitsStillApply(_ReplayTest):
