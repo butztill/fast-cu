@@ -2889,6 +2889,40 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         self._run_goal_with_switches(clicks, on, must_flip=lambda _question: True, goal_reached=lambda _image: False)
         self.assertTrue(on["Wi-Fi"])
 
+    def test_goal_does_not_type_the_same_text_over_and_over(self):
+        lines = []
+
+        def _editor(rt, step):
+            lines.append(step["text"])
+            img = np.zeros((400, 800, 3), dtype=np.uint8)
+            img[: 30 * len(lines)] = 200
+            rt.capture.inject_frame(img)
+
+        res, _, _, _ = self._run_goal(lambda _image: {"op": "type", "text": "Buy milk"}, _editor, screen=(400, 800), max_steps=12)
+        self.assertEqual((res["status"], len(lines)), ("stuck", 2))
+
+    def test_a_click_that_hits_the_next_row_is_meant_for_the_named_switch(self):
+        from fast_cu.controls import Control, meant
+
+        popup, history, far = (Control("check box", n, (100, y, 20, 20), False) for n, y in (("Show popup", 100), ("Show in history", 130), ("Play sound", 400)))
+        shown = [popup, history, far]
+        self.assertEqual(meant(shown, history, 'Turn on "Show popup"'), popup)
+        self.assertEqual(meant(shown, far, 'Turn on "Show popup"'), far)
+        self.assertEqual(meant(shown, history, "Turn on Show popup and Show in history"), history)
+
+    def test_goal_clicks_the_word_in_an_open_list(self):
+        from unittest.mock import patch
+
+        from fast_cu.controls import Control
+        from fast_cu.grounding import OcrMatch
+
+        blue = OcrMatch("Blue", 1.0, 110, 160, 40, 20, 90.0)
+        with patch.object(FastCuRuntime, "visible_controls", return_value=[Control("menu", "Red", (100, 100, 80, 90))]), \
+             patch("fast_cu.agent_loop.grounding.find_text_in_image", return_value=[blue]):
+            replies = iter([{"op": "click_text", "text": "Blue"}, {"op": "stuck"}])
+            _, steps, _, _ = self._run_goal(lambda _image: next(replies), screen=(400, 800))
+        self.assertEqual((steps[0]["x"], steps[0]["y"]), (130, 170))
+
     def test_a_click_on_a_label_is_meant_for_its_field(self):
         from fast_cu.controls import Control, field_beside
 

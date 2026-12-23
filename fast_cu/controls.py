@@ -10,6 +10,8 @@ _FIELDS = {"entry", "text", "password text", "spin button", "combo box"}
 _CLICKABLE = _SWITCHES | _FIELDS | {"push button", "button", "push button menu", "menu item", "menu", "link", "page tab", "list item", "tree item", "slider"}
 _NEAR = 16  # small models miss by about this many pixels
 _CLEARER = 8  # the next control must be this much farther away
+_NEXT_ROW = 60
+_ONE_LINE = 60  # higher controls hold several things, such as an open list
 _LABEL_REACH = 150  # from the middle of a label to its field
 _MAX_LISTED = 12
 
@@ -29,6 +31,15 @@ class Control:
     def flips(self) -> bool:
         """True if a second click undoes the first. A second click on a radio button changes nothing."""
         return self.on is not None and not self.role.startswith("radio")
+
+    @property
+    def is_entry(self) -> bool:
+        """True for files and the like, where one click often just selects."""
+        return self.role in ("list item", "tree item")
+
+    @property
+    def is_one_line(self) -> bool:
+        return self.box[3] <= _ONE_LINE
 
     @property
     def center(self) -> tuple[int, int]:
@@ -76,6 +87,22 @@ def field_beside(controls: list[Control], x: int, y: int) -> Optional[Control]:
     line = [c for c in controls if c.box[1] <= y <= c.box[1] + c.box[3] and c.box[0] + c.box[2] > x]
     first = min(line, key=lambda c: c.box[0], default=None)
     return first if first is not None and first.is_field and 0 < first.box[0] - x <= _LABEL_REACH else None
+
+
+def contains(control: Control, x: int, y: int) -> bool:
+    return _distance(control, x, y) == 0
+
+
+def meant(controls: list[Control], hit: Control, goal: str) -> Control:
+    """The switch the goal names, if the click hit the one next to it: small models sometimes aim one row too low."""
+    if not hit.flips:
+        return hit
+    text = goal.casefold()
+    named_ones = [c for c in controls if c.flips and len(c.name) >= 3 and c.name.casefold() in text]
+    if len(named_ones) != 1 or hit.name.casefold() in text and hit.name:
+        return hit
+    (x, y), (gx, gy) = hit.center, named_ones[0].center
+    return named_ones[0] if abs(x - gx) + abs(y - gy) <= _NEXT_ROW else hit
 
 
 def same(controls: list[Control], wanted: Control) -> Optional[Control]:

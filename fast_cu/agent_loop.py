@@ -789,6 +789,8 @@ def run_local_goal(
                 if now is not None and now.on != pressed_control.on:
                     last_effect = f'"{now.name}" is now {"on" if now.on else "off"}'
                     history.append(last_effect)
+            if pressed_control is not None and pressed_control.is_entry and changed_since_check and controls.same(_controls(work), pressed_control):
+                extra_warning = extra_warning or f'"{pressed_control.name}" is only selected now. key enter opens it, key f2 renames it.'
             pressed_control = None
             if effect == "field":
                 history.append(f"{acted_name} put the focus into an input field")
@@ -982,8 +984,8 @@ def run_local_goal(
             if op == "click":
                 shown, x, y = _controls(work), step_dict["x"], step_dict["y"]
                 if (control := controls.at(shown, x, y) or controls.field_beside(shown, x, y)) is not None:
-                    left, top, cw, ch = control.box
-                    if not (left <= step_dict["x"] <= left + cw and top <= step_dict["y"] <= top + ch):
+                    control = controls.meant(shown, control, goal_text)
+                    if not controls.contains(control, x, y):
                         step_dict["x"], step_dict["y"] = control.center  # just missed
                 if ocr_mode != "0":
                     label, beside = _label_at(work, step_dict["x"] - ox, step_dict["y"] - oy)
@@ -995,12 +997,13 @@ def run_local_goal(
                 step_dict = {"op": "click", "x": ox + spot[0], "y": oy + spot[1], "button": "left", "count": 1} if spot else {}
             elif op == "click_text" and (shown := _controls(work)):
                 text = str(action.get("text", ""))
-                control = controls.named(shown, text)
-                if control is None and (found := grounding.find_text_in_image(work, text)):
-                    x, y = found[0].center[0] + ox, found[0].center[1] + oy
-                    control = controls.at(shown, x, y) or controls.field_beside(shown, x, y)
+                control, word = controls.named(shown, text), None
+                if (control is None or not control.is_one_line) and (found := grounding.find_text_in_image(work, text)):
+                    word = found[0].center[0] + ox, found[0].center[1] + oy
+                    control = controls.at(shown, *word) or controls.field_beside(shown, *word)
                 if control is not None:
-                    x, y = control.center
+                    # In an open list the word is the target, not the middle of the list.
+                    x, y = word if word and controls.contains(control, *word) else control.center
                     step_dict = {"op": "click", "x": x, "y": y, "button": "left", "count": 1}
             what = _what(action, label, beside)
 
@@ -1076,6 +1079,8 @@ def run_local_goal(
                 )
                 continue
             too_often = not needed and len(key) == 1 and what in achieved and not re.search(r"\b\d{1,3}\b", re.sub(_QUOTED, "", goal_text))
+            # The same text over and over helps nobody.
+            too_often = too_often or op == "type" and achieved.count(what) >= 2
             if (worked or next_row or sent_before) and (key not in repeat_held or risky or too_often):
                 if key in repeat_held:
                     trace.append({"step": i, "op": "stuck", "reason": "risky repeat", "vlm_ms": vlm_ms})
