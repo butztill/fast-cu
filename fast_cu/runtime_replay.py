@@ -22,6 +22,7 @@ _CHECK_S = 10.0
 _STILL_S = 0.2
 _STILL_AFTER_S = 1.5  # do not wait longer than this for something that keeps moving
 _REACTION = 0.25  # of the pixels that a click changed when it was recorded
+_ENOUGH = 600  # pixels, about one word; the result may be shorter next time
 _CONDITIONS = {"text", "gone", "window", "vlm", "color"}
 _SAVE_AGAIN = " When the task is done, cu_skill_save with the same name and without steps stores the repaired version."
 
@@ -202,7 +203,8 @@ class ReplayMixin:
         rect = self._active_app_and_rect({})[1]
         res = self.execute_step(step)
         if res.get("ok") and proof and before is not None and rect:
-            enough = _REACTION * proof if point is not None and note.get("same") != "field" else 0
+            pressed = point if point is not None and note.get("same") != "field" else None
+            enough = min(_REACTION * proof, _ENOUGH) if pressed else 0
 
             def _unchanged() -> str:
                 why = _too_little()
@@ -213,10 +215,10 @@ class ReplayMixin:
 
             def _too_little() -> str:
                 now = self.capture.get_latest()
-                count = changed_pixels(before.image, now.image, rect, (cursor, self.pointer_at())) if now is not None else 0
+                count = changed_pixels(before.image, now.image, rect, (cursor, self.pointer_at()), pressed) if now is not None else 0
                 if count >= max(CHANGED // 2, enough):
                     return ""
-                return f"{'hardly anything' if count >= CHANGED else 'nothing'} changed on the screen, unlike when it was recorded"
+                return f"{'hardly anything' if count >= CHANGED else 'nothing'} changed on the screen, unlike when it was recorded. Check whether it worked before you do it again"
             if why := self._wait_for(_unchanged, _REACT_S):
                 return {**res, "ok": False, "error": why}
         return res

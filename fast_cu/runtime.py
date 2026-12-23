@@ -329,9 +329,17 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
             is_search = button == "left" and is_browser(app) and re.match(_SEARCH_LABEL, label, re.IGNORECASE)
             self._search_field = (app, time.monotonic()) if is_search else None
         if risk:
+            if spot is None:
+                self._confirm(risk, app)
+                return
+            at = tuple(int(v) for v in ((x, y) if x is not None and y is not None else self.uinput.to_capture(*spot)))
+            asked_about = self._picture_of(*at)
             self._confirm(risk, app)
-            if spot is not None:
-                self._still_there(spot, dx, dy, app)
+            self._still_there(spot, dx, dy, app)
+            self._still_looks(at, asked_about)
+            if x is None and (tip := self.pointer_at()) is not None and max(abs(tip[0] - at[0]), abs(tip[1] - at[1])) > 2:
+                with self.recorder.unnoticed():  # the user's hand took it to the question
+                    self.uinput.move_to(*at)
 
     def _refuse_at(self, spot: tuple[float, float], dx: int = 0, dy: int = 0) -> Optional[dict]:
         """Refuse a pointer action that starts, or drops something, where the agent may not go. Returns the window at the start, if known."""
@@ -360,6 +368,28 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         while (now := self._refuse_at(spot, dx, dy)) is not None and str(now.get("app_id") or "") != app:
             if time.monotonic() > deadline:
                 raise Denied(f"another window lies there now ({now.get('app_id')}); nothing was sent")
+            time.sleep(0.02)
+
+    def _picture_of(self, x: int, y: int) -> Optional[tuple[np.ndarray, tuple[int, int], Optional[tuple[int, int]]]]:
+        """(picture, where the point lies in it, the pointer's tip counted from the point)"""
+        cached = self.capture.get_latest()
+        if cached is None:
+            return None
+        picture, at = look.cut(cached.image, x, y)
+        return None if picture is None else (picture, at, self.pointer_near(x, y))
+
+    def _still_looks(self, place: tuple[int, int], asked_about: Optional[tuple]) -> None:
+        """A question takes the focus, which closes an open menu; the click would hit what lies behind it."""
+        if asked_about is None:
+            return
+        picture, at, tip = asked_about
+        deadline = time.monotonic() + 1.0
+        while (cached := self.capture.get_latest()) is not None:
+            if look.is_there(cached.image, picture, at, *place, (tip, self.pointer_near(*place))) or look.alike(cached.image, picture, at, *place, 0.7):
+                return
+            if time.monotonic() > deadline:
+                raise Denied("the user said yes, but the place looks different now (a menu closes when the question opens); nothing was sent. "
+                             "Do not repeat it the same way: use a button or a key for it, or ask the user to do this step")
             time.sleep(0.02)
 
     def _track_focus_key(self, combo: str, app: str) -> None:

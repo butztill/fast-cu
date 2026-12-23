@@ -23,6 +23,7 @@ NOTE = "recorded"  # key in a saved step: where it happened and what the place l
 MAX_STEPS = 200
 _IDLE_S = 900.0  # after this long without a step, the next one starts a new recording
 CHANGED = 60  # pixels; more than a blinking text cursor
+_BUTTON = (200, 48)
 _BEAM = 14  # the pointer over text reaches this far above its tip
 _KEPT_CHECKS = {"wait_for_text", "assert_text", "assert_window", "focus_window"}
 _CLICKS = {"click", "click_text", "click_ui", "smart_click", "click_color", "click_icon", "click_vlm"}
@@ -57,6 +58,7 @@ class Entry:
     typed: list[landmark.Box] = field(default_factory=list)  # in the window: where the screen changed when text was typed
     beside: list[tuple[np.ndarray, tuple[int, int]]] = field(default_factory=list)  # the wide picture for each of them
     changes: int = 0  # how many pixels changed after it
+    beyond: int = 0  # and how many of them outside the button that was clicked
     pics: list[np.ndarray] = field(default_factory=list)  # what changed on the screen after typing, as JPEG
     looks_left: int = 3  # after the step
     own_looks: int = 2  # while it runs
@@ -178,7 +180,10 @@ class Recorder:
             return
         last = self.entries[-1]
         if last.before is not None:
-            last.changes = changed_pixels(last.before.image, frame.image, last.rect, (last.cursor, self._rt.pointer_at())) if last.rect else 0
+            if last.rect:
+                shown = last.before.image, frame.image, last.rect, (last.cursor, self._rt.pointer_at())
+                last.changes = changed_pixels(*shown)
+                last.beyond = changed_pixels(*shown, last.spot) if last.spot else last.changes
         for entry in self.entries[-3:]:
             entry.looks_left -= 1
             self._see_typed(entry, frame)
@@ -244,9 +249,10 @@ def window_of(image: np.ndarray, rect: dict) -> np.ndarray:
     return image[max(0, rect["y"]):rect["y"] + rect["h"], max(0, rect["x"]):rect["x"] + rect["w"]]
 
 
-def changed_pixels(before: np.ndarray, after: np.ndarray, rect: dict, tips: Iterable[Optional[tuple[int, int]]] = ()) -> int:
+def changed_pixels(before: np.ndarray, after: np.ndarray, rect: dict, tips: Iterable[Optional[tuple[int, int]]] = (), clicked: Optional[tuple[int, int]] = None) -> int:
     """How much did the program react? Every pixel counts, because the thin frame of a selected field is all that changes in a
-    large window. `tips`: where the pointer was and is; it does not count."""
+    large window. `tips`: where the pointer was and is; it does not count,
+    and neither does the button at `clicked`, which lights up."""
     if before is after:
         return 0
     if before.shape != after.shape:
@@ -259,6 +265,10 @@ def changed_pixels(before: np.ndarray, after: np.ndarray, rect: dict, tips: Iter
         if tip is not None:
             x, y = tip[0] - max(0, rect["x"]), tip[1] - max(0, rect["y"])
             changed[max(0, y - _BEAM):max(0, y + look.POINTER), max(0, x - 6):max(0, x + look.POINTER)] = False
+    if clicked is not None:
+        x, y = clicked[0] - max(0, rect["x"]), clicked[1] - max(0, rect["y"])
+        w, h = _BUTTON
+        changed[max(0, y - h // 2):max(0, y + h // 2), max(0, x - w // 2):max(0, x + w // 2)] = False
     return int(np.count_nonzero(changed))
 
 
@@ -445,6 +455,10 @@ def _saved_form(e: Entry, types_next: bool, typed: list[landmark.Box]) -> tuple[
                     note["label"] = label
                     note["look"]["word"] = list(columns)
             _tell_apart(e, note, types_next or op == "set_fields", typed)
+            if note.get("same") != "field":
+                note.pop("changes", None)
+                if e.beyond >= CHANGED:
+                    note["changes"] = e.beyond
     return {**step, NOTE: note}, why
 
 

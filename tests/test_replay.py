@@ -326,6 +326,25 @@ class TestTheRightField(_ReplayTest):
         moved[301, 321:620] = moved[333, 321:620] = (30, 110, 220)
         self.assertGreater(changed_pixels(before, moved, rect, tips), CHANGED)
 
+    def test_a_short_result_is_enough(self):
+        self.app.buttons = ["Save", "Discard"]
+        self.batch({"op": "click", **self.app.spot("Save")})  # the whole form goes
+        self.tool("save")
+        self.app.reset()
+        draw = self.app.draw
+
+        def small() -> None:  # this time only a line of text comes
+            done, self.app.page = self.app.page, "form"
+            draw()
+            self.app.page = done
+            if done != "form":
+                image = Image.fromarray(self.rt.capture.get_latest().image)
+                ImageDraw.Draw(image).text((self.app.x + 350, self.app.y + 460), "Stored: Ulm", fill=(20, 20, 20), font=ImageFont.truetype(_FONT, 18))
+                self.rt.capture.inject_frame(np.asarray(image).copy())
+
+        self.app.draw = small
+        self.tool("run")
+
     def test_a_dead_button_that_lights_up_under_the_pointer_is_no_success(self):
         self.record()
         self.app.reset()
@@ -494,6 +513,22 @@ class TestLimitsStillApply(_ReplayTest):
                 self.assertEqual(len(asked), n)
                 self.assertEqual(self.app.pointer, (x + dx, y))
         self.assertNotIn("Delete", self.app.log)
+
+    def test_after_a_yes_nothing_is_clicked_if_the_menu_closed(self):
+        self.app.buttons = ["Delete", "Discard"]
+        self.app.draw()
+        self.rt.policy.confirm = True
+
+        def ask(_text, _t) -> bool:
+            self.app.buttons = []
+            self.app.draw()
+            return True
+
+        spot = self.app.spot("Delete")
+        with patch("fast_cu.deps.ask_user", side_effect=ask):
+            res = self.batch({"op": "click", **spot}, ok=False)
+        self.assertIn("looks different now", json.dumps(res))
+        self.assertEqual(self.app.log, [])
 
     def test_an_app_that_was_forbidden_meanwhile_stays_untouched(self):
         self.fill_form()
