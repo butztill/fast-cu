@@ -14,11 +14,13 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from . import settings
 from .capture import CACHE_DIR
 
 PAUSE_FILE = CACHE_DIR / "PAUSE"
 STATUS_FILE = CACHE_DIR / "STATUS.json"
-QUIET_S = 3.0  # the user counts as active until mouse and keyboard were quiet this long
+HOLD_S = 3.0  # a hold that nobody renews ends after this long
+GHOST_CURSOR_PX = 84  # size of the overlay's click-through pointer picture
 _MAX_NOTE_CHARS = 2000
 DEFAULT_TAKEOVER_COUNTS = int(os.environ.get("FAST_CU_TAKEOVER_COUNTS", "220"))
 
@@ -120,9 +122,9 @@ class SafetyGuard:
     # The user is busy: with mouse or keyboard (reported by the watchdog) or with a note (reported by the overlay).
     # Both are touched again and again while they last, so a crashed writer cannot block the agent.
 
-    def _fresh(self, suffix: str) -> bool:
+    def _fresh(self, suffix: str, seconds: float) -> bool:
         try:
-            return abs(time.time() - self._side_file(suffix).stat().st_mtime) < QUIET_S
+            return abs(time.time() - self._side_file(suffix).stat().st_mtime) < seconds
         except OSError:
             return False
 
@@ -138,21 +140,25 @@ class SafetyGuard:
         self._touch("user-active")
 
     def user_active(self) -> bool:
-        return self._fresh("user-active")
+        return self._fresh("user-active", settings.load().quiet_s)
 
-    def hold(self, on: bool = True) -> None:
+    # Two windows of ours take the keyboard, and each holds the agent on its own.
+
+    def hold(self, on: bool = True, why: str = "note") -> None:
         if on:
-            self._touch("hold")
+            self._touch(f"hold-{why}")
         else:
-            self._side_file("hold").unlink(missing_ok=True)
+            self._side_file(f"hold-{why}").unlink(missing_ok=True)
 
-    def holding(self) -> bool:
-        return self._fresh("hold")
+    def holding(self, why: str = "") -> bool:
+        return any(self._fresh(f"hold-{w}", HOLD_S) for w in ((why,) if why else ("note", "settings")))
 
     def user_busy(self) -> str:
         """What the user is doing that the agent has to wait for, or ""."""
-        if self.holding():
+        if self.holding("note"):
             return "the user is writing you a note"
+        if self.holding("settings"):
+            return "the user is changing the fast-cu settings"
         return "the user is using the mouse or keyboard" if self.user_active() else ""
 
     # Notes from the user to the agent, one file each, removed when the agent gets them.

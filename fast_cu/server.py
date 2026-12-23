@@ -113,7 +113,7 @@ def main() -> None:
     overlay_proc = _spawn_overlay()
     llama_proc = _maybe_spawn_llama()
     def _warm() -> None:  # each first use would otherwise pay ~2 s (watcher, two uinput devices)
-        kwin_bridge._ensure_focus_watcher()
+        kwin_bridge.window_table_kwin()  # starts the focus watcher too
         runtime.uinput._ensure_open()
         if os.environ.get("FAST_CU_INPUT", "").strip().lower() == "eis":
             runtime.eis.start(timeout_s=15.0)
@@ -133,7 +133,7 @@ def main() -> None:
             if took_over:
                 runtime.stop_for_user("the user took over")
             elif runtime.user_wants_stop():
-                runtime.stop_for_user("the user has a note for you")
+                runtime.stop_for_user(runtime.safety.user_busy() or "the user has a note for you")
 
     threading.Thread(target=_release_worker, name="fast-cu-sigusr1", daemon=True).start()
 

@@ -12,6 +12,7 @@ Fixes all three Wayland/KWin normal-window limitations:
 from __future__ import annotations
 
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -23,7 +24,7 @@ gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gdk, GLib, Gtk, GtkLayerShell
 
 from .capture import CACHE_DIR
-from .safety import SafetyGuard
+from .safety import GHOST_CURSOR_PX, SafetyGuard
 
 POS_FILE = CACHE_DIR / "overlay_pos.json"
 NOTE_IDLE_S = 20.0  # an untouched empty note field closes by itself after this long, or it would hold the agent forever
@@ -69,7 +70,7 @@ window {
     padding: 2px 10px;
     font-size: 12px;
 }
-#close-btn {
+#close-btn, #settings-btn {
     background: transparent;
     color: rgba(255, 255, 255, 0.65);
     border: none;
@@ -79,6 +80,9 @@ window {
 }
 #close-btn:hover {
     color: #ff6b6b;
+}
+#settings-btn:hover {
+    color: #ffffff;
 }
 """
 
@@ -192,6 +196,13 @@ class FastCuLayerOverlay(Gtk.Window):
         self._note_btn.connect("clicked", lambda _w: self._cancel_note() if self._note_open else self._open_note())
         pill.pack_start(self._note_btn, False, False, 0)
 
+        settings_btn = Gtk.Button.new_from_icon_name("open-menu-symbolic", Gtk.IconSize.MENU)
+        settings_btn.set_name("settings-btn")
+        settings_btn.set_can_focus(False)
+        settings_btn.set_tooltip_text("Einstellungen")
+        settings_btn.connect("clicked", self._on_settings)
+        pill.pack_start(settings_btn, False, False, 0)
+
         close_btn = Gtk.Button(label="×")
         close_btn.set_name("close-btn")
         close_btn.set_can_focus(False)
@@ -245,6 +256,10 @@ class FastCuLayerOverlay(Gtk.Window):
         self._guard.stop_rules()
         self._rules_btn.hide()
         self._rules_ts = time.monotonic()  # give the servers a moment to drop them
+
+    def _on_settings(self, _btn) -> None:
+        # a process of its own: an ordinary window with its own name, and nothing in it can stop the bar
+        GLib.spawn_async([sys.executable, "-m", "fast_cu.settings_window"], flags=GLib.SpawnFlags.SEARCH_PATH)
 
     def _build_note_window(self, visual) -> Gtk.Window:
         """The text field has its own surface: KWin gives it the keyboard when it appears, and the window
@@ -415,7 +430,7 @@ def _read_cursor_event() -> dict | None:
 class FastCuGhostCursor(Gtk.Window):
     """Click-through Layer.OVERLAY virtual AI pointer + click ripple (follows cursor_state.json)."""
 
-    def __init__(self, size: int = 84) -> None:
+    def __init__(self, size: int = GHOST_CURSOR_PX) -> None:
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
         self._size = int(size)
         self._half = self._size // 2

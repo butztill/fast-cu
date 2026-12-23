@@ -1,7 +1,8 @@
 """User-owned limits the agent cannot switch off: app allow/block list and confirmation of risky input.
 
 Read once at server start from ~/.config/fast-cu/policy.toml (or $FAST_CU_POLICY). No file means the
-defaults below; a broken file refuses all input instead of silently falling back.
+defaults below; a broken file refuses all input instead of silently falling back. What the user picks per app
+in the settings window (settings.py) wins over these lists and applies at once.
 """
 
 from __future__ import annotations
@@ -11,10 +12,11 @@ import re
 import shutil
 import subprocess
 import tomllib
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Iterable, Optional
 
+from . import settings
 from .capture import CACHE_DIR
 from .input_ctrl import KEY_ALIASES
 
@@ -63,6 +65,8 @@ class Policy:
     confirm_timeout_s: int = 60
     error: str = ""
     path: str = ""
+    apps: dict[str, str] = field(default_factory=dict)  # from the settings window: exact name -> settings.LEVELS
+    settings_error: str = ""
 
     @staticmethod
     def default_path() -> Path:
@@ -75,7 +79,7 @@ class Policy:
             return cls()
         try:
             data = tomllib.loads(path.read_text(encoding="utf-8"))
-            types = {f.name: type(getattr(cls(), f.name)) for f in fields(cls) if f.name not in ("error", "path")}
+            types = {f.name: type(getattr(cls(), f.name)) for f in fields(cls) if f.name not in ("error", "path", "apps", "settings_error")}
             for key, value in data.items():
                 if key not in types or type(value) is not types[key]:
                     raise ValueError(f"unknown key or wrong type: {key}")
@@ -85,24 +89,55 @@ class Policy:
         except Exception as exc:
             return cls(error=f"{path}: {exc}", path=str(path))
 
-    def blocked(self, app_id: str) -> Optional[str]:
-        """Why input into this app is refused, or None."""
+    def refresh(self) -> None:
+        """Take over what the user changed in the settings window meanwhile."""
+        current = settings.load()
+        self.apps, self.settings_error = current.apps, current.error
+
+    def broken(self) -> Optional[str]:
+        """Why all input is refused, or None."""
         if self.error:
             return f"policy file is broken, all input refused ({self.error})"
+        return f"all input refused: {self.settings_error}" if self.settings_error else None
+
+    def _chosen(self, app_id: str, desktop: str = "") -> Optional[str]:
+        return self.apps.get(app_id.lower()) or self.apps.get(desktop.lower())
+
+    def blocked(self, app_id: str, desktop: str = "") -> Optional[str]:
+        """Why input into this app is refused, or None. `desktop` is the name of its .desktop file, if known."""
+        if why := self.broken():
+            return why
         app = app_id.lower()
+        if chosen := self._chosen(app_id, desktop):
+            return f"the user set '{app_id or desktop}' to never touch; only they can change that, in the fast-cu settings" if chosen == settings.NEVER else None
         if hit := next((b for b in self.block_apps if b.lower() in app), None):
             return f"'{app_id}' is blocked by policy (block_apps: {hit})"
         if self.allow_apps and not any(a.lower() in app for a in self.allow_apps if app):
             return f"'{app_id or 'unknown window'}' is not in policy allow_apps"
         return None
 
-    def confirm_app(self, app_id: str) -> bool:
-        return any(a.lower() in app_id.lower() for a in self.confirm_apps)
+    def asks(self, app_id: str, desktop: str = "") -> bool:
+        """Is there any confirmation in this app?"""
+        chosen = self._chosen(app_id, desktop)
+        return chosen == settings.ASK or (self.confirm and chosen != settings.FREE)
 
-    def key_risk(self, combo: str, app_id: str, held: Iterable[str] = ()) -> Optional[str]:
+    def confirm_app(self, app_id: str, desktop: str = "") -> bool:
+        """Does every Enter in this app need a yes?"""
+        return self._chosen(app_id, desktop) == settings.ASK or any(a.lower() in app_id.lower() for a in self.confirm_apps)
+
+    def standard(self, app_id: str) -> str:
+        """What applies to an app the user has not set: "never", "ask" (every Enter), "" (only risky steps) or "free"."""
+        bare = replace(self, apps={}, settings_error="")
+        if bare.blocked(app_id):
+            return settings.NEVER
+        if not self.confirm:
+            return settings.FREE
+        return settings.ASK if bare.confirm_app(app_id) else ""
+
+    def key_risk(self, combo: str, app_id: str, held: Iterable[str] = (), desktop: str = "") -> Optional[str]:
         """Judge the keys that are really pressed: "control", "leftctrl" and a ctrl held by key_down are all ctrl."""
         keys = key_names(combo) | set(held)
-        if is_enter(combo) and (keys & _CTRL or self.confirm_app(app_id)):
+        if is_enter(combo) and (keys & _CTRL or self.confirm_app(app_id, desktop)):
             return f"press {combo}" + (" with ctrl held" if keys & _CTRL and not key_names(combo) & _CTRL else "")
         if keys & _SHIFT and key_names(combo) & _DELETE:
             return f"press shift+{combo.split('+')[-1].strip()} (permanent delete)"

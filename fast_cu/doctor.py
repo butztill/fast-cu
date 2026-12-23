@@ -32,6 +32,10 @@ def checks() -> list[tuple[bool, bool, str, str]]:
 
     policy = Policy.load()
     out.append((not policy.error, True, f"policy ({policy.path or 'defaults'})", policy.error))
+    from . import settings
+
+    error = settings.load().error
+    out.append((not error, True, "settings (permissions per app)", error))
     return out
 
 
