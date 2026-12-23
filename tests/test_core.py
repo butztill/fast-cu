@@ -2755,7 +2755,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         self.assertEqual((res["status"], len(steps), rows), ("stuck", 1, ["Milk", "Stamps"]))
         self.assertIn('beside "Milk"', res["reason"])
 
-    def test_goal_clicks_in_the_right_row_and_not_a_dozen_times(self):
+    def test_goal_clicks_in_the_right_row_and_only_once(self):
         from fast_cu.grounding import tesseract_available
 
         if not tesseract_available():
@@ -2776,8 +2776,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
 
         chair = {"op": "click_text", "text": "Order", "beside": "Chair"}
         res, steps, _, _ = self._run_goal(lambda _image: chair, _add, first=_shop(), goal="Put a chair into the cart")
-        self.assertEqual((res["status"], set(cart)), ("stuck", {2}))
-        self.assertLessEqual(len(cart), 2)
+        self.assertEqual((res["status"], cart), ("stuck", [2]))
         self.assertEqual({s["op"] for s in steps}, {"click"})
 
     def test_goal_sends_a_message_once_even_if_the_button_moves(self):

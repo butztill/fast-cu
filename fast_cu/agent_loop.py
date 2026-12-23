@@ -493,6 +493,7 @@ def run_local_goal(
     repeat_count = 0
     previous_sig: Optional[tuple] = None
     scroll_is_useless = False  # the last scroll moved nothing
+    misses = 0  # clicks in a row that did nothing
     achieved: list[str] = []  # names of all actions that had an effect
     repeat_held: set[tuple] = set()  # actions that were already held back once because they had worked before
     risky_done: list[tuple[str, np.ndarray]] = []  # delete, send and similar buttons that had an effect, with the picture before
@@ -766,10 +767,13 @@ def run_local_goal(
             advice_block = f"Next step found by checking the screen: {advice}\n" if advice else ""
             controls = list(dict.fromkeys(a for a in achieved if a.startswith("click")))[-5:]
             if controls and not warn_block.strip():
-                warn_block = (
-                    f"\nAlready done: {'; '.join(controls)}. Is everything the goal asks for done? Then reply done. "
-                    "Otherwise do only the part that is still missing, not these again.\n"
+                # The first ending keeps the model from doing more than was asked. In lists it makes it forget the other rows.
+                rest = (
+                    "Is everything the goal asks for done? Then reply done. Otherwise do only the part that is still missing, not these again."
+                    if '" beside "' not in controls[-1]
+                    else "Do the part of the goal that is still missing."
                 )
+                warn_block = f"\nAlready done: {'; '.join(controls)}. {rest}\n"
             user_prompt = (
                 f"Goal: {goal_text}\nStep {i + 1}/{max_n}.{label_block}\nRecent actions:\n{hist_txt}{warn_block}{advice_block}Next command:"
             )
@@ -853,6 +857,9 @@ def run_local_goal(
                 trace.append({"step": i, "op": "wait", "changed": changed, "waited_ms": waited_ms, "vlm_ms": vlm_ms})
                 idle_waits = 0 if changed or _stopped() else idle_waits + 1
                 if idle_waits:
+                    misses += acted_place is not None and unanswered is not None
+                    if misses >= 2 and not scroll_is_useless and not advice:
+                        advice = "scroll down 5, because the control may be further down"
                     if _done_unnoticed(work, enc["data_base64"]):
                         return _finished(i, _UNNOTICED, vlm_ms)
                     extra_warning = "You waited and nothing changed, so nothing is loading. Do not wait again: do the next step of the goal."
@@ -920,8 +927,8 @@ def run_local_goal(
             sent_before = risky and not beside and any(old == button.casefold() and _is_same_button(before, work, button) for old, before in risky_done)
             if sent_before:
                 key = (button.casefold(),)
-            # Two lamps instead of one are possible, a dozen are not, unless the goal gives a number.
-            too_often = len(key) == 1 and achieved.count(what) >= 2 and not re.search(r"\b\d{1,3}\b", re.sub(_QUOTED, "", goal_text))
+            # One lamp was asked for unless the goal gives a number.
+            too_often = len(key) == 1 and what in achieved and not re.search(r"\b\d{1,3}\b", re.sub(_QUOTED, "", goal_text))
             if (worked or next_row or sent_before) and (key not in repeat_held or risky or too_often):
                 if key in repeat_held:
                     trace.append({"step": i, "op": "stuck", "reason": "risky repeat", "vlm_ms": vlm_ms})
@@ -939,6 +946,8 @@ def run_local_goal(
                 extra_warning = f"{what} worked already{f': {last_effect}' if last_effect else ''}. " + (
                     "Once more could hit something else. Reply done if the goal is reached."
                     if risky
+                    else f'For another row use click_text "{button}" beside the name in that row. Reply done if nothing is missing.'
+                    if beside
                     else "Do the part of the goal that is still missing, or reply done. Repeat it only if the goal needs it once more."
                 )
                 continue
@@ -977,6 +986,7 @@ def run_local_goal(
                 advice = ""
                 done_before = [*done_before, (sig, work)][-_CIRCLE_STEPS:]
                 achieved.append(what)
+                misses = int(op == "scroll")  # looking further down, one more miss is enough to go on
                 if risky:
                     risky_done.append((button.casefold(), work))
             if repeat_count >= 3 and _done_unnoticed(work, enc["data_base64"]):
