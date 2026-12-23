@@ -386,6 +386,14 @@ def _find_in_row(image: np.ndarray, text: str, beside: str) -> Optional[tuple[in
     return match.center if match is not None and distance <= max(12, match.h) else None
 
 
+def _is_same_button(before: np.ndarray, now: np.ndarray, button: str) -> bool:
+    """True unless one more button with this name has appeared since, as in the dialog that asks whether to delete."""
+    try:
+        return len(grounding.find_text_in_image(now, button)) <= len(grounding.find_text_in_image(before, button))
+    except Exception:
+        return True
+
+
 def _is_another_row(before: np.ndarray, button: str, beside: str, goal: str, by_text: bool) -> bool:
     """True if a button belongs to something that the goal does not name and that was on the screen before, such as the next file in a list.
 
@@ -758,7 +766,10 @@ def run_local_goal(
             advice_block = f"Next step found by checking the screen: {advice}\n" if advice else ""
             controls = list(dict.fromkeys(a for a in achieved if a.startswith("click")))[-5:]
             if controls and not warn_block.strip():
-                warn_block = f"\nAlready done: {'; '.join(controls)}. Do the part of the goal that is still missing.\n"
+                warn_block = (
+                    f"\nAlready done: {'; '.join(controls)}. Is everything the goal asks for done? Then reply done. "
+                    "Otherwise do only the part that is still missing, not these again.\n"
+                )
             user_prompt = (
                 f"Goal: {goal_text}\nStep {i + 1}/{max_n}.{label_block}\nRecent actions:\n{hist_txt}{warn_block}{advice_block}Next command:"
             )
@@ -905,9 +916,13 @@ def run_local_goal(
             if worked and _done_unnoticed(work, enc["data_base64"]):
                 return _finished(i, _UNNOTICED, vlm_ms)
             next_row = risky and any(old == button.casefold() and _is_another_row(before, button, beside, goal_text, op == "click_text" and not beside) for old, before in risky_done)
+            # The page may have moved the button, so without a row its name counts, not its place.
+            sent_before = risky and not beside and any(old == button.casefold() and _is_same_button(before, work, button) for old, before in risky_done)
+            if sent_before:
+                key = (button.casefold(),)
             # Two lamps instead of one are possible, a dozen are not, unless the goal gives a number.
-            too_often = len(key) == 1 and achieved.count(what) >= 2 and not re.search(r"\d", goal_text)
-            if (worked or next_row) and (key not in repeat_held or risky or too_often):
+            too_often = len(key) == 1 and achieved.count(what) >= 2 and not re.search(r"\b\d{1,3}\b", re.sub(_QUOTED, "", goal_text))
+            if (worked or next_row or sent_before) and (key not in repeat_held or risky or too_often):
                 if key in repeat_held:
                     trace.append({"step": i, "op": "stuck", "reason": "risky repeat", "vlm_ms": vlm_ms})
                     return {
@@ -924,7 +939,7 @@ def run_local_goal(
                 extra_warning = f"{what} worked already{f': {last_effect}' if last_effect else ''}. " + (
                     "Once more could hit something else. Reply done if the goal is reached."
                     if risky
-                    else "Look at the screen: repeat it only if the goal needs it once more. Otherwise do the next step, or reply done."
+                    else "Do the part of the goal that is still missing, or reply done. Repeat it only if the goal needs it once more."
                 )
                 continue
             same_in_a_row = same_in_a_row + 1 if sig == previous_sig else 1

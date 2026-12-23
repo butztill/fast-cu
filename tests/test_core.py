@@ -2780,6 +2780,22 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         self.assertLessEqual(len(cart), 2)
         self.assertEqual({s["op"] for s in steps}, {"click"})
 
+    def test_goal_sends_a_message_once_even_if_the_button_moves(self):
+        from unittest.mock import patch
+
+        sent = []
+
+        def _chat(rt, _step):
+            sent.append(1)
+            img = np.zeros((800, 800, 3), dtype=np.uint8)
+            img[: 60 * len(sent)] = 200
+            rt.capture.inject_frame(img)
+
+        clicks = iter([{"op": "click", "x": 100, "y": 300 + 60 * k} for k in range(9)])
+        with patch("fast_cu.agent_loop._label_at", return_value=("Send", "")), patch("fast_cu.agent_loop._is_same_button", return_value=True):
+            res, _, _, _ = self._run_goal(lambda _image: next(clicks), _chat, screen=(800, 800))
+        self.assertEqual((res["status"], len(sent)), ("stuck", 1))
+
     def test_goal_sees_a_small_change(self):
         def _tick(rt, _step):
             img = np.zeros((800, 1280, 3), dtype=np.uint8)
