@@ -22,6 +22,7 @@ from .vision import roi_edges
 
 # Tiny LRU cache keyed by (blake2b(raw_image_bytes), shape, lang, min_conf).
 # Eliminates repeated ~25ms libtesseract calls when batches run multiple checks on the same frame.
+_READ_IN_PARTS: set[tuple] = set()  # pictures in _OCR_CACHE of which only the changed lines were read
 _OCR_CACHE: "OrderedDict[tuple, list[tuple[str, int, int, int, int, float]]]" = OrderedDict()
 _OCR_CACHE_MAX = 16
 SURE_SCORE = 0.85  # what fuzzy_find_boxes gives when the text itself is there, perhaps with more around it
@@ -86,7 +87,8 @@ def _ocr_words(
     digest = hashlib.blake2b(buf, digest_size=12).digest()
     cache_key = (digest, work_img.shape, use_lang, round(min_conf, 1))
     cached = _OCR_CACHE.get(cache_key)
-    if cached is not None:
+    read_again = not incremental and cache_key in _READ_IN_PARTS
+    if cached is not None and not read_again:
         _OCR_CACHE.move_to_end(cache_key)
         return cached
 
@@ -130,15 +132,16 @@ def _ocr_words(
             if not used_incremental:
                 proc_img, scale, _is_dark = preprocess_for_ocr(work_img)
                 boxes = eng.recognize_gray(proc_img, min_conf=min_conf, coord_scale=scale)
-            if incremental:
+            if incremental or read_again:  # the next change builds on the better reading
                 _INCR_STATE[incr_key] = (work_img.copy(), list(boxes))
                 _INCR_STATE.move_to_end(incr_key)
             while len(_INCR_STATE) > _INCR_STATE_MAX:
                 _INCR_STATE.popitem(last=False)
             _OCR_CACHE[cache_key] = boxes
             _OCR_CACHE.move_to_end(cache_key)
+            (_READ_IN_PARTS.add if used_incremental else _READ_IN_PARTS.discard)(cache_key)
             while len(_OCR_CACHE) > _OCR_CACHE_MAX:
-                _OCR_CACHE.popitem(last=False)
+                _READ_IN_PARTS.discard(_OCR_CACHE.popitem(last=False)[0])
             return boxes
     except Exception:
         pass
@@ -491,8 +494,12 @@ def find_text_in_image(
     roi: Optional[list[int]] = None,
     timeout_s: float = 3.0,
     allow_tophat: bool = True,
+    full: bool = False,
 ) -> list[OcrMatch]:
-    """Run local Tesseract TSV OCR via stdin bytes with optional ROI crop and dark-UI preprocessing."""
+    """Run local Tesseract TSV OCR via stdin bytes with optional ROI crop and dark-UI preprocessing.
+
+    Usually only the changed lines are read anew. That can miss words, so `full` reads everything once more if it was done that way.
+    """
     work_img = image
     ox, oy = offset
     if roi and len(roi) == 4:
@@ -501,7 +508,7 @@ def find_text_in_image(
         ox += x0
         oy += y0
 
-    boxes = _run_tesseract_cached(work_img, lang=lang, min_conf=20.0, timeout_s=timeout_s, roi_key=(ox, oy))
+    boxes = _run_tesseract_cached(work_img, lang=lang, min_conf=20.0, timeout_s=timeout_s, roi_key=(ox, oy), incremental=not full)
     matches = fuzzy_find_boxes(query, boxes, min_score=min_score, offset=(ox, oy))
     if not matches and (not lang or lang == "auto"):
         fb_lang = detect_fallback_lang()

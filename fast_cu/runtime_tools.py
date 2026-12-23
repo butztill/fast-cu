@@ -281,7 +281,7 @@ class ToolMixin:
                 require_window=str(args.get("require_window", "") or "").strip(),
                 roi=args.get("roi"),
                 max_steps=int(args.get("max_steps", 12)),
-                max_side=int(args.get("max_side", 672)),
+                max_side=int(args.get("max_side", 1288)),
                 thinking=None if args.get("thinking") is None else bool(args["thinking"]),
                 verify_done=bool(args.get("verify_done", True)),
                 settle_timeout_ms=int(args.get("settle_timeout_ms", 250)),

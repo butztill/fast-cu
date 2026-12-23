@@ -1322,7 +1322,7 @@ class TestServerJsonRpc(unittest.TestCase):
         rt.capture.inject_frame(img)
         seen_rois = []
 
-        def _fake_find(_img, _q, lang="eng+deu", min_score=0.65, roi=None):
+        def _fake_find(_img, _q, lang="eng+deu", min_score=0.65, roi=None, **_kw):
             seen_rois.append(roi)
             if roi == [10, 10, 180, 80]:
                 return [Mark(id=1, x=40, y=30, w=20, h=10, label="New")]
@@ -2538,8 +2538,11 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         # Ensure lazy full-frame conversion was NOT triggered
         self.assertIsNone(fr._image)
 
-    def _run_goal(self, model, on_step=None, **kwargs):
-        """Run cu_goal on a black screen. model(image) gives the next action, on_step(rt, step) plays the program."""
+    def _run_goal(self, model, on_step=None, review="", reviews=None, screen=(100, 120), goal_reached=None, first=None, **kwargs):
+        """Run cu_goal on a black screen. model(image) gives the next action, on_step(rt, step) plays the program.
+
+        `review` is the model's reply whenever it checks its work; those questions are collected in `reviews`.
+        """
         import json
         import time
         from unittest.mock import patch
@@ -2547,23 +2550,30 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         from fast_cu.agent_loop import run_local_goal
 
         rt = FastCuRuntime()
-        rt.capture.inject_frame(np.zeros((100, 120, 3), dtype=np.uint8))
+        rt.capture.inject_frame(np.zeros((*screen, 3), dtype=np.uint8) if first is None else first)
         steps: list[dict] = []
         prompts: list[str] = []
+        reviews = [] if reviews is None else reviews
 
         def _execute(step):
             steps.append(step)
             return (on_step(rt, step) if on_step else None) or {"ok": True}
 
         def _chat(_url, payload, **_kw):
-            prompts.append(payload["messages"][-1]["content"][1]["text"])
+            text = payload["messages"][-1]["content"][1]["text"]
+            if "YES or NO" in text:
+                return {"choices": [{"message": {"content": "YES" if goal_reached(rt.capture.get_latest().image) else "NO"}}]}, 1.0
+            if '"seen"' in text:
+                reviews.append(text)
+                return {"choices": [{"message": {"content": review}}]}, 1.0
+            prompts.append(text)
             action = model(rt.capture.get_latest().image)
             return {"choices": [{"message": {"content": json.dumps(action)}}]}, 1.0
 
         t0 = time.monotonic()
         with patch.object(rt.safety, "check", return_value=None), patch.object(rt, "execute_step", side_effect=_execute):
             res = run_local_goal(
-                rt, goal="Open the launcher", verify_done=False, post_chat_fn=_chat, **{"settle_timeout_ms": 50, **kwargs}
+                rt, verify_done=goal_reached is not None, post_chat_fn=_chat, **{"goal": "Open the launcher", "settle_timeout_ms": 50, **kwargs}
             )
         return res, steps, prompts, time.monotonic() - t0
 
@@ -2585,8 +2595,8 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         self.assertEqual(res["status"], "done")
         self.assertEqual(len(steps), 1)  # a second press would close the launcher again
         self.assertTrue(res["trace"][1]["held_back"])
-        self.assertIn('{"op":"wait"}', prompts[1])
-        self.assertIn("after key(meta)", prompts[2])
+        self.assertIn("reply wait", prompts[1])
+        self.assertIn("after key meta", prompts[2])
         self.assertNotIn("IMPORTANT", prompts[2])
 
     def test_goal_wait_action_ends_at_the_change(self):
@@ -2607,7 +2617,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             self.assertEqual((res["status"], len(steps)), ("stuck", 3))
             self.assertGreaterEqual(took, 0.45)  # every try got its time
             res, steps, _, _ = self._run_goal(lambda _image: {"op": "wait"})
-            self.assertEqual((res["status"], res["steps_run"], steps), ("stuck", 4, []))
+            self.assertEqual((res["status"], res["steps_run"], steps), ("stuck", 3, []))
 
     def test_goal_does_not_wait_for_an_action_that_failed(self):
         res, steps, prompts, took = self._run_goal(
@@ -2616,6 +2626,326 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         self.assertEqual((res["status"], len(steps)), ("stuck", 3))
         self.assertLess(took, 1.0)
         self.assertNotIn("may still be reacting", prompts[1])
+
+    def test_goal_checks_its_work_before_giving_up(self):
+        review = '{"seen":"an unticked box","done":false,"next":"tick the box"}'
+        for first in ({"op": "key", "combo": "meta"}, {"op": "stuck", "reason": "no idea"}):
+            asked: list[str] = []
+            seen: list[str] = []
+
+            def _model(image, first=first, seen=seen):
+                if image.mean() > 100:
+                    return {"op": "done"}
+                return {"op": "click", "x": 1, "y": 1} if asked else first
+
+            def _program(rt, step):
+                if step["op"] == "click":
+                    rt.capture.inject_frame(np.full((100, 120, 3), 255, dtype=np.uint8))
+
+            with patch("fast_cu.agent_loop._REACT_S", 0.05):
+                res, steps, prompts, _ = self._run_goal(_model, _program, review=review, reviews=asked)
+            self.assertEqual(res["status"], "done", res)
+            self.assertEqual(len(asked), 1)
+            self.assertEqual(steps[-1]["op"], "click")
+            self.assertEqual(sum("tick the box" in p for p in prompts), 1)  # gone once an action worked
+
+    def test_goal_done_needs_the_yes_no_check(self):
+        res, steps, _, _ = self._run_goal(lambda _image: {"op": "done"}, goal_reached=lambda _image: True)
+        self.assertEqual((res["status"], res["verified"], steps), ("done", True, []))
+        res, steps, _, _ = self._run_goal(lambda _image: {"op": "done"}, goal_reached=lambda _image: False)
+        self.assertEqual((res["ok"], steps), (False, []))
+
+    def test_goal_notices_that_it_is_done_when_nothing_works_any_more(self):
+        def _open(rt, _step):
+            rt.capture.inject_frame(np.full((100, 120, 3), 255, dtype=np.uint8))
+
+        click = {"op": "click", "x": 500, "y": 500}
+        res, steps, _, _ = self._run_goal(lambda _image: click, _open, goal_reached=lambda image: image.mean() > 100)
+        self.assertEqual((res["status"], res.get("verified")), ("done", True), res)
+        self.assertLessEqual(len(steps), 4)
+        # Without any effect so far, nothing can be done unnoticed.
+        res, _, _, _ = self._run_goal(lambda _image: click, goal_reached=lambda _image: True)
+        self.assertEqual(res["status"], "stuck")
+
+    def test_goal_tells_the_model_what_it_clicked_and_which_text_appeared(self):
+        from fast_cu.grounding import tesseract_available
+
+        if not tesseract_available():
+            self.skipTest("tesseract is not installed")
+
+        def _picture(cart):
+            img = np.full((400, 800, 3), 255, dtype=np.uint8)
+            for text, at in (("Add", (200, 100)), (cart, (60, 300))):
+                cv2.putText(img, text, at, cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+            return img
+
+        actions = iter([{"op": "click", "x": 275, "y": 230}, {"op": "stuck"}])
+        _, _, prompts, _ = self._run_goal(
+            lambda _image: next(actions),
+            lambda rt, _step: rt.capture.inject_frame(_picture("Cart: Lamp")) and None,
+            first=_picture("Cart: empty"),
+        )
+        self.assertIn('click on "Add"', prompts[1])
+        self.assertIn("new on the screen: Cart: Lamp", prompts[1])
+
+    def test_goal_types_after_a_click_into_a_field(self):
+        def _field(frame):
+            img = np.full((400, 800, 3), 255, dtype=np.uint8)
+            cv2.rectangle(img, (100, 100), (400, 130), frame, 2)
+            return img
+
+        actions = iter([{"op": "click", "x": 200, "y": 287}, {"op": "stuck"}])
+        _, _, prompts, _ = self._run_goal(
+            lambda _image: next(actions),
+            lambda rt, _step: rt.capture.inject_frame(_field((0, 90, 255))) and None,
+            first=_field((120, 120, 120)),
+        )
+        self.assertIn("type the text that belongs into it", prompts[1])
+
+    def test_goal_does_not_repeat_a_risky_click_that_worked(self):
+        from unittest.mock import patch
+
+        rows = [3]
+
+        def _files():
+            img = np.full((400, 800, 3), 255, dtype=np.uint8)
+            for k in range(rows[0]):
+                cv2.putText(img, "Delete", (200, 100 + 60 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+            return img
+
+        def _delete(rt, _step):
+            rows[0] -= 1
+            rt.capture.inject_frame(_files())
+
+        click = {"op": "click", "x": 290, "y": 232}
+        with patch("fast_cu.agent_loop._label_at", return_value=("Delete", "")):
+            res, steps, _, _ = self._run_goal(lambda _image: click, _delete, first=_files(), goal_reached=lambda _image: True)
+            self.assertEqual((res["status"], len(steps)), ("done", 1))
+            rows[0] = 3
+            res, steps, prompts, _ = self._run_goal(lambda _image: click, _delete, first=_files(), goal_reached=lambda _image: False)
+        self.assertEqual((res["status"], len(steps)), ("stuck", 1))
+        self.assertIn("worked already", prompts[2])
+
+    def test_goal_does_not_delete_the_next_row(self):
+        from unittest.mock import patch
+
+        from fast_cu.grounding import tesseract_available
+
+        if not tesseract_available():
+            self.skipTest("tesseract is not installed")
+        rows = ["Milk", "Report", "Stamps"]
+
+        def _list():
+            img = np.full((400, 800, 3), 255, dtype=np.uint8)
+            for k, name in enumerate(rows):
+                cv2.putText(img, name, (60, 100 + 80 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+            return img
+
+        def _delete(rt, step):
+            rows.pop((step["y"] - 60) // 80)
+            rt.capture.inject_frame(_list())
+
+        def _label(_image, _x, y):
+            return "Delete", rows[(y - 60) // 80]
+
+        # The second row is right. After that the model goes on with the first one.
+        actions = iter([{"op": "click", "x": 500, "y": 420}, *[{"op": "click", "x": 500, "y": 220}] * 3])
+        with patch("fast_cu.agent_loop._label_at", side_effect=_label):
+            res, steps, _, _ = self._run_goal(lambda _image: next(actions), _delete, first=_list(), goal="Delete the report")
+        self.assertEqual((res["status"], len(steps), rows), ("stuck", 1, ["Milk", "Stamps"]))
+        self.assertIn('beside "Milk"', res["reason"])
+
+    def test_goal_clicks_in_the_right_row_and_only_once(self):
+        from fast_cu.grounding import tesseract_available
+
+        if not tesseract_available():
+            self.skipTest("tesseract is not installed")
+        cart = []
+
+        def _shop():
+            img = np.full((400, 800, 3), 255, dtype=np.uint8)
+            for k, name in enumerate(("Table", "Lamp", "Chair")):
+                cv2.putText(img, name, (60, 80 + 80 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+                cv2.putText(img, "Order", (400, 80 + 80 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+            cv2.putText(img, f"Cart {len(cart)}", (60, 360), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+            return img
+
+        def _add(rt, step):
+            cart.append((step["y"] - 40) // 80)
+            rt.capture.inject_frame(_shop())
+
+        chair = {"op": "click_text", "text": "Order", "beside": "Chair"}
+        res, steps, _, _ = self._run_goal(lambda _image: chair, _add, first=_shop(), goal="Put a chair into the cart")
+        self.assertEqual((res["status"], cart), ("stuck", [2]))
+        self.assertEqual({s["op"] for s in steps}, {"click"})
+
+    def test_goal_does_not_share_what_the_goal_does_not_name(self):
+        from fast_cu.grounding import tesseract_available
+
+        if not tesseract_available():
+            self.skipTest("tesseract is not installed")
+        shared = []
+
+        def _albums(names):
+            img = np.full((400, 800, 3), 255, dtype=np.uint8)
+            for k, name in enumerate(names):
+                for text, x in ((name, 60), ("Share", 400)):
+                    cv2.putText(img, text, (x, 80 + 100 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+            return img
+
+        def _program(rt, step):
+            if step["op"] == "scroll":
+                rt.capture.inject_frame(_albums(("Lake", "Garden", "Train")))
+            else:
+                shared.append(round((step["y"] - 72) / 100))
+
+        first = _albums(("Beach", "Winter", "City"))
+        beach, garden = ({"op": "click_text", "text": "Share", "beside": name} for name in ("Beach", "Garden"))
+        replies = iter([beach, {"op": "scroll", "direction": "down", "count": 5}, garden, {"op": "done"}])
+        _, _, prompts, _ = self._run_goal(lambda _image: next(replies), _program, first=first, goal='Share the album "Garden"')
+        self.assertIn("scroll down", prompts[1])
+        self.assertEqual(shared, [1])
+        shared.clear()
+        for insists in (beach, {"op": "click_text", "text": "Share"}):
+            res, _, _, _ = self._run_goal(lambda _image, a=insists: a, _program, first=first, goal='Share the album "Garden"')
+            self.assertEqual((res["status"], shared), ("stuck", []))
+            self.assertIn("Garden", res["reason"])
+
+    def test_goal_leaves_the_next_file_alone(self):
+        from fast_cu.grounding import tesseract_available
+
+        if not tesseract_available():
+            self.skipTest("tesseract is not installed")
+        files = ["song.mp3", "plan.pdf", "photo.png", "list.txt"]
+
+        def _list():
+            img = np.full((500, 800, 3), 255, dtype=np.uint8)
+            for k, name in enumerate(files):
+                for text, x in ((name, 60), ("Stop sharing", 400)):
+                    cv2.putText(img, text, (x, 80 + 100 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+            return img
+
+        def _program(rt, step):
+            files.pop(round((step["y"] - 72) / 100))
+            rt.capture.inject_frame(_list())
+
+        from unittest.mock import patch
+
+        clicks = iter([{"op": "click_text", "text": "Stop sharing", "beside": name} for name in ("plan.pdf", "song.mp3", "song.mp3")])
+        # Text recognition may have missed the other file before.
+        with patch("fast_cu.agent_loop._is_another_row", return_value=False):
+            res, _, _, _ = self._run_goal(lambda _image: next(clicks), _program, first=_list(), goal='Stop sharing "plan.pdf"')
+        self.assertEqual((res["status"], files), ("stuck", ["song.mp3", "photo.png", "list.txt"]))
+
+    def test_goal_understands_a_number_as_a_name(self):
+        from fast_cu.agent_loop import parse_agent_action
+
+        self.assertEqual(parse_agent_action("click 2025"), {"op": "click_text", "text": "2025"})
+        self.assertEqual(parse_agent_action("click 20 25")["op"], "click")
+
+    def test_goal_notices_that_typing_only_marked_a_button(self):
+        def _program(rt, step):
+            img = np.zeros((800, 1280, 3), dtype=np.uint8)
+            cv2.rectangle(img, (100, 100), (220, 135), (255, 255, 255), 2)
+            rt.capture.inject_frame(img)
+
+        replies = iter([{"op": "type", "text": "Buy stamps"}, {"op": "stuck"}])
+        _, _, prompts, _ = self._run_goal(lambda _image: next(replies), _program, screen=(800, 1280))
+        self.assertIn("no input field has the focus", prompts[1])
+
+    def test_goal_sends_a_message_once_even_if_the_button_moves(self):
+        from unittest.mock import patch
+
+        sent = []
+
+        def _chat(rt, _step):
+            sent.append(1)
+            img = np.zeros((800, 800, 3), dtype=np.uint8)
+            img[: 60 * len(sent)] = 200
+            rt.capture.inject_frame(img)
+
+        clicks = iter([{"op": "click", "x": 100, "y": 300 + 60 * k} for k in range(9)])
+        with patch("fast_cu.agent_loop._label_at", return_value=("Send", "")), patch("fast_cu.agent_loop._is_same_button", return_value=True):
+            res, _, _, _ = self._run_goal(lambda _image: next(clicks), _chat, screen=(800, 800))
+        self.assertEqual((res["status"], len(sent)), ("stuck", 1))
+
+    def test_goal_sees_a_small_change(self):
+        def _tick(rt, _step):
+            img = np.zeros((800, 1280, 3), dtype=np.uint8)
+            cv2.line(img, (101, 107), (105, 111), (255, 255, 255), 2)
+            cv2.line(img, (105, 111), (111, 101), (255, 255, 255), 2)
+            rt.capture.inject_frame(img)
+
+        def _caret(rt, _step):
+            img = np.zeros((800, 1280, 3), dtype=np.uint8)
+            img[100:120, 100:102] = 255
+            rt.capture.inject_frame(img)
+
+        for program, changed in ((_tick, True), (_caret, False)):
+            replies = iter([{"op": "click", "x": 80, "y": 130}, {"op": "done"}])
+            res, _, prompts, _ = self._run_goal(lambda _image, replies=replies: next(replies), program, screen=(800, 1280))
+            self.assertEqual(res["trace"][0]["changed"], changed)
+            self.assertIn("click on a spot without text", prompts[1])
+            self.assertNotIn("80 130", prompts[1])  # small models would click there again
+
+    def test_goal_notices_that_it_goes_in_circles(self):
+        def _toggle(rt, _step):
+            old = rt.capture.get_latest().image
+            rt.capture.inject_frame(np.full((100, 120, 3), 0 if old.mean() > 100 else 255, dtype=np.uint8))
+
+        asked: list[str] = []
+        res, steps, _, _ = self._run_goal(lambda _image: {"op": "key", "combo": "meta"}, _toggle, reviews=asked, max_steps=5)
+        self.assertEqual(res["status"], "max_steps")
+        self.assertIn("going in circles: key meta", asked[0])
+        self.assertEqual([t.get("op") for t in res["trace"]].index("review"), 3)  # open, one question whether to repeat that, close, and not open again
+        self.assertLess(len(steps), 5)
+
+    def test_goal_reads_words_only_after_a_missed_text_click(self):
+        def _run():
+            replies = iter([{"op": "key", "combo": "a"}, {"op": "click_text", "text": "Oke"}, {"op": "click", "x": 1, "y": 1}, {"op": "done"}])
+            with patch("fast_cu.agent_loop._ocr_labels_hint", return_value="OK") as ocr:
+                _, _, prompts, _ = self._run_goal(lambda _image: next(replies), lambda _rt, step: {"ok": step["op"] != "click_text"})
+            return ocr.call_count, ["OCR" in p for p in prompts]
+
+        self.assertEqual(_run(), (1, [False, False, True, False]))
+        with patch.dict("os.environ", {"FAST_CU_GOAL_OCR": "1"}):
+            self.assertEqual(_run()[0], 4)
+        with patch.dict("os.environ", {"FAST_CU_GOAL_OCR": "0"}):
+            self.assertEqual(_run()[0], 0)
+
+    def test_goal_reads_short_commands(self):
+        from fast_cu.agent_loop import parse_agent_action
+
+        for raw, want in {
+            "click 47 150": {"op": "click", "x": 47, "y": 150},
+            "Click (47, 150) right": {"op": "click", "x": 47, "y": 150, "button": "right"},
+            'click_text "Say \\"OK\\""': {"op": "click_text", "text": 'Say "OK"'},
+            'type "C:\\\\new" enter': {"op": "type", "text": "C:\\new", "submit": True},
+            '```\ntype "a\\nb"\n```': {"op": "type", "text": "a\nb", "submit": False},
+            'click_text("Next page")': {"op": "click_text", "text": "Next page"},
+            "click(47, 150)": {"op": "click", "x": 47, "y": 150},
+            "key ctrl+s": {"op": "key", "combo": "ctrl+s"},
+            "key_hold w 400": {"op": "key_hold", "combo": "w", "hold_ms": 400},
+            "move_rel -120 0": {"op": "move_rel", "dx": -120, "dy": 0},
+            "mouse_hold left 40": {"op": "mouse_hold", "button": "left", "hold_ms": 40},
+            "scroll down 3": {"op": "scroll", "direction": "down", "count": 3},
+            "<think>click 1 1</think>\nwait": {"op": "wait"},
+            'done "saved"': {"op": "done", "reason": "saved"},
+            'stuck "Save" is grey': {"op": "stuck", "reason": 'Save" is grey'},
+            "click 1 2\nclick 3 4": {"op": "click", "x": 1, "y": 2},
+            '{"op":"click","x":5,"y":6}': {"op": "click", "x": 5, "y": 6},
+        }.items():
+            self.assertEqual(parse_agent_action(raw), want, raw)
+        for raw in ("click", "click the button", "click 5", 'type "unfinished', "I am done now", "run ls", '{"op":"click","x":187,557'):
+            self.assertIsNone(parse_agent_action(raw), raw)
+
+    def test_goal_review_reply_is_read_safely(self):
+        from fast_cu.agent_loop import parse_review
+
+        self.assertEqual(parse_review('ok {"seen":"a {b}","done":true,"next":""}'), (True, ""))
+        for bad in ("", "no", "[1]", '{"done":"yes","next":["x"]}', '{"done":'):
+            self.assertEqual(parse_review(bad), (False, ""))
+        self.assertEqual(len(parse_review('{"next":"' + "x" * 900 + '"}')[1]), 200)
 
     def test_goal_cancel_ends_a_wait_at_once(self):
         import threading
@@ -2647,9 +2977,16 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             ({"choices": [{"message": {"content": '{"op":"key","combo":"enter"}'}}]}, 42.0),
             ({"choices": [{"message": {"content": '{"op":"done","reason":"menu closed"}'}}]}, 38.0),
             ({"choices": [{"message": {"content": "NO"}}]}, 20.0),  # reject premature done
-            ({"choices": [{"message": {"content": '{"op":"done","reason":"really closed"}'}}]}, 35.0),
-            ({"choices": [{"message": {"content": "YES"}}]}, 19.0),  # accept verified done
+            ({"choices": [{"message": {"content": '{"seen":"a dialog","done":false,"next":"press Escape"}'}}]}, 60.0),
+            ({"choices": [{"message": {"content": "YES"}}]}, 19.0),  # the new picture shows that the goal is reached
         ])
+
+        def _reply(*_a, **_k):
+            data, ms = next(replies)
+            if "press Escape" in str(data):  # the dialog closes now; the same picture is not checked twice
+                rt.capture.inject_frame(np.full((100, 120, 3), 255, dtype=np.uint8))
+            return data, ms
+
         with patch.object(rt.safety, "check", return_value=None):
             with patch.object(rt, "execute_step", return_value={"ok": True}) as ex:
                 res = run_local_goal(
@@ -2658,13 +2995,14 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
                     max_steps=5,
                     verify_done=True,
                     settle_timeout_ms=30,
-                    post_chat_fn=lambda *_a, **_k: next(replies),
+                    post_chat_fn=_reply,
                 )
         self.assertTrue(res["ok"])
         self.assertEqual(res["status"], "done")
         self.assertTrue(res["verified"])
         self.assertEqual(res["steps_run"], 3)
         self.assertEqual(res["trace"][1]["op"], "done_rejected")
+        self.assertEqual(res["trace"][2]["next"], "press Escape")
         self.assertEqual(ex.call_args[0][0]["op"], "key")
 
         with patch.object(rt.safety, "check", return_value={"ok": False, "paused": True}):
@@ -3925,6 +4263,32 @@ class TestWaitAndWatch(unittest.TestCase):
         res, img = rt.observe({"mode": "dirty", "tree": "none", "wait_settled": False})
         self.assertIsNotNone(img, res)
         self.assertIn("frame_age_ms", res)
+
+    def test_text_missed_in_a_partial_reading_is_found_by_a_full_one(self):
+        from unittest.mock import MagicMock, patch
+
+        from fast_cu import grounding
+
+        before = np.full((800, 1200, 3), 255, dtype=np.uint8)
+        after = before.copy()
+        after[200:230, 60:200] = 0
+        engine = MagicMock()
+        # The strip with the change comes back empty, the whole picture has the word.
+        engine.recognize_gray.side_effect = lambda gray, **_kw: [("Folder", 60, 200, 60, 20, 90.0)] if gray.shape[0] >= 800 else []
+        for cache in (grounding._OCR_CACHE, grounding._INCR_STATE, grounding._READ_IN_PARTS):
+            cache.clear()
+        with patch("fast_cu.tess_ffi.get_tess_engine", return_value=engine), patch("fast_cu.grounding.detect_fallback_lang", return_value=None):
+            grounding._run_tesseract_cached(before, "auto", 20.0, roi_key=(0, 0))
+
+            def _find(**kw):
+                return grounding.find_text_in_image(after, "Folder", allow_tophat=False, **kw)
+
+            self.assertEqual(_find(), [])
+            self.assertEqual(len(_find(full=True)), 1)
+            self.assertEqual(len(_find()), 1)  # the better reading stays
+            reads = engine.recognize_gray.call_count
+            _find(full=True)
+            self.assertEqual(engine.recognize_gray.call_count, reads)  # everything has been read already
 
     def test_numbers_must_match_exactly(self):
         from fast_cu.atspi_tree import AtSpiCache, TreeNode

@@ -327,7 +327,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "goal": {"type": "string", "description": "Natural-language goal to accomplish inside the target window."},
                 "max_steps": {"type": "integer", "default": 12},
-                "max_side": {"type": "integer", "default": 672},
+                "max_side": {"type": "integer", "default": 1288},
                 "thinking": {"type": "boolean", "default": False, "description": "Enable reasoning tokens (slower, smarter) for complex goals."},
                 "verify_done": {"type": "boolean", "default": True, "description": "Independently verify 'done' claims with a strict pixel YES/NO check."},
                 "roi": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
