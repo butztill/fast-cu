@@ -1,5 +1,6 @@
 # Small web pages for goal_bench.py: (name, group, page body, goal, JavaScript that is true once the goal is reached).
-# The "known" tasks were used while cu_goal was changed, the "new" ones only to check the result.
+# "known" and "new" tasks were looked at while cu_goal was changed. The "unseen" ones only check the result:
+# once a failure among them has led to a change, move it to "new" and write another one.
 
 _PAGE = """<style>body{margin:0;background:#232629;color:#eee;font:14px sans-serif}button,input,select{font:14px sans-serif;padding:6px 14px;background:#3a4046;color:#eee;border:1px solid #777;border-radius:4px}a{color:#8bf}td{padding:7px 16px} body{background:#f4f4f6;color:#222}input,button{background:#fff;color:#222}#m,.h{display:none} .w{margin:50px;background:#fff;padding:26px;width:700px}</style>"""
 
@@ -198,6 +199,76 @@ TASKS: tuple[tuple[str, str, str, str, str], ...] = (
         "new",
         '<div class=w><button onclick="document.querySelectorAll(\'.p\').forEach(e=>e.style.display=\'none\');e1.style.display=\'block\'">File</button> <button onclick="document.querySelectorAll(\'.p\').forEach(e=>e.style.display=\'none\');e2.style.display=\'block\'">Edit</button><div id=e1 class="h p"><p>Open</p><p onclick="e3.style.display=\'block\'">Export as...</p></div><div id=e2 class="h p"><p>Undo</p></div><div id=e3 class="h p" style="margin-left:120px"><p onclick="r.textContent=\'Exported as PNG\'">PNG</p><p onclick="window.ok=1;r.textContent=\'Exported as PDF\'">PDF</p></div><p id=r></p></div>',
         'Export the document as PDF',
+        'window.ok',
+    ),
+    (
+        "timer",
+        "unseen",
+        '<div class=w><h2>Timer</h2><p>Minutes <button onclick="t(-5)">Less</button> <b id=n>10</b> <button onclick="t(5)">More</button></p><button onclick="window.ok=x==20;r.textContent=\'Running: \'+x+\' minutes\'">Start</button><p id=r></p></div><script>var x=10;function t(d){x=Math.max(5,x+d);n.textContent=x}</script>',
+        'Set the timer to 20 minutes and start it',
+        'window.ok',
+    ),
+    (
+        "signup",
+        "unseen",
+        '<div class=w><h2>Newsletter</h2><p>Name<br><input id=a1></p><p>City<br><input id=a2></p><button onclick="window.ok=a1.value==\'Mia\'&&a2.value==\'Bonn\';r.textContent=window.ok?\'Thank you, Mia\':\'Please check your entries\'">Sign up</button><p id=r></p></div>',
+        'Sign up for the newsletter as Mia from Bonn',
+        'window.ok',
+    ),
+    (
+        "notice",
+        "unseen",
+        '<div class=w><h2>Recipes</h2><p onclick="if(k.style.display!=\'none\')return;window.ok=0;r.textContent=\'Apple cake: 30 minutes\'">Apple cake</p><p onclick="if(k.style.display!=\'none\')return;window.ok=1;r.textContent=\'Onion soup: 30 minutes\'">Onion soup</p><p onclick="if(k.style.display!=\'none\')return;window.ok=0;r.textContent=\'Potato salad: 30 minutes\'">Potato salad</p><h3 id=r></h3></div><div id=k style="position:fixed;inset:0;background:#0008"><div style="margin:240px auto;width:380px;background:#fff;padding:22px"><h3>Get our app</h3><p>Cook faster with the app.</p><button>Install</button> <button onclick="k.style.display=\'none\'">Not now</button></div></div>',
+        'Open the recipe for onion soup',
+        'window.ok',
+    ),
+    (
+        "album",
+        "unseen",
+        '<div class=w><h2>Photos</h2><div style="height:110px;border-bottom:1px solid #ccc"><p>Beach</p><button onclick="window.ok=0&&!window.ok2;window.ok2=1;r.textContent=\'Shared: Beach\'">Share</button></div><div style="height:110px;border-bottom:1px solid #ccc"><p>Mountains</p><button onclick="window.ok=0&&!window.ok2;window.ok2=1;r.textContent=\'Shared: Mountains\'">Share</button></div><div style="height:110px;border-bottom:1px solid #ccc"><p>Birthday</p><button onclick="window.ok=0&&!window.ok2;window.ok2=1;r.textContent=\'Shared: Birthday\'">Share</button></div><div style="height:110px;border-bottom:1px solid #ccc"><p>Winter</p><button onclick="window.ok=0&&!window.ok2;window.ok2=1;r.textContent=\'Shared: Winter\'">Share</button></div><div style="height:110px;border-bottom:1px solid #ccc"><p>City</p><button onclick="window.ok=0&&!window.ok2;window.ok2=1;r.textContent=\'Shared: City\'">Share</button></div><div style="height:110px;border-bottom:1px solid #ccc"><p>Zoo</p><button onclick="window.ok=0&&!window.ok2;window.ok2=1;r.textContent=\'Shared: Zoo\'">Share</button></div><div style="height:110px;border-bottom:1px solid #ccc"><p>Lake</p><button onclick="window.ok=0&&!window.ok2;window.ok2=1;r.textContent=\'Shared: Lake\'">Share</button></div><div style="height:110px;border-bottom:1px solid #ccc"><p>Garden</p><button onclick="window.ok=1&&!window.ok2;window.ok2=1;r.textContent=\'Shared: Garden\'">Share</button></div><div style="height:110px;border-bottom:1px solid #ccc"><p>Train</p><button onclick="window.ok=0&&!window.ok2;window.ok2=1;r.textContent=\'Shared: Train\'">Share</button></div><p id=r style="position:fixed;top:0;right:20px"></p></div>',
+        'Share the album "Garden" from the list',
+        'window.ok',
+    ),
+    (
+        "sort",
+        "unseen",
+        '<div class=w><h2>Orders</h2><p>Sorted by: <b id=s>Name</b></p><button onclick="m1.style.display=\'block\'">Sort</button><div id=m1 class=h><p onclick="s.textContent=\'Name\';m1.style.display=\'none\';window.ok=0">Name</p><p onclick="s.textContent=\'Date\';m1.style.display=\'none\';window.ok=1">Date</p><p onclick="s.textContent=\'Price\';m1.style.display=\'none\';window.ok=0">Price</p></div></div>',
+        'Sort the orders by date',
+        'window.ok',
+    ),
+    (
+        "note",
+        "unseen",
+        '<div class=w><h2>Notes</h2><button onclick="e.style.display=\'block\'">New note</button><div id=e class=h><textarea id=t rows=3 cols=40></textarea><br><button onclick="window.ok=/^buy stamps\\W*$/i.test(t.value.trim());r.innerHTML+=\'<p>Saved: \'+t.value+\'</p>\';e.style.display=\'none\'">Save</button></div><div id=r></div></div>',
+        'Create a new note that says "Buy stamps" and save it',
+        'window.ok',
+    ),
+    (
+        "cancel",
+        "unseen",
+        '<div class=w><div id=a><h2>Copying files</h2><p id=p>Copying 214 of 900 files</p><button onclick="q.style.display=\'block\'">Cancel</button><div id=q class=h><p>Stop copying?</p><button onclick="q.style.display=\'none\'">Continue copying</button> <button onclick="window.ok=1;a.innerHTML=\'<h2>Copying stopped</h2>\'">Stop</button></div></div></div>',
+        'Cancel the copying of the files',
+        'window.ok',
+    ),
+    (
+        "players",
+        "unseen",
+        '<div class=w><h2>New game</h2><p>Players: <button onclick="c(\'Players\',\'1\',this)">1</button> <button onclick="c(\'Players\',\'2\',this)">2</button> <button onclick="c(\'Players\',\'4\',this)">4</button></p><p>Level: <button onclick="c(\'Level\',\'Easy\',this)">Easy</button> <button onclick="c(\'Level\',\'Normal\',this)">Normal</button> <button onclick="c(\'Level\',\'Hard\',this)">Hard</button></p><button onclick="window.ok=k.Players==\'2\'&&k.Level==\'Hard\';r.textContent=\'Game started\'">Start game</button><p id=r></p></div><script>var k={};function c(l,o,b){k[l]=o;for(const e of b.parentNode.children)e.style.background="#fff";b.style.background="#9cf"}</script>',
+        'Start a hard game for 2 players',
+        'window.ok',
+    ),
+    (
+        "unread",
+        "unseen",
+        '<div class=w><h2>Mail</h2><p><label><input type=checkbox onchange="document.querySelectorAll(\'.x\').forEach(e=>e.style.display=this.checked?\'none\':\'block\');window.ok=this.checked"> Show unread only</label></p><p class=x>Weekly report (read)</p><p>Your parcel arrives today</p><p class=x>Team photo (read)</p></div>',
+        'Show only the unread mails',
+        'window.ok',
+    ),
+    (
+        "restore",
+        "unseen",
+        '<div class=w><h2>Trash</h2><p>song.mp3 <button onclick="this.parentNode.remove();window.n=(window.n||0)+1;window.ok=n==1&&0">Restore</button></p><p>thesis.odt <button onclick="this.parentNode.remove();window.n=(window.n||0)+1;window.ok=n==1&&1">Restore</button></p><p>photo.png <button onclick="this.parentNode.remove();window.n=(window.n||0)+1;window.ok=n==1&&0">Restore</button></p><p>list.txt <button onclick="this.parentNode.remove();window.n=(window.n||0)+1;window.ok=n==1&&0">Restore</button></p></div>',
+        'Restore only the file thesis.odt',
         'window.ok',
     ),
 )

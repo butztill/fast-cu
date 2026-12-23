@@ -74,7 +74,7 @@ def main() -> None:
     ap.add_argument("--url", default="http://127.0.0.1:11435/v1")
     ap.add_argument("--model", default="auto")
     ap.add_argument("--browser", help="path of the browser, if Playwright has not installed one")
-    ap.add_argument("--group", choices=("known", "new"), help="only these tasks (default: all)")
+    ap.add_argument("--group", choices=("known", "new", "unseen"), help="only these tasks (default: all)")
     ap.add_argument("--only", help="task names, separated by commas")
     ap.add_argument("--max-side", type=int, help="longest side of the picture the model gets (default: that of cu_goal)")
     ap.add_argument("--repo", default=str(HERE.parent), help="fast-cu checkout to test, to compare versions")
@@ -118,11 +118,11 @@ def main() -> None:
             results.append({"task": name, "group": group, "solved": solved, "said": said, "steps": res.get("steps_run"), "seconds": round(seconds, 1), "call_ms": [round(c) for c in calls], "trace": res.get("trace")})
             print(f"{name:10} {group:5} {'solved' if solved else 'FAILED':6} says {said:9} {res.get('steps_run'):2} steps {seconds:6.1f} s", flush=True)
             page.close()
+            if args.out:  # after every task, so that a stopped run keeps its traces
+                Path(args.out).write_text(json.dumps(results, indent=1, ensure_ascii=False, default=str), encoding="utf-8")
         browser.close()
 
-    if args.out:
-        Path(args.out).write_text(json.dumps(results, indent=1, ensure_ascii=False, default=str), encoding="utf-8")
-    for group in ("known", "new"):
+    for group in ("known", "new", "unseen"):
         if rows := [r for r in results if r["group"] == group]:
             done = [r for r in rows if r["said"] == "done"]
             print(
