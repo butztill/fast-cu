@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.1 — Clicks by name hit the right control, and `cu_goal` opens and renames files
 
 - **Clicks by name press only what is visible**: with accessibility on, `click_text` and `smart_click` could press an entry of a closed menu ("Save As..." for "Save") or a button in another window of the same program. Something scrolled out of view must now be scrolled to first.
 - **Clicks by name find the real controls of more programs**: with accessibility on, `click_text` and `smart_click` now recognise a program by its process, because names such as `org.kde.dolphin` and `dolphin` did not match and the text was searched on the screen instead. Calculator keys are found by their sign, although accessibility calls them "Eight" or "Multiplizieren".
