@@ -13,7 +13,6 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Optional
 
 import numpy as np
 
@@ -31,7 +30,7 @@ _TEMPLATE_HALF = 8  # 16x16 patch
 _TEMPLATE_MIN_STD = 6.0  # skip NCC on flat solid-color swatches
 
 
-def _patch_rgb_sig(image: np.ndarray, x: int, y: int, half: int = 6) -> Optional[list[int]]:
+def _patch_rgb_sig(image: np.ndarray, x: int, y: int, half: int = 6) -> list[int] | None:
     """Compute a cursor-robust median RGB signature over a small patch around (x, y)."""
     if image is None or image.ndim != 3:
         return None
@@ -50,7 +49,7 @@ def _rgb_dist(a: list[int], b: list[int]) -> float:
     return float(max(abs(int(a[i]) - int(b[i])) for i in range(3)))
 
 
-def _patch_gray(image: np.ndarray, x: int, y: int, half: int = _TEMPLATE_HALF) -> Optional[np.ndarray]:
+def _patch_gray(image: np.ndarray, x: int, y: int, half: int = _TEMPLATE_HALF) -> np.ndarray | None:
     """Extract a (2*half)x(2*half) uint8 grayscale patch centered near (x, y)."""
     if image is None or image.ndim != 3:
         return None
@@ -69,7 +68,7 @@ def _encode_template(gray: np.ndarray) -> str:
     return base64.b64encode(gray.tobytes()).decode("ascii")
 
 
-def _decode_template(b64: str, size: int = _TEMPLATE_HALF * 2) -> Optional[np.ndarray]:
+def _decode_template(b64: str, size: int = _TEMPLATE_HALF * 2) -> np.ndarray | None:
     try:
         raw = base64.b64decode(b64.encode("ascii"))
         if len(raw) != size * size:
@@ -79,7 +78,7 @@ def _decode_template(b64: str, size: int = _TEMPLATE_HALF * 2) -> Optional[np.nd
         return None
 
 
-def _template_score(image: np.ndarray, cx: int, cy: int, ref: np.ndarray, margin: int = 4) -> Optional[float]:
+def _template_score(image: np.ndarray, cx: int, cy: int, ref: np.ndarray, margin: int = 4) -> float | None:
     """Return normalized cross-correlation in [-1, 1] over a small search window, or None if flat."""
     if float(np.std(ref)) < _TEMPLATE_MIN_STD:
         return None
@@ -107,14 +106,14 @@ def _template_score(image: np.ndarray, cx: int, cy: int, ref: np.ndarray, margin
     return float(np.sum(a * b) / denom) if denom > 1e-6 else -1.0
 
 
-def _norm_context(context: Optional[str]) -> str:
+def _norm_context(context: str | None) -> str:
     return " ".join(str(context or "").strip().lower().split())[:120]
 
 
 class UiMapStore:
     """Thread-safe-enough JSON store mapping (app_id, key) -> relative window position."""
 
-    def __init__(self, path: Optional[Path] = None) -> None:
+    def __init__(self, path: Path | None = None) -> None:
         self.path = Path(path) if path is not None else DEFAULT_MAP_PATH
         self._data: dict[str, dict[str, dict]] = {}
         self._load()
@@ -151,10 +150,10 @@ class UiMapStore:
         key: str,
         x: int,
         y: int,
-        win_rect: Optional[dict] = None,
-        image: Optional[np.ndarray] = None,
-        meta: Optional[dict] = None,
-        context: Optional[str] = None,
+        win_rect: dict | None = None,
+        image: np.ndarray | None = None,
+        meta: dict | None = None,
+        context: str | None = None,
         force: bool = False,
     ) -> dict:
         """Record an observation; promote to 'stable' once seen consistently at the same spot."""
@@ -219,15 +218,15 @@ class UiMapStore:
         self,
         app_id: str,
         key: str,
-        win_rect: Optional[dict] = None,
-        image: Optional[np.ndarray] = None,
-        max_rgb_diff: Optional[float] = None,
-        min_template_score: Optional[float] = None,
-        context: Optional[str] = None,
+        win_rect: dict | None = None,
+        image: np.ndarray | None = None,
+        max_rgb_diff: float | None = None,
+        min_template_score: float | None = None,
+        context: str | None = None,
         require_context: bool = False,
         max_size_drift: float = 0.20,
         force: bool = False,
-    ) -> Optional[dict]:
+    ) -> dict | None:
         """Return cached coords only once an element proved stable (unless force=True)."""
         app = self._norm_app(app_id)
         k = self._norm_key(key)
@@ -239,9 +238,9 @@ class UiMapStore:
         if "rx" in entry and "ry" in entry and win_rect and int(win_rect.get("w", 0)) > 0 and int(win_rect.get("h", 0)) > 0:
             ww, wh = int(win_rect["w"]), int(win_rect["h"])
             ew, eh = int(entry.get("win_w", 0)), int(entry.get("win_h", 0))
-            if not force and ew > 0 and eh > 0:
-                if abs(ww - ew) / float(ew) > max_size_drift or abs(wh - eh) / float(eh) > max_size_drift:
-                    return None
+            sizes_known = ew > 0 and eh > 0
+            if not force and sizes_known and max(abs(ww - ew) / ew, abs(wh - eh) / eh) > max_size_drift:
+                return None
             cx = int(round(int(win_rect["x"]) + float(entry["rx"]) * ww))
             cy = int(round(int(win_rect["y"]) + float(entry["ry"]) * wh))
             coord_mode = "window_rel"
@@ -252,7 +251,7 @@ class UiMapStore:
         template_score = None
         norm_ctx = _norm_context(context)
         entry_ctx = entry.get("context")
-        context_match: Optional[bool] = None
+        context_match: bool | None = None
         if require_context and norm_ctx:
             if not entry_ctx or norm_ctx != entry_ctx:
                 return None
@@ -302,7 +301,7 @@ class UiMapStore:
     def list_app(self, app_id: str) -> dict[str, dict]:
         return dict(self._data.get(self._norm_app(app_id), {}))
 
-    def forget(self, app_id: str, key: Optional[str] = None) -> dict:
+    def forget(self, app_id: str, key: str | None = None) -> dict:
         app = self._norm_app(app_id)
         if key is None:
             removed = len(self._data.pop(app, {}))

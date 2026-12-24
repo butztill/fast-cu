@@ -14,7 +14,8 @@ dependencies = ["numpy", "opencv-python-headless", "pillow", "evdev"]
 
 [project.optional-dependencies]
 fast = ["orjson"]
-test = ["pytest"]
+test = ["pytest", "pytest-xdist"]
+dev = ["pytest", "pytest-xdist", "ruff", "mypy"]
 
 [project.scripts]
 fast-cu = "fast_cu.server:main"
@@ -28,3 +29,30 @@ fast_cu = ["eis_shim.c"]
 
 [tool.setuptools.dynamic]
 version = { attr = "fast_cu.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 140
+target-version = "py311"
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F",  # pycodestyle, pyflakes
+    "I",  # sorted imports
+    "B",  # likely bugs
+    "C4", "SIM", "UP",  # simpler, current Python
+    "RUF100",  # noqa comments that are no longer needed
+]
+ignore = [
+    "E501",  # the formatter wraps code; long texts for people and models stay on one line
+    "SIM105",  # try/except/pass is as clear as contextlib.suppress
+    "SIM108",  # a ternary is not always easier to read
+]
+
+[tool.ruff.lint.per-file-ignores]
+"bench/*" = ["E402"]  # the repository is put on sys.path first
+"tests/*" = ["B023"]  # functions made in a loop are only called in the same round
+"fast_cu/overlay.py" = ["E402"]  # gi needs the versions before the import
+"fast_cu/settings_window.py" = ["E402"]

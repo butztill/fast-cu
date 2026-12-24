@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 
@@ -35,6 +36,7 @@ def _run_vlm_branch(rt: Any, step: dict, vr: dict, matched: bool, expect: bool) 
 
 
 # --- Input actions ---
+
 
 def _op_click(rt: Any, step: dict, deps: Any) -> dict:
     res, _ = rt.click(step)
@@ -155,14 +157,14 @@ def _op_stroke(rt: Any, step: dict, deps: Any) -> dict:
     def_post_release = 18.0 if prof == "fast" else (60.0 if prof == "safe" else 40.0)
     raw_pts = step.get("points") or []
     pts = [(int(p[0]), int(p[1])) for p in raw_pts if isinstance(p, (list, tuple)) and len(p) >= 2]
-    stroke_kw = dict(
-        step_delay_ms=float(step.get("step_delay_ms", def_step_delay)),
-        interpolate_px=float(step.get("interpolate_px", 0.0)),
-        corner_dwell_ms=float(step.get("corner_dwell_ms", 0.0)),
-        end_dwell_ms=float(step.get("end_dwell_ms", def_end_dwell)),
-        post_release_ms=float(step.get("post_release_ms", def_post_release)),
-        cancel_check=rt._cancel_check() if hasattr(rt, "_cancel_check") else rt.safety.is_paused,
-    )
+    stroke_kw = {
+        "step_delay_ms": float(step.get("step_delay_ms", def_step_delay)),
+        "interpolate_px": float(step.get("interpolate_px", 0.0)),
+        "corner_dwell_ms": float(step.get("corner_dwell_ms", 0.0)),
+        "end_dwell_ms": float(step.get("end_dwell_ms", def_end_dwell)),
+        "post_release_ms": float(step.get("post_release_ms", def_post_release)),
+        "cancel_check": rt._cancel_check() if hasattr(rt, "_cancel_check") else rt.safety.is_paused,
+    }
     if str(step.get("delivery", "pointer")).lower() == "pen":
         return rt.uinput.pen_stroke(pts, **stroke_kw)
     return rt.uinput.stroke(pts, button=str(step.get("button", "left")), **stroke_kw)
@@ -173,6 +175,7 @@ def _op_command_palette(rt: Any, step: dict, deps: Any) -> dict:
 
 
 # --- Vision / OCR / Color / Icon actions ---
+
 
 def _op_read_text(rt: Any, step: dict, deps: Any) -> dict:
     cached = rt.capture.get_latest()
@@ -453,8 +456,10 @@ def _op_wait_any(rt: Any, step: dict, deps: Any) -> dict:
     from .watch import CONDITION_KEYS
 
     cases = step.get("cases")
-    if not isinstance(cases, list) or not 0 < len(cases) <= 8 or not all(
-        isinstance(c, dict) and any(c.get(k) for k in CONDITION_KEYS) for c in cases
+    if (
+        not isinstance(cases, list)
+        or not 0 < len(cases) <= 8
+        or not all(isinstance(c, dict) and any(c.get(k) for k in CONDITION_KEYS) for c in cases)
     ):
         return {"ok": False, "error": f"wait_any needs 1-8 cases, each with one of {', '.join(CONDITION_KEYS)}"}
     timeout_ms = max(100, min(60000, int(step.get("timeout_ms", 10000))))
@@ -491,6 +496,7 @@ def _op_wait_any(rt: Any, step: dict, deps: Any) -> dict:
 
 
 # --- UI Map & Smart Click ---
+
 
 def _op_remember_ui(rt: Any, step: dict, deps: Any) -> dict:
     app_id, win_rect = rt._active_app_and_rect(step)
@@ -573,6 +579,7 @@ def _op_smart_click(rt: Any, step: dict, deps: Any) -> dict:
 
 # --- Waits & Control Flow ---
 
+
 def _op_sleep_ms(rt: Any, step: dict, deps: Any) -> dict:
     ms = max(0, min(5000, int(step.get("ms", 50))))
     if bool(step.get("until_dirty", False)) and ms > 0:
@@ -606,7 +613,7 @@ def _op_wait_settled(rt: Any, step: dict, deps: Any) -> dict:
     if cached is None:
         return _no_frame()
     st = deps.wait_until_settled(
-        get_frame=lambda: (f.image if (f := rt.capture.get_latest()) else None),
+        get_frame=lambda: f.image if (f := rt.capture.get_latest()) else None,
         stable_ms=int(step.get("stable_ms", 100)),
         timeout_ms=int(step.get("timeout_ms", 1200)),
     )
@@ -759,6 +766,7 @@ def _op_repeat_until(rt: Any, step: dict, deps: Any) -> dict:
 
 # --- Local VLM ---
 
+
 def _op_vlm_query(rt: Any, step: dict, deps: Any) -> dict:
     cached = getattr(rt, "_vlm_batch_frame", None) or rt.capture.get_latest()
     if cached is None:
@@ -853,6 +861,7 @@ def _op_click_vlm(rt: Any, step: dict, deps: Any) -> dict:
 
 # --- Windows & D-Bus ---
 
+
 def _op_list_windows(rt: Any, step: dict, deps: Any) -> dict:
     wins = deps.list_windows_kwin()
     hidden: list[str] = []
@@ -876,33 +885,29 @@ def _op_focus_window(rt: Any, step: dict, deps: Any) -> dict:
     blocked = rt.safety.check()
     if blocked is not None:
         return blocked
-    target = str(
-        step.get("window")
-        or step.get("app_id")
-        or step.get("query")
-        or step.get("caption")
-        or step.get("title")
-        or ""
-    ).strip()
+    target = str(step.get("window") or step.get("app_id") or step.get("query") or step.get("caption") or step.get("title") or "").strip()
     if not target:
-        return {"ok": False, "error": 'focus_window needs window (or app_id/query/caption/title), e.g. {"op":"focus_window","window":"blender"}'}
+        return {
+            "ok": False,
+            "error": 'focus_window needs window (or app_id/query/caption/title), e.g. {"op":"focus_window","window":"blender"}',
+        }
     req_win = str(getattr(rt, "_batch_require_window", "") or "").strip()
     is_title = target.lower().startswith("title:")
     match_target = target[6:].strip() if is_title else target
     if not match_target:
-        return {"ok": False, "error": 'focus_window target must not be empty'}
+        return {"ok": False, "error": "focus_window target must not be empty"}
     rt._refuse_raising(target)
     if req_win:
         req_is_title = req_win.lower().startswith("title:")
         req_val = req_win[6:].strip() if req_is_title else req_win
         fake_win = {"caption": match_target, "app_id": ""} if is_title else {"app_id": match_target, "caption": ""}
-        if req_is_title != is_title or not window_hit(req_win, fake_win):
-            if req_val.lower() not in match_target.lower() or (not req_is_title and is_title):
-                return {
-                    "ok": False,
-                    "window_mismatch": True,
-                    "error": f"window guard blocked focus_window('{target}') while require_window='{req_win}'",
-                }
+        is_hit = req_is_title == is_title and window_hit(req_win, fake_win)
+        if not is_hit and (req_val.lower() not in match_target.lower() or (not req_is_title and is_title)):
+            return {
+                "ok": False,
+                "window_mismatch": True,
+                "error": f"window guard blocked focus_window('{target}') while require_window='{req_win}'",
+            }
         res = deps.focus_window_kwin(match_target, class_only=not req_is_title)
     elif is_title:
         res = deps.focus_window_kwin(match_target)
@@ -916,14 +921,7 @@ def _op_focus_window(rt: Any, step: dict, deps: Any) -> dict:
 def _op_assert_window(rt: Any, step: dict, deps: Any) -> dict:
     from .batch_helpers import window_hit
 
-    expected = str(
-        step.get("window")
-        or step.get("app_id")
-        or step.get("query")
-        or step.get("caption")
-        or step.get("title")
-        or ""
-    ).strip()
+    expected = str(step.get("window") or step.get("app_id") or step.get("query") or step.get("caption") or step.get("title") or "").strip()
     w = deps.active_window_kwin()
     if not expected:
         return {"ok": False, "error": "assert_window requires window/app_id/query"}
@@ -966,6 +964,7 @@ def _op_dbus(rt: Any, step: dict, deps: Any) -> dict:
 
 
 StepHandler = Callable[[Any, dict, Any], dict]
+
 
 def _op_servo_drag(rt: Any, step: dict, deps: Any) -> dict:
     guard_win = str(step.get("require_window") or getattr(rt, "_batch_require_window", "") or "").strip()

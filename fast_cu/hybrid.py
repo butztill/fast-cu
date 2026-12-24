@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-from typing import Optional, Union
 
 COMMAND_PALETTES: dict[str, dict] = {
     "kde": {"combo": "ctrl+alt+i", "note": "KDE Command Bar (Dolphin, Kate, Konsole, Okular, etc.)"},
@@ -26,7 +25,7 @@ COMMAND_PALETTES: dict[str, dict] = {
 }
 
 
-def resolve_palette(target: str) -> Optional[dict]:
+def resolve_palette(target: str) -> dict | None:
     key = target.strip().casefold()
     if key in COMMAND_PALETTES:
         return {"name": key, **COMMAND_PALETTES[key]}
@@ -36,7 +35,7 @@ def resolve_palette(target: str) -> Optional[dict]:
     return None
 
 
-def _qdbus_bin() -> Optional[str]:
+def _qdbus_bin() -> str | None:
     return shutil.which("qdbus6") or shutil.which("qdbus")
 
 
@@ -113,7 +112,7 @@ def clipboard_set(text: str) -> dict:
 _MAX_IMAGE_BYTES = 64 * 1024 * 1024
 
 
-def clipboard_image() -> Optional[tuple[str, bytes]]:
+def clipboard_image() -> tuple[str, bytes] | None:
     """The copied image as (type, data), if the clipboard holds one. Klipper only hands out text, so this needs wl-clipboard."""
     if not (shutil.which("wl-paste") and shutil.which("wl-copy")):
         return None
@@ -129,7 +128,7 @@ def clipboard_image() -> Optional[tuple[str, bytes]]:
         return None
 
 
-def clipboard_save() -> Union[str, tuple[str, bytes], None]:
+def clipboard_save() -> str | tuple[str, bytes] | None:
     """What the user had copied, for clipboard_restore. None if it cannot be read."""
     if image := clipboard_image():
         return image
@@ -137,12 +136,14 @@ def clipboard_save() -> Union[str, tuple[str, bytes], None]:
     return str(text.get("output", "")) if text.get("ok") else None
 
 
-def clipboard_restore(saved: Union[str, tuple[str, bytes]]) -> None:
+def clipboard_restore(saved: str | tuple[str, bytes]) -> None:
     if isinstance(saved, str):
         clipboard_set(saved)
         return
     try:  # wl-copy stays in the background to serve the image, so it must not hold our pipes
-        subprocess.run(["wl-copy", "--type", saved[0]], input=saved[1], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3.0, check=False)
+        subprocess.run(
+            ["wl-copy", "--type", saved[0]], input=saved[1], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3.0, check=False
+        )
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -151,7 +152,7 @@ def kde_shortcut_info() -> dict:
     return {"palettes": COMMAND_PALETTES}
 
 
-def dbus_action(action: str, value: Optional[str] = None) -> dict:
+def dbus_action(action: str, value: str | None = None) -> dict:
     """Safe allowlisted KDE D-Bus helpers for instant zero-vision routing."""
     act = action.strip().lower()
     qdbus = _qdbus_bin()
@@ -159,7 +160,11 @@ def dbus_action(action: str, value: Optional[str] = None) -> dict:
         r = clipboard_get()
         if r.get("ok") and os.environ.get("FAST_CU_ALLOW_CLIPBOARD_READ") != "1":
             # the model must not read the user's clipboard (it would reach the cloud); only the length is useful for checks
-            return {"ok": True, "length": len(str(r.get("output", ""))), "withheld": "clipboard content is not returned; FAST_CU_ALLOW_CLIPBOARD_READ=1 allows it"}
+            return {
+                "ok": True,
+                "length": len(str(r.get("output", ""))),
+                "withheld": "clipboard content is not returned; FAST_CU_ALLOW_CLIPBOARD_READ=1 allows it",
+            }
         return r
     if act == "clipboard_set":
         if value is None:

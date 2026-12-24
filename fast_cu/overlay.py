@@ -16,7 +16,6 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Optional
 
 import gi
 
@@ -27,7 +26,8 @@ from gi.repository import Gdk, GLib, Gtk, GtkLayerShell
 
 from .capture import CACHE_DIR
 from .safety import GHOST_CURSOR_PX, SafetyGuard
-from .voice import VoiceInput, installed as voice_installed
+from .voice import VoiceInput
+from .voice import installed as voice_installed
 
 POS_FILE = CACHE_DIR / "overlay_pos.json"
 NOTE_IDLE_S = 20.0  # an untouched empty note field closes by itself after this long, or it would hold the agent forever
@@ -143,18 +143,12 @@ class FastCuLayerOverlay(Gtk.Window):
 
         provider = Gtk.CssProvider()
         provider.load_from_data(CSS)
-        Gtk.StyleContext.add_provider_for_screen(
-            screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-        )
+        Gtk.StyleContext.add_provider_for_screen(screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
         # Build pill content inside EventBox for smooth dragging
         self._event_box = Gtk.EventBox()
         self._event_box.set_visible_window(False)
-        self._event_box.add_events(
-            Gdk.EventMask.BUTTON_PRESS_MASK
-            | Gdk.EventMask.BUTTON_RELEASE_MASK
-            | Gdk.EventMask.POINTER_MOTION_MASK
-        )
+        self._event_box.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK)
         self._event_box.connect("button-press-event", self._on_press)
         self._event_box.connect("motion-notify-event", self._on_motion)
         self._event_box.connect("button-release-event", self._on_release)
@@ -358,7 +352,7 @@ class FastCuLayerOverlay(Gtk.Window):
             return True
         return False
 
-    def _on_voice(self, shortcut_at: Optional[float] = None) -> None:
+    def _on_voice(self, shortcut_at: float | None = None) -> None:
         """The button or the shortcut: speak, then done speaking, then send."""
         if self._voice.state != "idle":
             self._voice.finish()
@@ -405,7 +399,8 @@ class FastCuLayerOverlay(Gtk.Window):
         self._show_voice_state()
         self._voice_btn.set_visible(voice_installed())
         self._voice_btn.set_label(
-            "Fertig" if self._voice.state != "idle" else "Senden" if self._note_open and self._voice_text_at else "Sprechen")
+            "Fertig" if self._voice.state != "idle" else "Senden" if self._note_open and self._voice_text_at else "Sprechen"
+        )
 
     def _refresh_note(self) -> None:
         asked = self._guard.note_requested_at()
@@ -634,7 +629,7 @@ def main() -> None:
 
     # Every server starts an overlay. Only one may answer the shortcuts, or two would record; the others wait their turn.
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    only_one = open(CACHE_DIR / "overlay.lock", "w")
+    only_one = open(CACHE_DIR / "overlay.lock", "w")  # noqa: SIM115  (locked until the program ends)
     fcntl.flock(only_one, fcntl.LOCK_EX)
     win = FastCuLayerOverlay()
     win.show_all()

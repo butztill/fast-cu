@@ -2,8 +2,8 @@
 
 import math
 import traceback
-
 from pathlib import Path
+
 LOG_PATH = str(Path(__file__).resolve().parent / "blender_build.log")
 
 
@@ -119,7 +119,7 @@ def main():
 
         spline = curve_data.splines.new("POLY")
         spline.points.add(len(points) - 1)
-        for i, (pt, r) in enumerate(zip(points, radii)):
+        for i, (pt, r) in enumerate(zip(points, radii, strict=True)):
             spline.points[i].co = (pt[0], pt[1], pt[2], 1.0)
             spline.points[i].radius = r
 
@@ -164,10 +164,24 @@ def main():
     # Big pointed ears
     for side in (-1, 1):
         add_cone(
-            f"EarOuter_{side}", (side * 0.48, -0.02, 3.06), 0.29, 0.04, 0.92, mat_orange, rot=(0.08, side * 0.30, 0), scale=(0.88, 0.48, 1.0)
+            f"EarOuter_{side}",
+            (side * 0.48, -0.02, 3.06),
+            0.29,
+            0.04,
+            0.92,
+            mat_orange,
+            rot=(0.08, side * 0.30, 0),
+            scale=(0.88, 0.48, 1.0),
         )
         add_cone(
-            f"EarInner_{side}", (side * 0.48, 0.09, 3.01), 0.18, 0.025, 0.66, mat_ear_inner, rot=(0.08, side * 0.30, 0), scale=(0.82, 0.25, 1.0)
+            f"EarInner_{side}",
+            (side * 0.48, 0.09, 3.01),
+            0.18,
+            0.025,
+            0.66,
+            mat_ear_inner,
+            rot=(0.08, side * 0.30, 0),
+            scale=(0.82, 0.25, 1.0),
         )
         add_cone(
             f"EarTip_{side}", (side * 0.61, 0.01, 3.44), 0.10, 0.02, 0.26, mat_ear_tip, rot=(0.08, side * 0.30, 0), scale=(0.88, 0.48, 1.0)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 
@@ -16,7 +16,7 @@ from .steps import dispatch_step
 class StepMixin:
     """Part of FastCuRuntime; relies on the state set up in runtime.py."""
 
-    def _resolve_vlm_roi(self, step: dict, img: np.ndarray) -> Optional[list[int]]:
+    def _resolve_vlm_roi(self, step: dict, img: np.ndarray) -> list[int] | None:
         """Use explicit roi, else auto-crop active window (keeps dual-monitor frames sharp for 3B VLM)."""
         roi = step.get("roi")
         if roi and len(roi) == 4:
@@ -40,7 +40,7 @@ class StepMixin:
             pass
         return None
 
-    def _eval_predicate(self, pred: dict, prev_img: Optional[np.ndarray] = None) -> dict:
+    def _eval_predicate(self, pred: dict, prev_img: np.ndarray | None = None) -> dict:
         """Evaluate a fast local predicate for repeat_until (text, color, dirty, vlm)."""
         ptype = str(pred.get("type", "text")).strip().lower()
         cached = self.capture.get_latest()
@@ -86,7 +86,7 @@ class StepMixin:
             }
         return {"ok": False, "matched": False, "error": f"unknown predicate type '{ptype}'"}
 
-    def _apply_window_relative(self, step: dict) -> tuple[dict, Optional[dict]]:
+    def _apply_window_relative(self, step: dict) -> tuple[dict, dict | None]:
         """Turn wx/wy/wroi (pixels from the active window's top-left; negative = from the right/bottom edge)
         into absolute x/y/roi, so saved skills keep working when the window moves."""
         if not any(k in step for k in ("wx", "wy", "wroi")):
@@ -98,11 +98,16 @@ class StepMixin:
         ui = self.uinput
         left, top = int(raw.get("x", 0)) - ui._offset_x, int(raw.get("y", 0)) - ui._offset_y
         # judge the raw geometry: rect is already clamped to the capture
-        if rect and cap is not None and (
-            left < -8 or top < -8 or left + int(raw.get("w", 0)) > ui._logical_w + 8 or top + int(raw.get("h", 0)) > ui._logical_h + 8
+        if (
+            rect
+            and cap is not None
+            and (left < -8 or top < -8 or left + int(raw.get("w", 0)) > ui._logical_w + 8 or top + int(raw.get("h", 0)) > ui._logical_h + 8)
         ):
             # KWin reports stale geometry for freshly started windows; clicking relative to it would miss.
-            return step, {"ok": False, "error": f"active window geometry {raw.get('x')},{raw.get('y')} {raw.get('w')}x{raw.get('h')} lies outside the capture; use absolute x/y or wait until the window settles"}
+            return step, {
+                "ok": False,
+                "error": f"active window geometry {raw.get('x')},{raw.get('y')} {raw.get('w')}x{raw.get('h')} lies outside the capture; use absolute x/y or wait until the window settles",
+            }
         if not rect:
             return step, {"ok": False, "error": "window-relative coordinates (wx/wy/wroi) need an active window"}
 
@@ -124,7 +129,7 @@ class StepMixin:
             out["roi"] = [_ax(rx), _ay(ry), int(rw), int(rh)]
         return out, None
 
-    def _expect_met(self, exp: dict, before: Optional[Any], frame: Any) -> tuple[bool, str]:
+    def _expect_met(self, exp: dict, before: Any | None, frame: Any) -> tuple[bool, str]:
         """One check of an `expect` block against `frame` (all given conditions must hold)."""
         img = frame.image
         roi = exp.get("roi")
@@ -138,7 +143,9 @@ class StepMixin:
         for key, want_present in (("text", True), ("gone", False)):
             q = str(exp.get(key) or "").strip()
             if q:
-                hits = deps.find_text_in_image(img, q, lang=str(exp.get("lang", "auto")), min_score=float(exp.get("min_score", 0.65)), roi=roi)
+                hits = deps.find_text_in_image(
+                    img, q, lang=str(exp.get("lang", "auto")), min_score=float(exp.get("min_score", 0.65)), roi=roi
+                )
                 if bool(hits) != want_present:
                     return False, f"text '{q}' {'missing' if want_present else 'still present'}"
         vq = str(exp.get("vlm") or "").strip()
@@ -182,7 +189,7 @@ class StepMixin:
             if len(hexv) != 6:
                 return False, f"invalid hex color '{col.get('hex')}'"
             try:
-                want = np.array([int(hexv[i:i + 2], 16) for i in (0, 2, 4)])
+                want = np.array([int(hexv[i : i + 2], 16) for i in (0, 2, 4)])
             except ValueError:
                 return False, f"invalid hex color '{col.get('hex')}'"
             if int(np.abs(px - want).max()) > int(col.get("tol", 40)):
@@ -216,7 +223,9 @@ class StepMixin:
             deadline = t0 + max(0.05, float(exp.get("within_ms", 1500)) / 1000.0)
             seq = before.seq - 1 if before is not None else -1
             why = "no frame"
-            ocr_wait = bool(exp.get("text") or exp.get("gone") or exp.get("vlm")) and exp.get("window") is None  # slow checks: only re-run when the region changed
+            ocr_wait = (
+                bool(exp.get("text") or exp.get("gone") or exp.get("vlm")) and exp.get("window") is None
+            )  # slow checks: only re-run when the region changed
             g_roi = exp.get("roi")
             if exp.get("wroi") is not None:
                 moved_g, werr_g = self._apply_window_relative({"wroi": exp["wroi"]})
@@ -230,13 +239,22 @@ class StepMixin:
                 if frame is not None:
                     seq = frame.seq
                     if ocr_wait and last_img is not None and last_img.shape == frame.image.shape:
-                        grect = deps.clamp_roi(frame.image.shape, g_roi) if g_roi is not None else deps.Rect(0, 0, frame.image.shape[1], frame.image.shape[0])
+                        grect = (
+                            deps.clamp_roi(frame.image.shape, g_roi)
+                            if g_roi is not None
+                            else deps.Rect(0, 0, frame.image.shape[1], frame.image.shape[0])
+                        )
                         if grect is not None and deps.same_pixels(
                             last_img[grect.y : grect.y + grect.h, grect.x : grect.x + grect.w],
                             frame.image[grect.y : grect.y + grect.h, grect.x : grect.x + grect.w],
                         ):
                             if time.monotonic() >= deadline:
-                                return {**res, "ok": False, "expect_failed": why, "error": f"expect failed after {exp.get('within_ms', 1500)} ms: {why}"}
+                                return {
+                                    **res,
+                                    "ok": False,
+                                    "expect_failed": why,
+                                    "error": f"expect failed after {exp.get('within_ms', 1500)} ms: {why}",
+                                }
                             continue  # same pixels as the last OCR run: nothing new to read
                     last_img = frame.image
                     met, why = self._expect_met(exp, before, frame)
@@ -246,7 +264,12 @@ class StepMixin:
                 if frame is None:
                     time.sleep(0.02)
                 if time.monotonic() >= deadline:
-                    return {**res, "ok": False, "expect_failed": why, "error": f"expect failed after {exp.get('within_ms', 1500)} ms: {why}"}
+                    return {
+                        **res,
+                        "ok": False,
+                        "expect_failed": why,
+                        "error": f"expect failed after {exp.get('within_ms', 1500)} ms: {why}",
+                    }
         if want_effect and before is not None:
             after = self.capture.wait_for_next(before.seq, timeout_s=0.06) or self.capture.get_latest()
             if after is not None and after.image.shape == before.image.shape:

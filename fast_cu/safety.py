@@ -12,7 +12,6 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Optional
 
 from . import settings
 from .capture import CACHE_DIR
@@ -29,10 +28,10 @@ DEFAULT_TAKEOVER_COUNTS = int(os.environ.get("FAST_CU_TAKEOVER_COUNTS", "220"))
 class SafetyGuard:
     """Pause switch, and what the user is doing right now, as small files shared by servers, overlay and watchdog."""
 
-    def __init__(self, pause_file: Optional[Path] = None, status_file: Optional[Path] = None) -> None:
+    def __init__(self, pause_file: Path | None = None, status_file: Path | None = None) -> None:
         self._pause_file = pause_file or PAUSE_FILE
         self._status_file = status_file or STATUS_FILE
-        self.agent_pid: Optional[int] = None  # set by a server; notes go to the server that wrote the status last
+        self.agent_pid: int | None = None  # set by a server; notes go to the server that wrote the status last
 
     @property
     def pause_file(self) -> Path:
@@ -57,9 +56,7 @@ class SafetyGuard:
                 "ts": round(time.time(), 2),
                 "pid": self.agent_pid or self.read_status().get("pid"),
             }
-            tmp = self._status_file.with_name(
-                f"{self._status_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-            )
+            tmp = self._status_file.with_name(f"{self._status_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self._status_file)
             if self.agent_pid:  # the status is shared, so another server may overwrite it while this one acts
@@ -195,7 +192,7 @@ class SafetyGuard:
         except OSError:
             return 0.0
 
-    def send_note(self, text: str, pid: Optional[int] = None, spoken: bool = False) -> Optional[Path]:
+    def send_note(self, text: str, pid: int | None = None, spoken: bool = False) -> Path | None:
         """Leave a note for the agent that used fast-cu last; None if no agent is running."""
         text = text.strip()[:_MAX_NOTE_CHARS]
         pid = pid or self.read_status().get("pid")
@@ -244,7 +241,7 @@ class SafetyGuard:
         self.write_status("idle", "", busy=False)
         return {"ok": True, "paused": False, "pause_file": str(self._pause_file)}
 
-    def check(self) -> Optional[dict]:
+    def check(self) -> dict | None:
         """Return an abort dict if paused, else None."""
         if self.is_paused():
             try:

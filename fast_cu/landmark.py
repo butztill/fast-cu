@@ -7,7 +7,7 @@ with a row more or less.
 from __future__ import annotations
 
 import re
-from typing import Iterable, Optional
+from collections.abc import Iterable
 
 import cv2
 import numpy as np
@@ -38,8 +38,12 @@ def _phrases(gray: np.ndarray) -> list[tuple[str, Box]]:
             lines.append([b])
     out = []
     for line in lines:
-        box = (min(b[1] for b in line) // _ZOOM, min(b[2] for b in line) // _ZOOM,
-               max(b[1] + b[3] for b in line) // _ZOOM + 1, max(b[2] + b[4] for b in line) // _ZOOM + 1)
+        box = (
+            min(b[1] for b in line) // _ZOOM,
+            min(b[2] for b in line) // _ZOOM,
+            max(b[1] + b[3] for b in line) // _ZOOM + 1,
+            max(b[2] + b[4] for b in line) // _ZOOM + 1,
+        )
         text = " ".join(b[0] for b in line)
         if sum(ch.isalnum() for ch in text) > 1 and box[3] - box[1] <= _TALLEST and box[0] > 2 and box[2] < gray.shape[1] - 2:
             out.append((text, box))
@@ -49,14 +53,14 @@ def _phrases(gray: np.ndarray) -> list[tuple[str, Box]]:
 def _borders(gray: np.ndarray, start: int, end: int, y: int) -> int:
     """How many upright lines (the sides of fields) stand between two columns. The text cursor in a field is shorter and does not count."""
     top, half = max(0, y - 24), 6
-    rows = gray[top:y + 25, max(0, start):max(0, end)].astype(np.int16)
+    rows = gray[top : y + 25, max(0, start) : max(0, end)].astype(np.int16)
     if min(rows.shape) < 2:
         return 0
     middle = y - top
     edge = np.abs(np.diff(rows, axis=1)) > 5
     heights: list[int] = []
     last = -10
-    for x in np.flatnonzero(edge[max(0, middle - half):middle + half + 1].mean(0) > 0.9):
+    for x in np.flatnonzero(edge[max(0, middle - half) : middle + half + 1].mean(0) > 0.9):
         gaps = np.flatnonzero(~edge[:, x])
         above, below = gaps[gaps < middle - half], gaps[gaps > middle + half]
         height = int((below[0] if below.size else edge.shape[0]) - (above[-1] if above.size else -1) - 1)
@@ -82,7 +86,7 @@ def _rank(gray: np.ndarray, spot: look.Spot, box: Box) -> tuple[int, int]:
     return 5, abs(y - (top + bottom) // 2) + max(0, left - x, x - right)
 
 
-def _mark(gray: np.ndarray, spot: look.Spot, box: Box) -> Optional[dict]:
+def _mark(gray: np.ndarray, spot: look.Spot, box: Box) -> dict | None:
     x, y = (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
     picture, at = look.cut(gray, x, y)
     label, columns, _ = grounding.read_label(picture, at)
@@ -125,15 +129,21 @@ def reads(image: np.ndarray, label: str, x: int, y: int) -> bool:
     return picture is not None and grounding.read_label(picture, at)[0].casefold() == label.casefold()
 
 
-def is_there(image: np.ndarray, picture: Optional[np.ndarray], spot: look.Spot, label: str, x: int, y: int, pointer: Optional[look.Spot] = None) -> bool:
+def is_there(
+    image: np.ndarray, picture: np.ndarray | None, spot: look.Spot, label: str, x: int, y: int, pointer: look.Spot | None = None
+) -> bool:
     if picture is not None and look.is_there(image, picture, spot, x, y, (None, pointer)):
         return not re.search(r"\d", label) or reads(image, label, x, y)  # one digit is hardly any ink
     return reads(image, label, x, y)
 
 
-def find_text(image: np.ndarray, label: str, area: Box) -> tuple[Optional[look.Spot], str]:
+def find_text(image: np.ndarray, label: str, area: Box) -> tuple[look.Spot | None, str]:
     left, top, right, bottom = area
-    hits = [m for m in grounding.find_text_in_image(image, label, min_score=1.0, roi=[left, top, right - left, bottom - top]) if m.text.casefold() == label.casefold()]
+    hits = [
+        m
+        for m in grounding.find_text_in_image(image, label, min_score=1.0, roi=[left, top, right - left, bottom - top])
+        if m.text.casefold() == label.casefold()
+    ]
     if len(hits) > 1:
         return None, look.SEVERAL
     return (hits[0].center, "") if hits else (None, f"'{label}', which stood next to it, is not in the window")

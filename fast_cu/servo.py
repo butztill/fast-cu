@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import Any
 
 import cv2
 import numpy as np
@@ -49,10 +50,7 @@ class CausalCorrelator:
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
         with self._lock:
-            return {
-                k: {"ema_ms": round(v, 1), "samples": self._samples.get(k, 0)}
-                for k, v in self._ema.items()
-            }
+            return {k: {"ema_ms": round(v, 1), "samples": self._samples.get(k, 0)} for k, v in self._ema.items()}
 
 
 def _to_gray_proxy(img: np.ndarray, max_dim: int = 240) -> tuple[np.ndarray, float]:
@@ -128,7 +126,7 @@ def estimate_flow_vector(
     return estimate_flow_gray(g0, g1, scale=s, mask_hud=mask_hud)
 
 
-def _grab_roi(capture: Any, roi: Optional[list[int]] = None) -> tuple[Optional[np.ndarray], int]:
+def _grab_roi(capture: Any, roi: list[int] | None = None) -> tuple[np.ndarray | None, int]:
     """Grab either zero-conv ROI crop or full RGB image along with frame seq."""
     fr = capture.get_latest()
     if fr is None:
@@ -138,7 +136,9 @@ def _grab_roi(capture: Any, roi: Optional[list[int]] = None) -> tuple[Optional[n
     return fr.image, int(fr.seq)
 
 
-def _grab_flow_gray(capture: Any, roi: Optional[list[int]] = None, stride: int = 4, max_dim: int = 320) -> tuple[Optional[np.ndarray], int, float]:
+def _grab_flow_gray(
+    capture: Any, roi: list[int] | None = None, stride: int = 4, max_dim: int = 320
+) -> tuple[np.ndarray | None, int, float]:
     """Grab a zero-conv strided grayscale proxy directly from CachedFrame (no full BGRx->RGB copy)."""
     fr = capture.get_latest()
     if fr is None:
@@ -166,16 +166,16 @@ def servo_drag(
     dx: int = 0,
     dy: int = 0,
     button: str = "left",
-    roi: Optional[list[int]] = None,
+    roi: list[int] | None = None,
     steps: int = 8,
     min_flow_px: float = 0.75,
     max_stuck: int = 3,
     settle_ms: float = 18.0,
     mask_hud: bool = False,
-    target_flow_x: Optional[float] = None,
-    target_flow_y: Optional[float] = None,
-    cancel_check: Optional[Callable[[], bool]] = None,
-    correlator: Optional[CausalCorrelator] = None,
+    target_flow_x: float | None = None,
+    target_flow_y: float | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    correlator: CausalCorrelator | None = None,
     app_id: str = "",
 ) -> dict[str, Any]:
     """Closed-loop pulse-and-wait drag with dead-time compensation, median flow auto-gain, and stuck detection.
@@ -220,7 +220,7 @@ def servo_drag(
         uinput._rel_ui.syn()
         time.sleep(0.008)
 
-        for i in range(n_steps):
+        for _i in range(n_steps):
             if callable(cancel_check) and cancel_check():
                 cancelled = True
                 break
@@ -315,7 +315,9 @@ def servo_drag(
     }
 
 
-def _wait_still(capture: Any, roi: Optional[list[int]], img: np.ndarray, cancelled: Callable[[], bool], still_s: float = 0.08, max_s: float = 0.8) -> np.ndarray:
+def _wait_still(
+    capture: Any, roi: list[int] | None, img: np.ndarray, cancelled: Callable[[], bool], still_s: float = 0.08, max_s: float = 0.8
+) -> np.ndarray:
     """The picture once smooth scrolling has stopped (or after max_s); `img` itself if nothing moved."""
     last, seq = img, -1
     since = t0 = time.monotonic()
@@ -338,13 +340,13 @@ def servo_scroll_to(
     direction: str = "down",
     step_notches: int = 3,
     max_scrolls: int = 12,
-    roi: Optional[list[int]] = None,
+    roi: list[int] | None = None,
     lang: str = "auto",
     min_score: float = 0.65,
     settle_ms: float = 250.0,  # only spent in full at the end of the page
     min_diff_ratio: float = 0.001,
-    cancel_check: Optional[Callable[[], bool]] = None,
-    correlator: Optional[CausalCorrelator] = None,
+    cancel_check: Callable[[], bool] | None = None,
+    correlator: CausalCorrelator | None = None,
     app_id: str = "",
 ) -> dict[str, Any]:
     """Scroll until `text` appears in ROI (via fast local OCR) or the viewport stops changing."""
@@ -432,10 +434,10 @@ def servo_hold_until(
     mode: str = "diff",
     min_flow_px: float = 2.0,
     mask_hud: bool = True,
-    roi: Optional[list[int]] = None,
+    roi: list[int] | None = None,
     poll_ms: float = 8.0,
-    cancel_check: Optional[Callable[[], bool]] = None,
-    correlator: Optional[CausalCorrelator] = None,
+    cancel_check: Callable[[], bool] | None = None,
+    correlator: CausalCorrelator | None = None,
     app_id: str = "",
 ) -> dict[str, Any]:
     """Hold a key chord and release immediately on ROI diff or median optical-flow threshold.

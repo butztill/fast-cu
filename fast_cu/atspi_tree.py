@@ -5,8 +5,9 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any
 
 from . import controls
 from .grounding import contains_text, numbers_present
@@ -62,7 +63,7 @@ class TreeNode:
     text: str = ""
     states: list[str] = field(default_factory=list)
     actions: list[str] = field(default_factory=list)
-    bounds: Optional[tuple[int, int, int, int]] = None  # x, y, w, h
+    bounds: tuple[int, int, int, int] | None = None  # x, y, w, h
     raw_obj: Any = field(default=None, repr=False, compare=False)
 
     def sig(self) -> tuple:
@@ -76,9 +77,7 @@ class TreeNode:
             d["t"] = self.text[:80]
         if self.states:
             interesting = [
-                s
-                for s in self.states
-                if s in {"focused", "checked", "expanded", "selected", "pressed", "busy", "editable", "enabled"}
+                s for s in self.states if s in {"focused", "checked", "expanded", "selected", "pressed", "busy", "editable", "enabled"}
             ]
             if interesting:
                 d["s"] = interesting
@@ -155,14 +154,14 @@ def _reachable_bus(gio: Any) -> str:
 class AtSpiCache:
     """Reads and caches scoped AT-SPI2 trees with diff & semantic action support."""
 
-    def __init__(self, place: Optional[Callable[[int, str, tuple[int, int, int, int]], Optional[tuple[int, int, int, int]]]] = None) -> None:
+    def __init__(self, place: Callable[[int, str, tuple[int, int, int, int]], tuple[int, int, int, int] | None] | None = None) -> None:
         self._place = place  # (process id, window title, box in the window) -> box in the captured picture
         self._last_nodes: list[TreeNode] = []
         self._last_by_index: dict[int, TreeNode] = {}
         self._last_snapshot_id = 0
         self._atspi = None
         self._init_lock = threading.Lock()
-        self._init_error: Optional[str] = None
+        self._init_error: str | None = None
         self._retry_at = 0.0
 
     def _ensure_atspi(self):
@@ -193,7 +192,7 @@ class AtSpiCache:
             return self._atspi
 
     @property
-    def error(self) -> Optional[str]:
+    def error(self) -> str | None:
         return self._init_error
 
     @property
@@ -208,14 +207,14 @@ class AtSpiCache:
     def last_nodes(self) -> list[TreeNode]:
         return self._last_nodes
 
-    def get_by_index(self, index: int) -> Optional[TreeNode]:
+    def get_by_index(self, index: int) -> TreeNode | None:
         return self._last_by_index.get(index)
 
     def find_semantic(
         self,
-        text: Optional[str] = None,
-        role: Optional[str] = None,
-        nodes: Optional[list[TreeNode]] = None,
+        text: str | None = None,
+        role: str | None = None,
+        nodes: list[TreeNode] | None = None,
     ) -> list[TreeNode]:
         """Find matching nodes by role/name/text substring (case-insensitive)."""
         pool = nodes if nodes is not None else self._last_nodes
@@ -232,7 +231,7 @@ class AtSpiCache:
             hay_text = n.text.casefold()
             if not t:
                 partial.append(n)
-            elif t == hay_name or t == hay_text:
+            elif t in (hay_name, hay_text):
                 exact.append(n)
             elif key and controls.is_key(n.role.casefold(), n.name, key):
                 keys.append(n)
@@ -276,7 +275,9 @@ class AtSpiCache:
             pass
         return pid, name
 
-    def invoke_action(self, node: TreeNode, preferred: tuple[str, ...] = ("click", "press", "toggle", "activate"), only_preferred: bool = False) -> dict:
+    def invoke_action(
+        self, node: TreeNode, preferred: tuple[str, ...] = ("click", "press", "toggle", "activate"), only_preferred: bool = False
+    ) -> dict:
         """Invoke a native AT-SPI action on a cached node.
 
         `only_preferred` leaves out others, such as "SetFocus" or "Increase", which do not do what a click does.
@@ -305,7 +306,7 @@ class AtSpiCache:
 
     def snapshot(
         self,
-        app_filter: Optional[str] = None,
+        app_filter: str | None = None,
         interactive_only: bool = True,
         max_nodes: int = 400,
         max_depth: int = 20,
@@ -332,7 +333,7 @@ class AtSpiCache:
         wanted_pid = pid
         until = time.monotonic() + max_s if max_s else float("inf")
 
-        def _bounds(obj, role: str, states: list[str], pid: int, toolkit: str, title: str) -> Optional[tuple[int, int, int, int]]:
+        def _bounds(obj, role: str, states: list[str], pid: int, toolkit: str, title: str) -> tuple[int, int, int, int] | None:
             """On Wayland a program does not know where its window is, so SCREEN coordinates are wrong for every window
             away from 0,0. The position in the window is right, except where a toolkit counts from somewhere else:
             GTK 4 leaves out the shadow, and GTK 3 counts menu entries from the menu. Those are left to OCR."""
@@ -417,7 +418,7 @@ class AtSpiCache:
 
             if not title and role in _TOPLEVEL_ROLES:
                 title = name
-            bounds: Optional[tuple[int, int, int, int]] = None
+            bounds: tuple[int, int, int, int] | None = None
             try:
                 bounds = _bounds(obj, role, states, pid, toolkit, title)
             except Exception:

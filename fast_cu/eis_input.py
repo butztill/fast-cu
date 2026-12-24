@@ -16,11 +16,10 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Optional
 
 _BTN_CODES = {
-    "left": 0x110,    # BTN_LEFT
-    "right": 0x111,   # BTN_RIGHT
+    "left": 0x110,  # BTN_LEFT
+    "right": 0x111,  # BTN_RIGHT
     "middle": 0x112,  # BTN_MIDDLE
 }
 
@@ -29,7 +28,7 @@ _EIS_TOKEN_FILE = _TOKEN_DIR / "eis_restore_token"
 _SHIM_PATH = Path(__file__).with_name("libfast_cu_eis.so")
 
 
-def _load_shim() -> Optional[ctypes.CDLL]:
+def _load_shim() -> ctypes.CDLL | None:
     if not _SHIM_PATH.exists():
         return None
     try:
@@ -85,10 +84,10 @@ class EisPointer:
 
     def __init__(self) -> None:
         self._lib = _load_shim()
-        self._handle: Optional[int] = None
+        self._handle: int | None = None
         self._lock = threading.Lock()
-        self._error: Optional[str] = None
-        self._session_handle: Optional[str] = None
+        self._error: str | None = None
+        self._session_handle: str | None = None
         self._starting = False
         atexit.register(self.stop)
 
@@ -145,7 +144,7 @@ class EisPointer:
         done = threading.Event()
         abandoned = threading.Event()
         fd_lock = threading.Lock()
-        result: dict[str, Optional[str | int]] = {"fd": None, "error": None, "session": None}
+        result: dict[str, str | int | None] = {"fd": None, "error": None, "session": None}
 
         def _worker() -> None:
             ctx = None
@@ -311,7 +310,7 @@ class EisPointer:
                         pass
 
         t = threading.Thread(target=_worker, name="fast-cu-eis-portal", daemon=True)
-        eis_fd: Optional[int] = None
+        eis_fd: int | None = None
         try:
             t.start()
             if not done.wait(timeout=timeout_s + 1.0):

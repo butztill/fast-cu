@@ -4,25 +4,34 @@
 Reports CPU time per op next to the deliberate dwell the code schedules, so it is clear whether Python
 or the configured waits dominate. Sends nothing to the desktop (never opens /dev/uinput).
 """
-import sys, time
+
+import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from evdev import ecodes
+
 from fast_cu.input_ctrl import UInputController
 
 
 class FakeDev:
-    def write(self, *a): pass
-    def syn(self): pass
-    def close(self): pass
+    def write(self, *a):
+        pass
+
+    def syn(self):
+        pass
+
+    def close(self):
+        pass
 
 
 def main() -> None:
     uc = UInputController()
     from fast_cu.timing import PROFILES
+
     uc.timing = PROFILES["fast" if len(sys.argv) > 1 and sys.argv[1] == "fast" else "balanced"]
     uc._ui, uc._rel_ui, uc._ecodes = FakeDev(), FakeDev(), ecodes
     sleeps: list[float] = []

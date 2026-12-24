@@ -6,6 +6,7 @@ Two kinds of pauses:
 - app-latency (click_wait, tab_wait, enter_wait, hover_settle): the target must finish a UI transition
   (enter edit mode, move to next field, commit) before the next input is meaningful.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
@@ -27,7 +28,7 @@ class Timing:
     enter_wait: float = 0.120  # Enter -> value committed
     hover_settle: float = 0.022  # pointer arrived -> click (hit-testing)
 
-    def scaled(self, k: float) -> "Timing":
+    def scaled(self, k: float) -> Timing:
         k = max(0.0, float(k))
         return replace(self, **{f.name: getattr(self, f.name) * k for f in fields(self)})
 

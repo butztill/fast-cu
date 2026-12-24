@@ -11,7 +11,8 @@ import json
 import os
 import re
 import time
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import Any
 
 import cv2
 import numpy as np
@@ -115,22 +116,26 @@ _COMMANDS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = tuple(
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 
 
-def _parse_command(line: str) -> Optional[dict[str, Any]]:
+def _parse_command(line: str) -> dict[str, Any] | None:
     """One short command such as `click 500 500` or `type "hello" enter`, also written as a call: `click_text("OK")`."""
     line = line.strip().strip("`").strip()
     if (call := re.fullmatch(r"(\w+)\((.*)\)", line)) is not None:
         line = f"{call.group(1)} {call.group(2)}".strip()
     # Copied from the history, where clicks have names instead of coordinates.
-    if (named := re.match(rf"click(?:_text)?\s+(?:on\s+)?{_QUOTED}\s*(?:beside\s+{_QUOTED}|\(([^()]+)\)|in\s.*)?$", line, re.IGNORECASE)) is not None:
+    if (
+        named := re.match(rf"click(?:_text)?\s+(?:on\s+)?{_QUOTED}\s*(?:beside\s+{_QUOTED}|\(([^()]+)\)|in\s.*)?$", line, re.IGNORECASE)
+    ) is not None:
         text, beside, in_brackets = named.groups()
         text = re.sub(r"\\(.)", r"\1", text)
         return {"op": "click_text", "text": text, **({"beside": beside or in_brackets} if beside or in_brackets else {})}
-    if (number := re.fullmatch(r"click(?:_text)?\s+(?:on\s+)?(\d{4,})", line, re.IGNORECASE)) is not None:  # longer than a coordinate: a folder named 2025
+    if (
+        number := re.fullmatch(r"click(?:_text)?\s+(?:on\s+)?(\d{4,})", line, re.IGNORECASE)
+    ) is not None:  # longer than a coordinate: a folder named 2025
         return {"op": "click_text", "text": number.group(1)}
     for pattern, keys in _COMMANDS:
         if (m := pattern.fullmatch(line)) is None:
             continue
-        action: dict[str, Any] = {k: v for k, v in zip(keys, m.groups()) if v is not None}
+        action: dict[str, Any] = {k: v for k, v in zip(keys, m.groups(), strict=True) if v is not None}
         action["op"] = action["op"].lower()
         if "text" in action:
             action["text"] = re.sub(r"\\(.)", lambda e: {"n": "\n", "t": "\t"}.get(e.group(1), e.group(1)), action["text"])
@@ -150,7 +155,7 @@ def _parse_command(line: str) -> Optional[dict[str, Any]]:
     return None
 
 
-def parse_agent_action(raw: str) -> Optional[dict[str, Any]]:
+def parse_agent_action(raw: str) -> dict[str, Any] | None:
     """The action in a VLM reply: a short command, or a JSON object for models that insist on it."""
     text = _THINK_TAG_RE.sub("", raw or "").strip()
     if not text:
@@ -366,9 +371,7 @@ def _texts_near(image: np.ndarray, x: int, y: int, reach: int) -> list[tuple[str
                 break
         else:
             phrases.append([b])
-    return [
-        (" ".join(b[0] for b in words)[:40], words[0][1] + x0 - x, words[-1][1] + words[-1][3] + x0 - x) for words in phrases
-    ]
+    return [(" ".join(b[0] for b in words)[:40], words[0][1] + x0 - x, words[-1][1] + words[-1][3] + x0 - x) for words in phrases]
 
 
 def _way_out(image: np.ndarray, x: int, y: int, goal: str) -> str:
@@ -385,7 +388,9 @@ def _way_out(image: np.ndarray, x: int, y: int, goal: str) -> str:
     # Words of the goal that can be read elsewhere are the best guess of all, so they come first.
     wanted = {w.casefold() for w in re.findall(r"\w+", goal) if len(w) >= 4 or w.isdigit()}
     try:
-        words = [b[0].strip(" |[](){}<>_.,:;!?\"'") for b in grounding._run_tesseract_cached(image, lang="auto", min_conf=50.0, timeout_s=1.5)]
+        words = [
+            b[0].strip(" |[](){}<>_.,:;!?\"'") for b in grounding._run_tesseract_cached(image, lang="auto", min_conf=50.0, timeout_s=1.5)
+        ]
     except Exception:
         return general
     named = list(dict.fromkeys(w for w in words if w.casefold() in wanted and w.casefold() not in hit))[:4]
@@ -394,7 +399,7 @@ def _way_out(image: np.ndarray, x: int, y: int, goal: str) -> str:
     return general
 
 
-def _find_in_row(image: np.ndarray, text: str, beside: str) -> Optional[tuple[int, int]]:
+def _find_in_row(image: np.ndarray, text: str, beside: str) -> tuple[int, int] | None:
     """The place of a text in the row that also shows `beside`: the Add button of one of several articles."""
     rows, buttons = (grounding.find_text_in_image(image, t) or grounding.find_text_in_image(image, t, full=True) for t in (beside, text))
     places = [(abs(m.center[1] - row.center[1]), m) for row in rows[:1] for m in buttons]
@@ -429,7 +434,11 @@ def _is_another_row(before: np.ndarray, button: str, beside: str, goal: str, by_
     if not names or names & {w.casefold() for w in re.findall(r"\w{3,}", goal)}:
         return False
     try:
-        words = {w.casefold() for b in grounding._run_tesseract_cached(before, lang="auto", min_conf=35.0, timeout_s=1.5) for w in re.findall(r"\w{3,}", b[0])}
+        words = {
+            w.casefold()
+            for b in grounding._run_tesseract_cached(before, lang="auto", min_conf=35.0, timeout_s=1.5)
+            for w in re.findall(r"\w{3,}", b[0])
+        }
     except Exception:
         return True
     return bool(names & words)
@@ -440,12 +449,16 @@ def _other_target(image: np.ndarray, button: str, beside: str, goal: str, by_tex
 
     Only quoted names and file names count: other words of a goal may well be missing from the right row. ("", False) if the row is fine.
     """
-    names = [n for n in [*re.findall(_QUOTED, goal), *re.findall(r"\b[\w-]+\.[A-Za-z]\w{1,4}\b", goal)] if n.casefold() != button.casefold()]
+    names = [
+        n for n in [*re.findall(_QUOTED, goal), *re.findall(r"\b[\w-]+\.[A-Za-z]\w{1,4}\b", goal)] if n.casefold() != button.casefold()
+    ]
     row = set(re.findall(r"\w+", beside.casefold()))
 
     def _is_in_row(name: str) -> bool:  # "Invoice 301" is not "Invoice 316", but OCR may misread a part of a name
         words = re.findall(r"\w+", name.casefold())
-        return {w for w in words if w.isdigit()} <= row and (all(w.isdigit() for w in words) or any(w in row for w in words if not w.isdigit()))
+        return {w for w in words if w.isdigit()} <= row and (
+            all(w.isdigit() for w in words) or any(w in row for w in words if not w.isdigit())
+        )
 
     if not names or any(_is_in_row(n) for n in names):
         return "", False
@@ -483,7 +496,7 @@ def _wait_for_change(
     rt: Any,
     seen: np.ndarray,
     seen_seq: int,
-    roi: Optional[list[int]],
+    roi: list[int] | None,
     timeout_s: float,
     stopped: Callable[[], bool],
 ) -> bool:
@@ -509,15 +522,15 @@ def run_local_goal(
     *,
     goal: str,
     require_window: str = "",
-    roi: Optional[list[int]] = None,
+    roi: list[int] | None = None,
     max_steps: int = 12,
     max_side: int = 1288,
-    thinking: Optional[bool] = None,
+    thinking: bool | None = None,
     verify_done: bool = True,
     settle_timeout_ms: int = 250,
     timeout_s: float = 20.0,
-    epoch: Optional[int] = None,
-    post_chat_fn: Optional[Callable[..., tuple[dict, float]]] = None,
+    epoch: int | None = None,
+    post_chat_fn: Callable[..., tuple[dict, float]] | None = None,
 ) -> dict[str, Any]:
     """Execute a universal goal locally using the configured OpenAI-compatible VLM."""
     goal_text = str(goal or "").strip()
@@ -542,9 +555,9 @@ def run_local_goal(
     max_n = max(1, min(40, int(max_steps)))
     prev_require = getattr(rt, "_batch_require_window", "")
     rt._batch_require_window = require_window
-    last_sig: Optional[tuple] = None
+    last_sig: tuple | None = None
     repeat_count = 0
-    previous_sig: Optional[tuple] = None
+    previous_sig: tuple | None = None
     scroll_is_useless = False  # the last scroll moved nothing
     typed = False  # the last action was typing, and its effect has not been looked at
     misses = 0  # clicks in a row that did nothing
@@ -559,28 +572,30 @@ def run_local_goal(
     advice = ""  # next step from the last look back, until an action changes the screen
     reviews = 0
     done_before: list[tuple[tuple, np.ndarray]] = []  # recent actions that changed the screen, with the picture before
-    checked: Optional[tuple[np.ndarray, bool]] = None  # last picture checked against the goal, and the answer
-    unnoticed: Optional[tuple[np.ndarray, float]] = None  # the same for _done_unnoticed, with how sure the model is
-    seen_controls: Optional[tuple[np.ndarray, list[controls.Control], bool]] = None  # last picture, its real controls, and whether to ask once more
-    pressed_control: Optional[controls.Control] = None  # the control that the last action clicked, until its effect has been looked at
+    checked: tuple[np.ndarray, bool] | None = None  # last picture checked against the goal, and the answer
+    unnoticed: tuple[np.ndarray, float] | None = None  # the same for _done_unnoticed, with how sure the model is
+    seen_controls: tuple[np.ndarray, list[controls.Control], bool] | None = (
+        None  # last picture, its real controls, and whether to ask once more
+    )
+    pressed_control: controls.Control | None = None  # the control that the last action clicked, until its effect has been looked at
     ocr_mode = os.environ.get("FAST_CU_GOAL_OCR", "").strip()
     need_words = False  # a click_text missed: show the model which words are readable
-    previous: Optional[np.ndarray] = None  # picture of the last decision
+    previous: np.ndarray | None = None  # picture of the last decision
     last_effect = ""  # text that the last change brought or took away
-    field_at: Optional[tuple[int, int]] = None  # last click that put the focus into an input field
-    clicked_at: Optional[tuple[int, int]] = None  # place of the last click, until its effect has been looked at
-    acted_place: Optional[tuple[int, int]] = None  # the same place, for as long as this is the last action
-    acted_at: Optional[float] = None
+    field_at: tuple[int, int] | None = None  # last click that put the focus into an input field
+    clicked_at: tuple[int, int] | None = None  # place of the last click, until its effect has been looked at
+    acted_place: tuple[int, int] | None = None  # the same place, for as long as this is the last action
+    acted_at: float | None = None
     acted_name = ""
     opened: set[str] = set()  # files and folders that enter or f2 was pressed on
-    opening: Optional[tuple[str, str]] = None  # what the last click may have opened if that is the whole goal, and the window title before
+    opening: tuple[str, str] | None = None  # what the last click may have opened if that is the whole goal, and the window title before
     awaited = controls.awaited_text(goal_text)
     keys_pressed = ""  # signs of the calculator keys clicked so far
     pressed_sign = ""  # name of the last key clicked, if it is such a key
     clicked_title = ""  # window title before the last click on an entry
     just_typed = ""  # text of the last action, if it typed without enter
     react_until = 0.0  # until then the last action may still show its effect
-    unanswered: Optional[np.ndarray] = None  # picture before the last action, while that action shows no effect
+    unanswered: np.ndarray | None = None  # picture before the last action, while that action shows no effect
 
     def _stopped() -> bool:
         if epoch_ctrl is not None and epoch_ctrl.is_stale(active_epoch):
@@ -610,7 +625,7 @@ def run_local_goal(
             seen_controls = (picture, found, again)
         return seen_controls[1]
 
-    def _shown_now(control: controls.Control) -> Optional[controls.Control]:
+    def _shown_now(control: controls.Control) -> controls.Control | None:
         """The same control as the program shows it at this moment, None if it is gone."""
         try:
             return controls.same(list(rt.visible_controls()), control)
@@ -649,6 +664,7 @@ def run_local_goal(
 
     def _shows_awaited(picture: np.ndarray) -> bool:
         """True if the awaited text is on the screen: read where something changed, told by the program, or read anywhere."""
+
         def _found(text: str) -> bool:
             return grounding.contains_text(awaited.casefold(), text.casefold()) and grounding.numbers_present(awaited, text)
 
@@ -851,10 +867,19 @@ def run_local_goal(
                 if _title_names_it(name, title):
                     return _finished(i, f'"{name}" is open: the window title names it', 0.0)
             renaming = controls.new_name(goal_text, pressed_control.name) if pressed_control is not None else ""
-            if pressed_control is not None and pressed_control.is_entry and previous is not None and (renaming or controls.asks_to_open(goal_text, pressed_control.name)):
+            if (
+                pressed_control is not None
+                and pressed_control.is_entry
+                and previous is not None
+                and (renaming or controls.asks_to_open(goal_text, pressed_control.name))
+            ):
                 # The desktop opens files with a double click, so this click just selected it. Small models then keep clicking.
                 now = _shown_now(pressed_control)  # read again, because an entry can be selected without a visible change
-                if now is not None and now.name not in opened and (now.selected or changed_since_check and _is_small_change(previous, work, _SELECT_CHANGE)):
+                if (
+                    now is not None
+                    and now.name not in opened
+                    and (now.selected or changed_since_check and _is_small_change(previous, work, _SELECT_CHANGE))
+                ):
                     opened.add(now.name)
                     seen_seq = int(getattr(fr, "seq", -1))
                     if not renaming and _title_names_it(now.name, clicked_title):
@@ -870,8 +895,17 @@ def run_local_goal(
                     acted_at, acted_name, acted_place, clicked_at = time.monotonic(), f'key {key} on "{now.name}"', None, None
                     react_until = acted_at + (_REACT_S if res.get("ok") else 0.0)
                     changed = _wait_for_change(rt, work, seen_seq, eff_roi, max(0.05, float(settle_timeout_ms) / 1000.0), _stopped)
-                    history.append(f"{acted_name} " + (("lets you type the new name" if renaming else "opens it") if res.get("ok") else f"FAILED: {str(res.get('error') or 'refused')[:120]}"))
-                    trace.append({"step": i, "action": {"op": "key", "combo": key}, "entry": now.name, "ok": bool(res.get("ok")), "changed": changed})
+                    history.append(
+                        f"{acted_name} "
+                        + (
+                            ("lets you type the new name" if renaming else "opens it")
+                            if res.get("ok")
+                            else f"FAILED: {str(res.get('error') or 'refused')[:120]}"
+                        )
+                    )
+                    trace.append(
+                        {"step": i, "action": {"op": "key", "combo": key}, "entry": now.name, "ok": bool(res.get("ok")), "changed": changed}
+                    )
                     previous, pressed_control, last_sig, repeat_count = work, None, None, 0
                     unanswered = None if changed else work
                     if renaming and res.get("ok"):
@@ -880,8 +914,15 @@ def run_local_goal(
                             # Only the part before the ending is marked, so typing the whole name would double the ending.
                             res = rt.execute_step({"op": "type", "text": stem, "submit": True})
                             acted_at, acted_name = time.monotonic(), f'type "{stem}" enter'
-                            trace.append({"step": i, "action": {"op": "type", "text": stem, "submit": True}, "entry": now.name, "ok": bool(res.get("ok"))})
-                            history.append(f'{acted_name} {"gives the file its new name" if res.get("ok") else "FAILED"}')
+                            trace.append(
+                                {
+                                    "step": i,
+                                    "action": {"op": "type", "text": stem, "submit": True},
+                                    "entry": now.name,
+                                    "ok": bool(res.get("ok")),
+                                }
+                            )
+                            history.append(f"{acted_name} {'gives the file its new name' if res.get('ok') else 'FAILED'}")
                             if res.get("ok") and _is_renamed(now.name, renaming):
                                 return _finished(i, f'"{now.name}" is called "{renaming}" now', 0.0)
                         else:
@@ -905,7 +946,13 @@ def run_local_goal(
                 if now is not None and now.on != pressed_control.on:
                     last_effect = f'"{now.name}" is now {"on" if now.on else "off"}'
                     history.append(last_effect)
-            if pressed_control is not None and pressed_control.is_entry and changed_since_check and _is_small_change(previous, work) and controls.same(_controls(work), pressed_control):
+            if (
+                pressed_control is not None
+                and pressed_control.is_entry
+                and changed_since_check
+                and _is_small_change(previous, work)
+                and controls.same(_controls(work), pressed_control)
+            ):
                 extra_warning = extra_warning or f'"{pressed_control.name}" is only selected now. key enter opens it, key f2 renames it.'
             pressed_control = None
             if effect == "field":
@@ -935,12 +982,19 @@ def run_local_goal(
                 elif not extra_warning and time.monotonic() < react_until:
                     extra_warning = (
                         f"No visible effect of {acted_name} yet, only {since_s:.1f} s later. The program may still be reacting: "
-                        'reply wait to look again. Do not repeat the action yet.'
+                        "reply wait to look again. Do not repeat the action yet."
                     )
                 elif time.monotonic() >= react_until and _done_unnoticed(work, enc["data_base64"]):
                     return _finished(i, _UNNOTICED, 0.0)
-                elif not extra_warning and field_at and acted_place and np.hypot(field_at[0] - acted_place[0], field_at[1] - acted_place[1]) < _FIELD_REACH:
-                    extra_warning = _TYPED if any(h.startswith("type ") for h in history) else "This input field already has the focus: type into it."
+                elif (
+                    not extra_warning
+                    and field_at
+                    and acted_place
+                    and np.hypot(field_at[0] - acted_place[0], field_at[1] - acted_place[1]) < _FIELD_REACH
+                ):
+                    extra_warning = (
+                        _TYPED if any(h.startswith("type ") for h in history) else "This input field already has the focus: type into it."
+                    )
                 elif not extra_warning and history and "FAILED" in history[-1]:
                     extra_warning = f"{history[-1]}. Do NOT repeat it — choose a different command, for example click with coordinates."
                 elif not extra_warning and acted_name.startswith("type "):
@@ -973,9 +1027,7 @@ def run_local_goal(
                 warn_block = f"\nAlready done: {'; '.join(clicked)}. {rest}\n"
             switches = controls.states(_controls(work))
             switch_block = f"\nSwitches now: {switches}" if switches else ""
-            user_prompt = (
-                f"Goal: {goal_text}\nStep {i + 1}/{max_n}.{label_block}\nRecent actions:\n{hist_txt}{switch_block}{warn_block}{advice_block}Next command:"
-            )
+            user_prompt = f"Goal: {goal_text}\nStep {i + 1}/{max_n}.{label_block}\nRecent actions:\n{hist_txt}{switch_block}{warn_block}{advice_block}Next command:"
             try:
                 raw, vlm_ms, _ = _ask(user_prompt, enc["data_base64"], 512 if use_thinking else 64, timeout_s, use_thinking)
             except Exception as exc:
@@ -996,7 +1048,11 @@ def run_local_goal(
                 }
 
             action = parse_agent_action(raw)
-            if action is None and (bare := re.match(r"click\s+(.+)", raw.strip(), re.IGNORECASE)) and controls.named(_controls(work), bare.group(1).strip()):
+            if (
+                action is None
+                and (bare := re.match(r"click\s+(.+)", raw.strip(), re.IGNORECASE))
+                and controls.named(_controls(work), bare.group(1).strip())
+            ):
                 action = {"op": "click_text", "text": bare.group(1).strip()}  # a real control, only without quotes
             if action is None:
                 trace.append({"step": i, "vlm_ms": vlm_ms, "raw": raw[:120], "error": "invalid command"})
@@ -1063,7 +1119,9 @@ def run_local_goal(
                         advice = "scroll down 5, because the control may be further down"
                     if _done_unnoticed(work, enc["data_base64"]):
                         return _finished(i, _UNNOTICED, vlm_ms)
-                    extra_warning = "You waited and nothing changed, so nothing is loading. Do not wait again: do the next step of the goal."
+                    extra_warning = (
+                        "You waited and nothing changed, so nothing is loading. Do not wait again: do the next step of the goal."
+                    )
                     if any(h.startswith("type ") for h in history[-3:]):
                         extra_warning += f" {_TYPED}"
                 if idle_waits >= _MAX_IDLE_WAITS and reviews < _MAX_REVIEWS:
@@ -1136,7 +1194,10 @@ def run_local_goal(
             if here and reviews < _MAX_REVIEWS:
                 reviews += 1
                 advice = _look_back(
-                    i, f"you are going in circles: {what} was already done on exactly this screen and led back here", enc["data_base64"], _name(action)
+                    i,
+                    f"you are going in circles: {what} was already done on exactly this screen and led back here",
+                    enc["data_base64"],
+                    _name(action),
                 )
                 extra_warning = f"{what} on this screen led back here before. Choose another control that is visible now."
                 done_before = [d for k, d in enumerate(done_before) if k not in here]  # if the model still wants it, let it
@@ -1151,9 +1212,16 @@ def run_local_goal(
             # It worked before. Once more may undo it or hit what has moved into its place, such as the next file.
             if worked and _done_unnoticed(work, enc["data_base64"]):
                 return _finished(i, _UNNOTICED, vlm_ms)
-            next_row = risky and any(old == button.casefold() and _is_another_row(before, button, beside, goal_text, op == "click_text" and not beside) for old, before in risky_done)
+            next_row = risky and any(
+                old == button.casefold() and _is_another_row(before, button, beside, goal_text, op == "click_text" and not beside)
+                for old, before in risky_done
+            )
             # The page may have moved the button, so without a row its name counts, not its place.
-            sent_before = risky and not beside and any(old == button.casefold() and _is_same_button(before, work, button) for old, before in risky_done)
+            sent_before = (
+                risky
+                and not beside
+                and any(old == button.casefold() and _is_same_button(before, work, button) for old, before in risky_done)
+            )
             if sent_before:
                 key = (button.casefold(),)
             pressed = [before for old, before in risky_done if old == button.casefold()]
@@ -1179,7 +1247,9 @@ def run_local_goal(
                     )
                     continue
             # One lamp was asked for unless the goal gives a number.
-            needed = control is not None and control.flips and bool(control.name) and verify_done and _must_flip(control, enc["data_base64"])
+            needed = (
+                control is not None and control.flips and bool(control.name) and verify_done and _must_flip(control, enc["data_base64"])
+            )
             if needed:
                 worked = False  # it got into the wrong state, so this click is no repeat
             elif control is not None and control.flips and control.name and verify_done:
@@ -1247,14 +1317,20 @@ def run_local_goal(
             acted_name = what
             pressed_control = control if res.get("ok") else None
             pressed_sign = control.name if pressed_control is not None and controls.sign(control.name) else ""
-            opening = (control.name, clicked_title) if pressed_control is not None and control.is_entry and controls.only_opens(goal_text, control.name) else None
+            opening = (
+                (control.name, clicked_title)
+                if pressed_control is not None and control.is_entry and controls.only_opens(goal_text, control.name)
+                else None
+            )
             if op == "type" and awaited and awaited in str(action.get("text", "")):
                 awaited = ""  # typed, so seeing it proves nothing
             if pressed_control is not None and "button" in control.role:
                 keys_pressed += controls.sign(control.name)
             typed = op == "type" and bool(res.get("ok"))
             just_typed = str(action.get("text", "")) if typed and not action.get("submit") else ""
-            acted_place = clicked_at = (step_dict["x"] - ox, step_dict["y"] - oy) if step_dict.get("op") == "click" and res.get("ok") else None
+            acted_place = clicked_at = (
+                (step_dict["x"] - ox, step_dict["y"] - oy) if step_dict.get("op") == "click" and res.get("ok") else None
+            )
             need_words = op == "click_text" and not res.get("ok")
             # Brief reactive wait for a changed frame before the next VLM call
             changed = _wait_for_change(rt, work, seen_seq, eff_roi, max(0.05, float(settle_timeout_ms) / 1000.0), _stopped)
@@ -1372,7 +1448,7 @@ _PLAN_SYSTEM_PROMPT = (
 )
 
 
-def _validate_plan_list(obj: Any, depth: int = 0) -> Optional[list[dict[str, Any]]]:
+def _validate_plan_list(obj: Any, depth: int = 0) -> list[dict[str, Any]] | None:
     if depth > 2 or not isinstance(obj, list) or not obj:
         return None
     valid: list[dict[str, Any]] = []
@@ -1395,7 +1471,7 @@ def _validate_plan_list(obj: Any, depth: int = 0) -> Optional[list[dict[str, Any
     return valid
 
 
-def parse_plan_steps(raw: str) -> Optional[list[dict[str, Any]]]:
+def parse_plan_steps(raw: str) -> list[dict[str, Any]] | None:
     """Extract and validate a JSON list of safe cu_batch step dicts from a VLM reply."""
     text = (raw or "").strip()
     if not text:
@@ -1434,14 +1510,14 @@ def run_local_plan(
     execute: bool = True,
     optimistic: bool = False,
     include_image: bool = True,
-    roi: Optional[list[int]] = None,
+    roi: list[int] | None = None,
     max_side: int = 896,
     max_tokens: int = 1024,
-    thinking: Optional[bool] = None,
+    thinking: bool | None = None,
     profile: str = "fast",
     timeout_s: float = 30.0,
-    epoch: Optional[int] = None,
-    post_chat_fn: Optional[Callable[..., tuple[dict, float]]] = None,
+    epoch: int | None = None,
+    post_chat_fn: Callable[..., tuple[dict, float]] | None = None,
 ) -> dict[str, Any]:
     """Plan-once executor: ask the local VLM once for a cu_batch JSON plan, then execute locally."""
     goal_text = str(goal or "").strip()

@@ -18,8 +18,9 @@ import json
 import os
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any
 
 from .capture import CACHE_DIR
 from .vision import roi_edges
@@ -125,6 +126,7 @@ _OPTIMISTIC_BLOCKED_OPS: frozenset[str] = frozenset(
     }
 )
 
+
 def _normalize_combo(combo: str) -> str:
     parts = [p.strip().lower() for p in str(combo or "").split("+") if p.strip()]
     return "+".join(parts)
@@ -197,7 +199,7 @@ def is_optimistic_safe(step: Any) -> tuple[bool, str]:
     return False, f"op '{op}' is not allowlisted for optimistic execution"
 
 
-def check_batch_optimistic(steps: list[dict[str, Any]]) -> tuple[bool, Optional[int], str]:
+def check_batch_optimistic(steps: list[dict[str, Any]]) -> tuple[bool, int | None, str]:
     """Expand nested repeats first, then validate every step for optimistic execution.
 
     Expanding prevents variable-substitution bypasses (e.g. "$btn" -> "Alle Änderungen verwerfen").
@@ -216,7 +218,7 @@ def check_batch_optimistic(steps: list[dict[str, Any]]) -> tuple[bool, Optional[
     return True, None, "all steps reversible"
 
 
-def compute_frame_sig(cached: Any, win_rect: Optional[dict[str, Any]] = None) -> Optional[str]:
+def compute_frame_sig(cached: Any, win_rect: dict[str, Any] | None = None) -> str | None:
     """Compute a fast, allocation-light content signature for prefetch staleness detection."""
     if cached is None:
         return None
@@ -247,7 +249,7 @@ def compute_frame_sig(cached: Any, win_rect: Optional[dict[str, Any]] = None) ->
 class EpochController:
     """Thread-safe monotone epoch tracker with instant cancel events and telemetry."""
 
-    def __init__(self, safety_paused_fn: Optional[Callable[[], bool]] = None) -> None:
+    def __init__(self, safety_paused_fn: Callable[[], bool] | None = None) -> None:
         self._lock = threading.Lock()
         self._epoch: int = 0
         self._cancel_event = threading.Event()
@@ -286,7 +288,7 @@ class EpochController:
         """Cancel all in-flight work by setting the active cancel event and advancing epoch."""
         return self.advance(reason=reason)
 
-    def ensure_epoch(self, requested: Optional[int] = None) -> int:
+    def ensure_epoch(self, requested: int | None = None) -> int:
         """Return requested epoch if given, otherwise the current active epoch."""
         if requested is not None:
             return int(requested)
@@ -301,15 +303,17 @@ class EpochController:
         with self._lock:
             return self._last_reason
 
-    def cancel_checker(self, epoch: Optional[int] = None) -> Callable[[], bool]:
+    def cancel_checker(self, epoch: int | None = None) -> Callable[[], bool]:
         """Return a fast predicate True when paused OR when `epoch` is stale/cancelled."""
         paused_fn = self._safety_paused_fn
         if epoch is None:
+
             def _chk_any() -> bool:
                 if paused_fn is not None and paused_fn():
                     return True
                 with self._lock:
                     return self._cancel_event.is_set()
+
             return _chk_any
 
         bound = int(epoch)
@@ -405,8 +409,8 @@ class PrefetchManager:
     def __init__(self, epoch_ctrl: EpochController) -> None:
         self._epoch = epoch_ctrl
         self._lock = threading.Lock()
-        self._entry: Optional[dict[str, Any]] = None
-        self._thread: Optional[threading.Thread] = None
+        self._entry: dict[str, Any] | None = None
+        self._thread: threading.Thread | None = None
 
     def start(
         self,
@@ -414,7 +418,7 @@ class PrefetchManager:
         *,
         hint: str = "",
         app_hint: str = "",
-        epoch: Optional[int] = None,
+        epoch: int | None = None,
         warm_ocr: bool = True,
         warm_atspi: bool = True,
         sync: bool = False,
@@ -438,7 +442,7 @@ class PrefetchManager:
                 return {"ok": False, "stale": True, "epoch": target_epoch}
 
             frame_seq = -1
-            frame_sig: Optional[str] = None
+            frame_sig: str | None = None
             ocr_labels = 0
             atspi_nodes = 0
             cached = None
@@ -450,14 +454,14 @@ class PrefetchManager:
             except Exception:
                 cached = None
 
-            if warm_atspi and getattr(rt, "atspi", None) is not None and getattr(rt.atspi, "available", False):
-                if not self._epoch.is_stale(target_epoch):
-                    try:
-                        af = str(app_hint or app_id or "").rsplit(".", 1)[-1] or None
-                        nodes = rt.atspi.snapshot(app_filter=af, interactive_only=True)
-                        atspi_nodes = len(nodes)
-                    except Exception:
-                        atspi_nodes = 0
+            readable = warm_atspi and getattr(getattr(rt, "atspi", None), "available", False)
+            if readable and not self._epoch.is_stale(target_epoch):
+                try:
+                    af = str(app_hint or app_id or "").rsplit(".", 1)[-1] or None
+                    nodes = rt.atspi.snapshot(app_filter=af, interactive_only=True)
+                    atspi_nodes = len(nodes)
+                except Exception:
+                    atspi_nodes = 0
 
             if warm_ocr and cached is not None and not self._epoch.is_stale(target_epoch):
                 try:
@@ -512,11 +516,11 @@ class PrefetchManager:
         epoch: int,
         *,
         app_id: str = "",
-        win_rect: Optional[dict[str, Any]] = None,
-        frame_sig: Optional[str] = None,
+        win_rect: dict[str, Any] | None = None,
+        frame_sig: str | None = None,
         max_age_s: float = 15.0,
         count_hit: bool = False,
-    ) -> Optional[dict[str, Any]]:
+    ) -> dict[str, Any] | None:
         """Return cached pre-grounding entry only if epoch, app, win_rect, frame_sig, and TTL all match."""
         if self._epoch.is_stale(epoch):
             if count_hit:
@@ -543,16 +547,14 @@ class PrefetchManager:
                 if count_hit:
                     self._epoch.record_prefetch_miss(stale=False, reason="app_mismatch")
                 return None
-        if win_rect is not None and entry.get("win_rect") is not None:
-            if dict(entry["win_rect"]) != dict(win_rect):
-                if count_hit:
-                    self._epoch.record_prefetch_miss(stale=True, reason="win_rect_changed")
-                return None
-        if frame_sig is not None and entry.get("frame_sig") is not None:
-            if str(entry["frame_sig"]) != str(frame_sig):
-                if count_hit:
-                    self._epoch.record_prefetch_miss(stale=True, reason="frame_sig_changed")
-                return None
+        if win_rect is not None and entry.get("win_rect") is not None and dict(entry["win_rect"]) != dict(win_rect):
+            if count_hit:
+                self._epoch.record_prefetch_miss(stale=True, reason="win_rect_changed")
+            return None
+        if frame_sig is not None and entry.get("frame_sig") is not None and str(entry["frame_sig"]) != str(frame_sig):
+            if count_hit:
+                self._epoch.record_prefetch_miss(stale=True, reason="frame_sig_changed")
+            return None
         if count_hit:
             self._epoch.record_prefetch_hit(reason="hit")
         return dict(entry)
@@ -567,11 +569,11 @@ class PrefetchManager:
 
 
 def write_highlight(
-    rect: Optional[list[int]],
+    rect: list[int] | None,
     *,
     label: str = "",
     ttl_ms: int = 1200,
-    highlight_file: Optional[Path] = None,
+    highlight_file: Path | None = None,
 ) -> dict[str, Any]:
     """Write a non-mutating visual highlight hint for the Wayland overlay pill."""
     path = highlight_file or HIGHLIGHT_FILE

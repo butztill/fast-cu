@@ -18,13 +18,12 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Optional
 
 # Per process: a shared name let every other fast-cu process (diagnostics, tests) unload the server's watcher from KWin.
 _WATCH_SCRIPT_NAME = f"fast_cu_focus_watch_{os.getpid()}"
 _ACTIVE_LOCK = threading.Lock()
-_ACTIVE_WIN: Optional[dict] = None
-_CURSOR_POS: Optional[tuple[int, int]] = None
+_ACTIVE_WIN: dict | None = None
+_CURSOR_POS: tuple[int, int] | None = None
 _CURSOR_SEQ = 0
 _CURSOR_COND = threading.Condition(_ACTIVE_LOCK)
 _ACTIVE_EVENT = threading.Event()
@@ -90,7 +89,7 @@ def _next_seq() -> int:
         return _SEQ
 
 
-def _qdbus_bin() -> Optional[str]:
+def _qdbus_bin() -> str | None:
     return shutil.which("qdbus6") or shutil.which("qdbus")
 
 
@@ -138,13 +137,13 @@ def _load_and_run_js(
     script_name: str,
     timeout_s: float = 1.5,
     unload_after: bool = True,
-) -> tuple[Optional[str], Optional[str]]:
+) -> tuple[str | None, str | None]:
     """Load & run a KWin 6 JS snippet. Returns (script_id, script_path) or (None, None)."""
     with tempfile.NamedTemporaryFile(mode="w", suffix=".js", delete=False, encoding="utf-8") as tmp:
         tmp.write(js_body)
         script_path = tmp.name
 
-    script_id: Optional[str] = None
+    script_id: str | None = None
     try:
         bus, _iface, Gio, GLib = _get_bus_and_iface()
         res = bus.call_sync(
@@ -205,7 +204,7 @@ def _load_and_run_js(
                 pass
 
 
-def _run_kwin_js(js_body: str, timeout_s: float = 1.5) -> Optional[str]:
+def _run_kwin_js(js_body: str, timeout_s: float = 1.5) -> str | None:
     """Execute a short-lived KWin 6 script directly over Gio D-Bus (zero qdbus6 forks)."""
     script_name = f"fast_cu_{os.getpid()}_{_next_seq()}"
     sid, _ = _load_and_run_js(js_body, script_name, timeout_s=timeout_s, unload_after=True)
@@ -281,7 +280,9 @@ def _ensure_focus_watcher() -> bool:
         # Clean up any stale watcher left from a previous hot-reload
         _unload_script(_WATCH_SCRIPT_NAME)
 
-        js = _JS_APP + f"""
+        js = (
+            _JS_APP
+            + f"""
 function __fastcuReport(w) {{
     if (!w) {{
         callDBus("{sender}", "{obj_path}", "dev.fastcu.WindowSink", "ReportActive", "null");
@@ -315,6 +316,7 @@ if (workspace.cursorPosChanged) {{
 __fastcuReport(workspace.activeWindow);
 __fastcuCursor();
 """
+        )
         _ACTIVE_EVENT.clear()
         sid, script_path = _load_and_run_js(js, _WATCH_SCRIPT_NAME, timeout_s=1.2, unload_after=False)
         if script_path:
@@ -355,7 +357,7 @@ def _on_table_report(raw: str) -> None:
             _TABLE_LAYOUT_AT = time.monotonic()
 
 
-def window_table_kwin() -> Optional[tuple[list[dict], float]]:
+def window_table_kwin() -> tuple[list[dict], float] | None:
     """Every window that can hold or cover content, with its place in the stack, kept current by a KWin script
     started on first use. `target` marks normal windows and dialogs; the rest (popups, panels, notifications) only covers.
 
@@ -389,7 +391,9 @@ def _start_window_table() -> bool:
         invocation.return_value(None)
 
     bus.register_object(obj_path, iface_info, _on_method, None, None)
-    js = _JS_APP + f"""
+    js = (
+        _JS_APP
+        + f"""
 function send(o) {{ callDBus("{sender}", "{obj_path}", "dev.fastcu.WindowSink", "ReportWindow", JSON.stringify(o)); }}
 function onCurrent(list, current) {{
     // an empty list means "on all desktops" (or activities)
@@ -435,6 +439,7 @@ if (workspace.currentActivityChanged) workspace.currentActivityChanged.connect(r
 workspace.windowList().forEach(track);
 send({{ready: true}});
 """
+    )
     atexit.register(_unload_script, _TABLE_SCRIPT_NAME)
     sid, script_path = _load_and_run_js(js, _TABLE_SCRIPT_NAME, timeout_s=1.2, unload_after=False)
     if script_path:
@@ -445,7 +450,7 @@ send({{ready: true}});
     return False
 
 
-def is_fast_cu_window(win: Optional[dict]) -> bool:
+def is_fast_cu_window(win: dict | None) -> bool:
     """The bar, its text field and the settings window belong to the user. KWin knows them only by their process."""
     try:
         args = Path(f"/proc/{int((win or {}).get('pid') or 0)}/cmdline").read_bytes().split(b"\0")
@@ -458,8 +463,17 @@ def screen_locked() -> bool:
     """True while the session is locked (False if nobody answers)."""
     try:
         bus, _iface, Gio, _GLib = _get_bus_and_iface()
-        res = bus.call_sync("org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", "GetActive",
-                            None, None, Gio.DBusCallFlags.NONE, 300, None)
+        res = bus.call_sync(
+            "org.freedesktop.ScreenSaver",
+            "/ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+            "GetActive",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            300,
+            None,
+        )
         return bool(res.unpack()[0])
     except Exception:
         return False
@@ -468,8 +482,9 @@ def screen_locked() -> bool:
 def active_keyboard_layout() -> int:
     """Number of the keyboard layout in use, in the order of the user's list. KDE answers only if there are several."""
     bus, _iface, Gio, _GLib = _get_bus_and_iface()
-    res = bus.call_sync("org.kde.keyboard", "/Layouts", "org.kde.KeyboardLayouts", "getLayout",
-                        None, None, Gio.DBusCallFlags.NONE, 300, None)
+    res = bus.call_sync(
+        "org.kde.keyboard", "/Layouts", "org.kde.KeyboardLayouts", "getLayout", None, None, Gio.DBusCallFlags.NONE, 300, None
+    )
     return int(res.unpack()[0])
 
 
@@ -478,8 +493,8 @@ def window_rect_in_capture(
     capture_w: int,
     capture_h: int,
     output_offset: tuple[int, int] = (0, 0),
-    output_logical_size: Optional[tuple[int, int]] = None,
-) -> Optional[list[int]]:
+    output_logical_size: tuple[int, int] | None = None,
+) -> list[int] | None:
     """Convert a KWin logical window rect into clamped PipeWire capture pixel ROI [x, y, w, h]."""
     if not win:
         return None
@@ -523,7 +538,9 @@ def list_windows_kwin(timeout_s: float = 1.5) -> list[dict]:
 
     reg_id = bus.register_object(obj_path, iface_info, _on_method, None, None)
 
-    js = _JS_APP + f"""
+    js = (
+        _JS_APP
+        + f"""
 var out = [];
 var wins = workspace.windowList();
 for (var i = 0; i < wins.length; i++) {{
@@ -533,16 +550,18 @@ for (var i = 0; i < wins.length; i++) {{
 }}
 callDBus("{sender}", "{obj_path}", "dev.fastcu.WindowSink", "Report", JSON.stringify(out));
 """
+    )
 
     timer_id = None
     if own_loop is not None:
+
         def _timeout_cb():
             own_loop.quit()
             return False
 
         timer_id = GLib.timeout_add(int(timeout_s * 1000), _timeout_cb)
     script_name = f"fast_cu_list_{os.getpid()}_{_next_seq()}"
-    script_path: Optional[str] = None
+    script_path: str | None = None
     try:
         sid, script_path = _load_and_run_js(js, script_name, timeout_s=timeout_s, unload_after=False)
         if sid is not None:
@@ -575,7 +594,7 @@ def main() -> None:
     print(json.dumps(list_windows_kwin()))
 
 
-def active_window_kwin() -> Optional[dict]:
+def active_window_kwin() -> dict | None:
     """Return the active window in O(1) (<0.05 ms) via persistent KWin 6 windowActivated watcher."""
     if _ensure_focus_watcher():
         with _ACTIVE_LOCK:
@@ -587,7 +606,7 @@ def active_window_kwin() -> Optional[dict]:
     return None
 
 
-def cursor_pos_kwin() -> Optional[tuple[int, int]]:
+def cursor_pos_kwin() -> tuple[int, int] | None:
     """Return live logical desktop cursorPos (x, y) in O(1) (<0.05 ms) via KWin 6 watcher."""
     if _ensure_focus_watcher():
         with _ACTIVE_LOCK:
@@ -601,7 +620,7 @@ def cursor_seq() -> int:
         return _CURSOR_SEQ
 
 
-def wait_cursor_pos_update(timeout_s: float = 0.03, after_seq: Optional[int] = None) -> Optional[tuple[int, int]]:
+def wait_cursor_pos_update(timeout_s: float = 0.03, after_seq: int | None = None) -> tuple[int, int] | None:
     """Wait briefly for the next cursorPosChanged signal after `after_seq` and return the latest (x, y).
 
     Passing `after_seq` captured BEFORE `uinput.syn()` eliminates the lost-wakeup 25ms stall race.
@@ -611,7 +630,7 @@ def wait_cursor_pos_update(timeout_s: float = 0.03, after_seq: Optional[int] = N
     deadline = time.monotonic() + max(0.001, timeout_s)
     with _CURSOR_COND:
         target = _CURSOR_SEQ if after_seq is None else int(after_seq)
-        while _CURSOR_SEQ <= target:
+        while target >= _CURSOR_SEQ:
             rem = deadline - time.monotonic()
             if rem <= 0:
                 break
@@ -662,7 +681,9 @@ for (var i = 0; i < wins.length; i++) {{
     win = None
     for _ in range(4):
         time.sleep(0.08)
-        found = [w for w in list_windows_kwin() if q_cmp in f"{w.get('app_id', '')} {'' if class_only else w.get('caption', '')}".casefold()]
+        found = [
+            w for w in list_windows_kwin() if q_cmp in f"{w.get('app_id', '')} {'' if class_only else w.get('caption', '')}".casefold()
+        ]
         if active := next((w for w in found if w.get("active")), None):
             return {"ok": True, "window": active}
         win = next(iter(found), None)

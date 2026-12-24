@@ -15,7 +15,7 @@ import struct
 import threading
 import time
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
 _TTL_S = 2.0  # the user may switch layouts; asking again takes about a millisecond
 _RETRY_S = 60.0  # nobody answered
@@ -38,7 +38,7 @@ _layouts: list[dict[str, Key]] = []
 _active = 0
 
 
-def find(char: str) -> Optional[Key]:
+def find(char: str) -> Key | None:
     """The key for this character, or None if the active layout has none or cannot be read."""
     global _expires, _keymap, _layouts, _active
     with _lock:
@@ -148,7 +148,7 @@ def _read_keymap() -> bytes:
                     body, data = data[8:size], data[size:]
                     if (obj, opcode) == (registry, 0) and not bound:  # global: name, interface, version
                         length = struct.unpack_from("=I", body, 4)[0]
-                        if body[8:8 + length] == b"wl_seat\0":
+                        if body[8 : 8 + length] == b"wl_seat\0":
                             request(registry, 0, body[:4] + struct.pack("=I8sII", length, b"wl_seat", 1, seat))  # bind
                             bound = True
                     elif (obj, opcode) == (seat, 0) and not asked and struct.unpack("=I", body)[0] & 2:  # has a keyboard

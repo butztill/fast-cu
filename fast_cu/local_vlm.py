@@ -14,7 +14,6 @@ import re
 import threading
 import time
 import urllib.parse
-from typing import Optional
 
 import cv2
 import numpy as np
@@ -43,7 +42,7 @@ def _snap_dim(val: int, align: int, max_val: int) -> int:
 
 def _encode_aligned_cached(
     work: np.ndarray,
-    roi: Optional[list[int]],
+    roi: list[int] | None,
     max_side: int = 504,
     align: int = 28,
     quality: int = 75,
@@ -105,7 +104,7 @@ def vlm_status() -> dict:
     return info
 
 
-def _crop_roi(image: np.ndarray, roi: Optional[list[int]]) -> tuple[np.ndarray, int, int]:
+def _crop_roi(image: np.ndarray, roi: list[int] | None) -> tuple[np.ndarray, int, int]:
     if not roi or len(roi) != 4:
         return image, 0, 0
     x0, y0, x1, y1 = roi_edges(image.shape[1], image.shape[0], roi)
@@ -130,7 +129,7 @@ def _post_chat(base_url: str, payload: dict, timeout_s: float = 8.0) -> tuple[di
             lock = threading.Lock()
             _CONN_LOCKS[key] = lock
     with lock:
-        last_exc: Optional[Exception] = None
+        last_exc: Exception | None = None
         for _attempt in range(2):
             conn = _CONNS.get(key)
             if conn is None:
@@ -223,7 +222,7 @@ def _make_payload(
     return payload
 
 
-def _extract_p_yes(choice: dict, temperature: Optional[float] = None) -> Optional[float]:
+def _extract_p_yes(choice: dict, temperature: float | None = None) -> float | None:
     """Extract normalized P(YES) in [0, 1] from OpenAI/llama-server top_logprobs with temperature scaling."""
     lp_root = choice.get("logprobs")
     if not isinstance(lp_root, dict):
@@ -264,8 +263,8 @@ def _extract_p_yes(choice: dict, temperature: Optional[float] = None) -> Optiona
 def ground_with_local_vlm(
     image: np.ndarray,
     query: str,
-    roi: Optional[list[int]] = None,
-    normalized_1000: Optional[bool] = None,
+    roi: list[int] | None = None,
+    normalized_1000: bool | None = None,
     zoom_pass: bool = False,
     timeout_s: float = 8.0,
 ) -> dict:
@@ -285,21 +284,15 @@ def ground_with_local_vlm(
     else:
         use_norm1000 = bool(normalized_1000)
 
-    def _run_pass(sub_img: np.ndarray, sub_roi: Optional[list[int]], ox: int, oy: int) -> dict:
+    def _run_pass(sub_img: np.ndarray, sub_roi: list[int] | None, ox: int, oy: int) -> dict:
         enc = _encode_aligned_cached(sub_img, sub_roi, max_side=1008, align=28, quality=75)
         w, h = enc["width"], enc["height"]
         scale_x = enc.get("scale_x") or enc["scale"] or 1.0
         scale_y = enc.get("scale_y") or enc["scale"] or 1.0
         if use_norm1000:
-            prompt = (
-                f"Locate the UI element: '{query}'. "
-                "Reply ONLY with the center coordinates normalized to 0-1000 as: x,y"
-            )
+            prompt = f"Locate the UI element: '{query}'. Reply ONLY with the center coordinates normalized to 0-1000 as: x,y"
         else:
-            prompt = (
-                f"Locate the UI element: '{query}'. Image size is {w}x{h}. "
-                "Reply ONLY with the center pixel coordinates as: x,y"
-            )
+            prompt = f"Locate the UI element: '{query}'. Image size is {w}x{h}. Reply ONLY with the center pixel coordinates as: x,y"
         payload = _make_payload(model, prompt, enc["data_base64"], max_tokens=24)
         data, latency_ms = _post_chat(base_url, payload, timeout_s=timeout_s)
         msg = data["choices"][0]["message"]
@@ -316,7 +309,15 @@ def ground_with_local_vlm(
         else:
             cx = ox + min(sub_img.shape[1] - 1, max(0, int(round(raw_x / scale_x))))
             cy = oy + min(sub_img.shape[0] - 1, max(0, int(round(raw_y / scale_y))))
-        return {"ok": True, "cx": cx, "cy": cy, "raw": text, "latency_ms": latency_ms, "method": "local_vlm", "normalized_1000": use_norm1000}
+        return {
+            "ok": True,
+            "cx": cx,
+            "cy": cy,
+            "raw": text,
+            "latency_ms": latency_ms,
+            "method": "local_vlm",
+            "normalized_1000": use_norm1000,
+        }
 
     work, ox, oy = _crop_roi(image, roi)
     try:
@@ -347,7 +348,7 @@ def ground_with_local_vlm(
 def query_local_vlm(
     image: np.ndarray,
     prompt: str,
-    roi: Optional[list[int]] = None,
+    roi: list[int] | None = None,
     max_tokens: int = 96,
     timeout_s: float = 12.0,
 ) -> dict:
@@ -372,8 +373,8 @@ def query_local_vlm(
 def check_with_local_vlm(
     image: np.ndarray,
     question: str,
-    roi: Optional[list[int]] = None,
-    max_side: Optional[int] = None,
+    roi: list[int] | None = None,
+    max_side: int | None = None,
     timeout_s: float = 4.0,
 ) -> dict:
     """Binary YES/NO visual predicate via local VLM using 1-token logprobs when supported.
@@ -381,10 +382,7 @@ def check_with_local_vlm(
     Supports optional dual-model routing via FAST_CU_VLM_FAST_URL / FAST_CU_VLM_FAST_MODEL
     so fast 4B reflexes stay ~34 ms while cu_goal/cu_plan use a stronger model.
     """
-    base_url = (
-        os.environ.get("FAST_CU_VLM_FAST_URL", "").strip()
-        or os.environ.get("FAST_CU_VLM_URL", "").strip()
-    ).rstrip("/")
+    base_url = (os.environ.get("FAST_CU_VLM_FAST_URL", "").strip() or os.environ.get("FAST_CU_VLM_URL", "").strip()).rstrip("/")
     if not base_url:
         return {"ok": False, "passed": False, "error": "FAST_CU_VLM_URL is not set"}
     if os.environ.get("FAST_CU_VLM_FAST_URL", "").strip():
@@ -431,7 +429,7 @@ def check_with_local_vlm(
 
 def build_filmstrip(
     frames: list[np.ndarray],
-    roi: Optional[list[int]] = None,
+    roi: list[int] | None = None,
     max_side: int = 1008,
     gap: int = 6,
 ) -> np.ndarray:
@@ -446,10 +444,7 @@ def build_filmstrip(
         return crops[0]
     th = max(c.shape[0] for c in crops)
     tw = max(c.shape[1] for c in crops)
-    norm = [
-        c if (c.shape[0] == th and c.shape[1] == tw) else cv2.resize(c, (tw, th), interpolation=cv2.INTER_AREA)
-        for c in crops
-    ]
+    norm = [c if (c.shape[0] == th and c.shape[1] == tw) else cv2.resize(c, (tw, th), interpolation=cv2.INTER_AREA) for c in crops]
     divider = (255, 220, 40)  # high-contrast amber divider between frames
     if len(norm) == 2:
         canvas = np.full((th, tw * 2 + gap, 3), divider, dtype=np.uint8)
@@ -474,7 +469,7 @@ def compare_with_local_vlm(
     before: np.ndarray,
     after: np.ndarray,
     question: str,
-    roi: Optional[list[int]] = None,
+    roi: list[int] | None = None,
     timeout_s: float = 6.0,
 ) -> dict:
     """Compare BEFORE (left) and AFTER (right) frames in a single fast YES/NO VLM call."""
@@ -489,8 +484,7 @@ def compare_with_local_vlm(
     strip = build_filmstrip([b_crop, a_crop], roi=None, max_side=1008, gap=6)
     enc = _encode_aligned_cached(strip, None, max_side=1008, align=28, quality=75, use_cache=False)
     prompt = (
-        "Left half is BEFORE an action, right half is AFTER the action (separated by a yellow line). "
-        f"Answer ONLY YES or NO: {question}"
+        f"Left half is BEFORE an action, right half is AFTER the action (separated by a yellow line). Answer ONLY YES or NO: {question}"
     )
     payload = _make_payload(model, prompt, enc["data_base64"], max_tokens=4)
     try:

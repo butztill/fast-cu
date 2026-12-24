@@ -17,7 +17,6 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 import cv2
 import numpy as np
@@ -48,8 +47,8 @@ class CachedFrame:
     height: int
     timestamp: float
     seq: int
-    _image: Optional[np.ndarray] = None  # HxWx3 uint8 RGB (materialized lazily if raw)
-    _raw: Optional[np.ndarray] = None    # native HxWxC buffer (e.g. BGRx from PipeWire)
+    _image: np.ndarray | None = None  # HxWx3 uint8 RGB (materialized lazily if raw)
+    _raw: np.ndarray | None = None  # native HxWxC buffer (e.g. BGRx from PipeWire)
     raw_format: str = "RGB"
 
     def pixel_rgb(self, x: int, y: int) -> list[int]:
@@ -85,7 +84,7 @@ class CachedFrame:
             raise ValueError("CachedFrame has neither image nor raw buffer")
         return _raw_to_rgb(np.ascontiguousarray(raw[y0:y1, x0:x1]), self.raw_format)
 
-    def native_crop(self, roi: Optional[list[int]] = None) -> np.ndarray:
+    def native_crop(self, roi: list[int] | None = None) -> np.ndarray:
         """View of the [x, y, w, h] ROI in whatever format the frame is stored: only good for comparing with its like."""
         raw = self._raw
         src = raw if raw is not None else self.image
@@ -94,7 +93,7 @@ class CachedFrame:
         x0, y0, x1, y1 = roi_edges(src.shape[1], src.shape[0], roi)
         return src[y0:y1, x0:x1]
 
-    def proxy_gray(self, roi: Optional[list[int] | tuple[int, int, int, int]] = None, stride: int = 4) -> np.ndarray:
+    def proxy_gray(self, roi: list[int] | tuple[int, int, int, int] | None = None, stride: int = 4) -> np.ndarray:
         """Fast strided grayscale proxy without full-frame BGRx->RGB conversion (for 144 Hz servo/flow)."""
         s = max(1, int(stride))
         if roi is not None and len(roi) == 4:
@@ -118,9 +117,13 @@ class CachedFrame:
             return np.ascontiguousarray(view, dtype=np.uint8)
         # Strided luma approximation avoids cv2.cvtColor full-frame allocation
         if fmt.startswith("BGR"):
-            gray = (view[:, :, 2].astype(np.uint16) * 77 + view[:, :, 1].astype(np.uint16) * 150 + view[:, :, 0].astype(np.uint16) * 29) >> 8
+            gray = (
+                view[:, :, 2].astype(np.uint16) * 77 + view[:, :, 1].astype(np.uint16) * 150 + view[:, :, 0].astype(np.uint16) * 29
+            ) >> 8
         else:
-            gray = (view[:, :, 0].astype(np.uint16) * 77 + view[:, :, 1].astype(np.uint16) * 150 + view[:, :, 2].astype(np.uint16) * 29) >> 8
+            gray = (
+                view[:, :, 0].astype(np.uint16) * 77 + view[:, :, 1].astype(np.uint16) * 150 + view[:, :, 2].astype(np.uint16) * 29
+            ) >> 8
         return np.ascontiguousarray(gray, dtype=np.uint8)
 
     @property
@@ -147,12 +150,12 @@ class CachedFrame:
 
     def __init__(
         self,
-        image: Optional[np.ndarray] = None,
+        image: np.ndarray | None = None,
         width: int = 0,
         height: int = 0,
         timestamp: float = 0.0,
         seq: int = 0,
-        raw: Optional[np.ndarray] = None,
+        raw: np.ndarray | None = None,
         raw_format: str = "RGB",
     ) -> None:
         self._image = np.ascontiguousarray(image, dtype=np.uint8) if image is not None else None
@@ -171,7 +174,7 @@ class CachedFrame:
 class PipeWireFrameCache:
     """Maintains a live PipeWire ScreenCast stream in a background thread."""
 
-    def __init__(self, target_fps: int = 60, ring_size: Optional[int] = None) -> None:
+    def __init__(self, target_fps: int = 60, ring_size: int | None = None) -> None:
         if ring_size is None:
             try:
                 ring_size = int(os.environ.get("FAST_CU_RING_SIZE", "4"))
@@ -179,18 +182,18 @@ class PipeWireFrameCache:
                 ring_size = 4
         self._target_fps = max(1, min(240, int(target_fps)))
         self._lock = threading.Lock()
-        self._latest: Optional[CachedFrame] = None
+        self._latest: CachedFrame | None = None
         self._ring: deque[CachedFrame] = deque(maxlen=max(2, int(ring_size)))
         self._seq = 0
         self._running = False
         self._starting = False
-        self._error: Optional[str] = None
+        self._error: str | None = None
         self._pipeline = None
         self._loop = None
-        self._thread: Optional[threading.Thread] = None
-        self._session_handle: Optional[str] = None
-        self._node_id: Optional[int] = None
-        self.stream_position: Optional[tuple[int, int]] = None  # logical top left of the captured screen, if the portal says
+        self._thread: threading.Thread | None = None
+        self._session_handle: str | None = None
+        self._node_id: int | None = None
+        self.stream_position: tuple[int, int] | None = None  # logical top left of the captured screen, if the portal says
         self._frame_cond = threading.Condition(self._lock)
 
     @property
@@ -198,7 +201,7 @@ class PipeWireFrameCache:
         return self._running
 
     @property
-    def last_error(self) -> Optional[str]:
+    def last_error(self) -> str | None:
         return self._error
 
     def status(self) -> dict:
@@ -221,7 +224,7 @@ class PipeWireFrameCache:
             "has_restore_token": TOKEN_FILE.exists(),
         }
 
-    def get_latest(self) -> Optional[CachedFrame]:
+    def get_latest(self) -> CachedFrame | None:
         with self._lock:
             return self._latest
 
@@ -230,7 +233,7 @@ class PipeWireFrameCache:
         with self._lock:
             return [f for f in self._ring if f.seq > since_seq]
 
-    def wait_for_next(self, after_seq: int, timeout_s: float = 0.5) -> Optional[CachedFrame]:
+    def wait_for_next(self, after_seq: int, timeout_s: float = 0.5) -> CachedFrame | None:
         deadline = time.monotonic() + max(0.01, timeout_s)
         with self._frame_cond:
             while self._latest is None or self._latest.seq <= after_seq:
@@ -301,6 +304,7 @@ class PipeWireFrameCache:
                 gi.require_version("Gio", "2.0")
                 gi.require_version("Gst", "1.0")
                 from gi.repository import Gio, GLib, Gst
+
                 try:
                     gi.require_version("GstVideo", "1.0")
                     from gi.repository import GstVideo as _GstVideo
@@ -526,8 +530,17 @@ class PipeWireFrameCache:
                         self._pipeline.set_state(Gst.State.NULL)  # it may still deliver frames after an error
                 if state["session"]:  # otherwise the stream, or a question nobody answered, stays open behind a restart
                     try:
-                        bus.call_sync("org.freedesktop.portal.Desktop", state["session"], "org.freedesktop.portal.Session",
-                                      "Close", None, None, Gio.DBusCallFlags.NONE, 1000, None)
+                        bus.call_sync(
+                            "org.freedesktop.portal.Desktop",
+                            state["session"],
+                            "org.freedesktop.portal.Session",
+                            "Close",
+                            None,
+                            None,
+                            Gio.DBusCallFlags.NONE,
+                            1000,
+                            None,
+                        )
                     except Exception:
                         pass  # already closed by the desktop
             except Exception as exc:

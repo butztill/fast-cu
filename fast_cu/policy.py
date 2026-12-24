@@ -12,9 +12,9 @@ import re
 import shutil
 import subprocess
 import tomllib
+from collections.abc import Iterable
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import Iterable, Optional
 
 from . import settings
 from .capture import CACHE_DIR
@@ -29,15 +29,43 @@ _SHIFT = {"KEY_LEFTSHIFT", "KEY_RIGHTSHIFT"}
 _DELETE = {"KEY_DELETE", "KEY_KPDOT"}  # shift turns the keypad dot into Delete
 MODIFIERS = _CTRL | _SHIFT
 _BROWSERS = [
-    "firefox", "librewolf", "waterfox", "floorp", "zen", "torbrowser", "chrom", "brave", "vivaldi", "opera",
-    "edge", "falkon", "konqueror", "epiphany",
+    "firefox",
+    "librewolf",
+    "waterfox",
+    "floorp",
+    "zen",
+    "torbrowser",
+    "chrom",
+    "brave",
+    "vivaldi",
+    "opera",
+    "edge",
+    "falkon",
+    "konqueror",
+    "epiphany",
 ]
 # Chat sites send on Enter without showing a "Send" text; matched against the window title.
 _WEB_CHAT = r"whatsapp|telegram|discord|slack|messenger|microsoft\s+teams"
 _DEFAULT_BLOCK = ["keepassxc", "keepass", "bitwarden", "1password", "kwalletmanager", "ksshaskpass", "polkit"]
 _DEFAULT_CONFIRM = [
-    "konsole", "yakuake", "kitty", "alacritty", "foot", "wezterm", "ghostty", "terminal",
-    "thunderbird", "kmail", "discord", "equibop", "vesktop", "telegram", "signal", "slack", "element", "whatsapp",
+    "konsole",
+    "yakuake",
+    "kitty",
+    "alacritty",
+    "foot",
+    "wezterm",
+    "ghostty",
+    "terminal",
+    "thunderbird",
+    "kmail",
+    "discord",
+    "equibop",
+    "vesktop",
+    "telegram",
+    "signal",
+    "slack",
+    "element",
+    "whatsapp",
 ]
 _RISKY_BUTTON = (
     r"delete|erase|send|submit|publish|post|pay|buy|purchase(?!\s+order)|place\s+(?:your\s+|the\s+)?order|order\s+now|"
@@ -80,7 +108,7 @@ class Policy:
         return Path(os.environ.get("FAST_CU_POLICY") or Path.home() / ".config" / "fast-cu" / "policy.toml")
 
     @classmethod
-    def load(cls, path: Optional[Path] = None) -> "Policy":
+    def load(cls, path: Path | None = None) -> Policy:
         path = path or cls.default_path()
         if not path.exists():
             return cls()
@@ -101,22 +129,26 @@ class Policy:
         current = settings.load()
         self.apps, self.settings_error = current.apps, current.error
 
-    def broken(self) -> Optional[str]:
+    def broken(self) -> str | None:
         """Why all input is refused, or None."""
         if self.error:
             return f"policy file is broken, all input refused ({self.error})"
         return f"all input refused: {self.settings_error}" if self.settings_error else None
 
-    def _chosen(self, app_id: str, desktop: str = "") -> Optional[str]:
+    def _chosen(self, app_id: str, desktop: str = "") -> str | None:
         return self.apps.get(app_id.lower()) or self.apps.get(desktop.lower())
 
-    def blocked(self, app_id: str, desktop: str = "") -> Optional[str]:
+    def blocked(self, app_id: str, desktop: str = "") -> str | None:
         """Why input into this app is refused, or None. `desktop` is the name of its .desktop file, if known."""
         if why := self.broken():
             return why
         app = app_id.lower()
         if chosen := self._chosen(app_id, desktop):
-            return f"the user set '{app_id or desktop}' to never touch; only they can change that, in the fast-cu settings" if chosen == settings.NEVER else None
+            return (
+                f"the user set '{app_id or desktop}' to never touch; only they can change that, in the fast-cu settings"
+                if chosen == settings.NEVER
+                else None
+            )
         if hit := next((b for b in self.block_apps if b.lower() in app), None):
             return f"'{app_id}' is blocked by policy (block_apps: {hit})"
         if self.allow_apps and not any(a.lower() in app for a in self.allow_apps if app):
@@ -141,7 +173,7 @@ class Policy:
             return settings.FREE
         return settings.ASK if bare.confirm_app(app_id) else ""
 
-    def key_risk(self, combo: str, app_id: str, held: Iterable[str] = (), desktop: str = "") -> Optional[str]:
+    def key_risk(self, combo: str, app_id: str, held: Iterable[str] = (), desktop: str = "") -> str | None:
         """Judge the keys that are really pressed: "control", "leftctrl" and a ctrl held by key_down are all ctrl."""
         keys = key_names(combo) | set(held)
         if is_enter(combo) and (keys & _CTRL or self.confirm_app(app_id, desktop)):
@@ -150,15 +182,15 @@ class Policy:
             return f"press shift+{split_combo(combo)[-1]} (permanent delete)"
         return None
 
-    def _search(self, words: str, text: str) -> Optional[re.Match]:
+    def _search(self, words: str, text: str) -> re.Match | None:
         words = "|".join([words, *(re.escape(w) for w in self.confirm_words)])
         return re.search(rf"\b({words})\b", text, re.IGNORECASE)
 
-    def text_risk(self, text: str) -> Optional[str]:
+    def text_risk(self, text: str) -> str | None:
         m = self._search(_RISKY_TEXT, text)
         return f"click on '{m.group(0)}'" if m else None
 
-    def page_risk(self, phrases: list[str], caption: str = "") -> Optional[str]:
+    def page_risk(self, phrases: list[str], caption: str = "") -> str | None:
         """Why Enter on this web page needs a yes. Enter fires a form's default button, so look for risky ones."""
         if m := re.search(rf"\b({_WEB_CHAT})\b", caption, re.IGNORECASE):
             return f"press Enter in a chat ({m.group(0)})"
@@ -187,11 +219,26 @@ def ask_user(message: str, timeout_s: int) -> bool:
     if not zenity:
         return False
     try:
-        return subprocess.run(
-            [zenity, "--question", "--default-cancel", "--no-markup", "--title=fast-cu", "--width=420",
-             "--ok-label=Allow", "--cancel-label=Deny", f"--timeout={int(timeout_s)}", f"--text={message}"],
-            capture_output=True, timeout=timeout_s + 5, check=False,
-        ).returncode == 0
+        return (
+            subprocess.run(
+                [
+                    zenity,
+                    "--question",
+                    "--default-cancel",
+                    "--no-markup",
+                    "--title=fast-cu",
+                    "--width=420",
+                    "--ok-label=Allow",
+                    "--cancel-label=Deny",
+                    f"--timeout={int(timeout_s)}",
+                    f"--text={message}",
+                ],
+                capture_output=True,
+                timeout=timeout_s + 5,
+                check=False,
+            ).returncode
+            == 0
+        )
     except Exception:
         return False
 

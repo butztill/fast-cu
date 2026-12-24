@@ -21,7 +21,6 @@ import signal
 import subprocess
 import sys
 import threading
-from typing import Optional
 
 from . import kwin_bridge
 from .model_server import ModelServer
@@ -30,7 +29,7 @@ from .runtime import FastCuRuntime
 from .safety_watchdog import run_watchdog
 
 
-def _spawn_overlay() -> Optional[subprocess.Popen]:
+def _spawn_overlay() -> subprocess.Popen | None:
     """Start the clickable status overlay pill alongside the MCP server."""
     if os.environ.get("FAST_CU_NO_OVERLAY") == "1":
         return None
@@ -48,7 +47,7 @@ def _spawn_overlay() -> Optional[subprocess.Popen]:
         return None
 
 
-def _maybe_spawn_watchdog() -> Optional[subprocess.Popen]:
+def _maybe_spawn_watchdog() -> subprocess.Popen | None:
     """Start standalone GIL-free evdev safety watchdog process."""
     if os.environ.get("FAST_CU_NO_TAKEOVER") == "1":
         return None
@@ -80,12 +79,16 @@ def main() -> None:
     watchdog_proc = _maybe_spawn_watchdog()
     if os.environ.get("FAST_CU_NO_TAKEOVER") != "1" and watchdog_proc is None:
         threading.Thread(
-            target=run_watchdog, args=(os.getpid(),), kwargs={"on_takeover": lambda: runtime.stop_for_user("the user took over")},
-            name="fast-cu-takeover", daemon=True,
+            target=run_watchdog,
+            args=(os.getpid(),),
+            kwargs={"on_takeover": lambda: runtime.stop_for_user("the user took over")},
+            name="fast-cu-takeover",
+            daemon=True,
         ).start()
     overlay_proc = _spawn_overlay()
     model = ModelServer()
     model.start()
+
     def _warm() -> None:  # each first use would otherwise pay ~2 s (watcher, two uinput devices)
         kwin_bridge.window_table_kwin()  # starts the focus watcher too
         runtime.uinput._ensure_open()
@@ -123,7 +126,8 @@ def main() -> None:
         pass
     try:
         # own file object: a reader thread blocked inside sys.stdin can abort the interpreter at exit
-        serve(runtime, open(sys.stdin.fileno(), "r", encoding="utf-8", errors="replace", closefd=False), sys.stdout)
+        with open(sys.stdin.fileno(), encoding="utf-8", errors="replace", closefd=False) as stdin:
+            serve(runtime, stdin, sys.stdout)
     except KeyboardInterrupt:
         pass
     finally:

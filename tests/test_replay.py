@@ -15,11 +15,10 @@ from evdev import ecodes
 from PIL import Image, ImageDraw, ImageFont
 
 from fast_cu import grounding, look
-from fast_cu.recorder import CHANGED, _is_shown, _portable, _short_runs, _typed_places, _without_secrets, Entry, changed_pixels
+from fast_cu.recorder import CHANGED, Entry, _is_shown, _portable, _short_runs, _typed_places, _without_secrets, changed_pixels
 from fast_cu.runtime import FastCuRuntime
 from fast_cu.settings import NEVER
 from fast_cu.skills import SkillStore
-from test_core import setUpModule, tearDownModule  # noqa: F401  (keeps the tests away from the real desktop)
 
 _FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 _W, _H = 1200, 800
@@ -46,7 +45,15 @@ class _Form:
 
     @property
     def window(self) -> dict:
-        return {"app_id": self.app if self.active else "chat", "caption": "Form", "x": self.x, "y": self.y, "w": 700, "h": 500, "active": True}
+        return {
+            "app_id": self.app if self.active else "chat",
+            "caption": "Form",
+            "x": self.x,
+            "y": self.y,
+            "w": 700,
+            "h": 500,
+            "active": True,
+        }
 
     def _place(self, n: int) -> tuple[int, int]:
         return self.x + 300, self.y + self.top + self.pitch * n
@@ -62,7 +69,12 @@ class _Form:
             for n, (name, value) in enumerate(self.values.items()):
                 x, y = self._place(n)
                 d.text((self.x + 60, y - 10), name, fill=(20, 20, 20), font=font)
-                d.rectangle((x - 100, y - 16, x + 300, y + 16), fill=(255, 255, 255), outline=(30, 110, 220) if self.focus == name else (150, 150, 150), width=2)
+                d.rectangle(
+                    (x - 100, y - 16, x + 300, y + 16),
+                    fill=(255, 255, 255),
+                    outline=(30, 110, 220) if self.focus == name else (150, 150, 150),
+                    width=2,
+                )
                 shown = "•" * len(value) if name == "Password" else value
                 d.text((x - 92, y - 11), shown, fill=(20, 20, 20), font=font)
                 if self.focus == name:
@@ -341,7 +353,9 @@ class TestTheRightField(_ReplayTest):
             self.app.page = done
             if done != "form":
                 image = Image.fromarray(self.rt.capture.get_latest().image)
-                ImageDraw.Draw(image).text((self.app.x + 350, self.app.y + 460), "Stored: Ulm", fill=(20, 20, 20), font=ImageFont.truetype(_FONT, 18))
+                ImageDraw.Draw(image).text(
+                    (self.app.x + 350, self.app.y + 460), "Stored: Ulm", fill=(20, 20, 20), font=ImageFont.truetype(_FONT, 18)
+                )
                 self.rt.capture.inject_frame(np.asarray(image).copy())
 
         self.app.draw = small
@@ -357,9 +371,9 @@ class TestTheRightField(_ReplayTest):
             (x, y), (px, py) = self.app._button(0), self.app.pointer
             image = self.rt.capture.get_latest().image.copy()
             if abs(px - x) <= 70 and abs(py - y) <= 18:
-                image[y - 18:y + 18, x - 70:x + 70] = np.clip(image[y - 18:y + 18, x - 70:x + 70].astype(int) - 25, 0, 255)
+                image[y - 18 : y + 18, x - 70 : x + 70] = np.clip(image[y - 18 : y + 18, x - 70 : x + 70].astype(int) - 25, 0, 255)
                 if self.app.log[-1:] == ["dead"] and time.monotonic() - pressed[-1] < 0.1:
-                    image[y - 18:y + 18, x - 70:x + 70] //= 2
+                    image[y - 18 : y + 18, x - 70 : x + 70] //= 2
                     threading.Timer(0.12, lit).start()
             self.rt.capture.inject_frame(image)
 
@@ -404,6 +418,7 @@ class TestTheRightField(_ReplayTest):
 
 class _List(_Form):
     """Rows with a checkbox, a text and the same button in each."""
+
     rows = ["Invoice 17", "Invoice 18", "Invoice 21"]
     blur = False
 
@@ -507,7 +522,10 @@ class TestLimitsStillApply(_ReplayTest):
         self.rt.policy.confirm = True
         x, y = self.app.spot("Delete").values()
         asked = []
-        with patch("fast_cu.deps.ask_user", side_effect=lambda text, _t: bool(asked.append(text))), patch.object(self.rt, "pointer_at", lambda: self.app.pointer):
+        with (
+            patch("fast_cu.deps.ask_user", side_effect=lambda text, _t: bool(asked.append(text))),
+            patch.object(self.rt, "pointer_at", lambda: self.app.pointer),
+        ):
             for n, dx in enumerate((0, -14, 9), 1):
                 self.app.pointer, self.rt._under_pointer = (x + dx, y), None  # as if the user had put it there
                 self.app.draw()
@@ -620,18 +638,23 @@ class TestWhatIsRemembered(_ReplayTest):
 
 class TestSecrets(unittest.TestCase):
     def compile(self, *steps, shown=()):
-        with patch("fast_cu.recorder.read", side_effect=lambda pic: pic), patch("fast_cu.recorder.cv2.imdecode", side_effect=lambda pic, _f: pic):
+        with (
+            patch("fast_cu.recorder.read", side_effect=lambda pic: pic),
+            patch("fast_cu.recorder.cv2.imdecode", side_effect=lambda pic, _f: pic),
+        ):
             return _without_secrets(list(steps), [Entry(s, pics=list(shown)) for s in steps], {})
 
     def test_only_text_that_was_shown_is_kept(self):
         steps, params, _ = self.compile({"op": "type", "text": "martha\tgeheim99"}, shown=["Name martha", "•••••"])
         self.assertEqual(steps[0]["text"], "martha\t{text_1}")
         self.assertEqual(list(params), ["text_1"])
-        for hidden in ({"op": "dbus", "action": "clipboard_set", "value": "geheim99"},
-                       {"op": "set_fields", "fields": {"Pass": "geheim99"}},
-                       {"op": "set_fields", "values": ["geheim99"]},
-                       {"op": "if_text", "text": "Pass", "then": [{"op": "type", "text": "geheim99"}]},
-                       {"op": "wait_any", "cases": [{"text": "Pass", "then": [{"op": "type", "text": "geheim99"}]}]}):
+        for hidden in (
+            {"op": "dbus", "action": "clipboard_set", "value": "geheim99"},
+            {"op": "set_fields", "fields": {"Pass": "geheim99"}},
+            {"op": "set_fields", "values": ["geheim99"]},
+            {"op": "if_text", "text": "Pass", "then": [{"op": "type", "text": "geheim99"}]},
+            {"op": "wait_any", "cases": [{"text": "Pass", "then": [{"op": "type", "text": "geheim99"}]}]},
+        ):
             self.assertNotIn("geheim99", repr(self.compile(hidden)), hidden)
 
     def test_a_pin_typed_key_by_key(self):

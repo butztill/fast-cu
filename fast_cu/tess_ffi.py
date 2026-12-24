@@ -10,7 +10,7 @@ import atexit
 import contextlib
 import ctypes
 import threading
-from typing import Iterator, Optional
+from collections.abc import Iterator
 
 import numpy as np
 
@@ -50,7 +50,7 @@ class _TessEngine:
         self._lib = None
         self._api = None
         self._ready = False
-        self._init_error: Optional[str] = None
+        self._init_error: str | None = None
         self._load()
 
     def _load(self) -> None:
@@ -153,15 +153,18 @@ class _TessEngine:
                         raw = ctypes.cast(txt_ptr, ctypes.c_char_p).value
                         lib.TessDeleteText(txt_ptr)
                         text = raw.decode("utf-8", errors="replace").strip() if raw else ""
-                        if text and conf >= min_conf:
-                            if lib.TessPageIteratorBoundingBox(
+                        if (
+                            text
+                            and conf >= min_conf
+                            and lib.TessPageIteratorBoundingBox(
                                 it, _RIL_WORD, ctypes.byref(x0), ctypes.byref(y0), ctypes.byref(x1), ctypes.byref(y1)
-                            ):
-                                bx = int(round(x0.value * inv))
-                                by = int(round(y0.value * inv))
-                                bw = max(1, int(round((x1.value - x0.value) * inv)))
-                                bh = max(1, int(round((y1.value - y0.value) * inv)))
-                                results.append((text, bx, by, bw, bh, conf))
+                            )
+                        ):
+                            bx = int(round(x0.value * inv))
+                            by = int(round(y0.value * inv))
+                            bw = max(1, int(round((x1.value - x0.value) * inv)))
+                            bh = max(1, int(round((y1.value - y0.value) * inv)))
+                            results.append((text, bx, by, bw, bh, conf))
                     if not lib.TessPageIteratorNext(it, _RIL_WORD):
                         break
             finally:
@@ -188,7 +191,7 @@ def _cleanup_engines() -> None:
 atexit.register(_cleanup_engines)
 
 
-def get_tess_engine(lang: str = "deu") -> Optional[_TessEngine]:
+def get_tess_engine(lang: str = "deu") -> _TessEngine | None:
     """Return a cached in-process libtesseract engine for `lang`, or None if unavailable."""
     with _ENGINE_LOCK:
         eng = _ENGINES.get(lang)

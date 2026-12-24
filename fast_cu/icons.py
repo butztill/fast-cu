@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Optional
 
 import cv2
 import numpy as np
@@ -29,7 +28,7 @@ def _safe(name: str) -> str:
 class IconStore:
     """File-backed store for app icon templates with fast multi-scale gradient matching."""
 
-    def __init__(self, directory: Optional[Path] = None) -> None:
+    def __init__(self, directory: Path | None = None) -> None:
         self._dir = directory or ICONS_DIR
         self._cache: dict[tuple[str, float], np.ndarray] = {}
 
@@ -50,7 +49,7 @@ class IconStore:
         Image.fromarray(patch).save(path, format="PNG")
         return {"ok": True, "app": _safe(app), "name": _safe(name), "size": [patch.shape[1], patch.shape[0]], "path": str(path)}
 
-    def list_icons(self, app: Optional[str] = None) -> list[dict]:
+    def list_icons(self, app: str | None = None) -> list[dict]:
         if not self._dir.exists():
             return []
         out: list[dict] = []
@@ -66,7 +65,7 @@ class IconStore:
         image: np.ndarray,
         app: str,
         name: str,
-        roi: Optional[list[int]] = None,
+        roi: list[int] | None = None,
         min_score: float = 0.72,
         scales: tuple[float, ...] = (0.75, 1.0, 1.25, 1.5),
         use_color: bool = False,
@@ -93,7 +92,7 @@ class IconStore:
         work_src = work if use_color else cv2.cvtColor(work, cv2.COLOR_RGB2GRAY)
 
         best_score = -1.0
-        best_box: Optional[tuple[int, int, int, int]] = None
+        best_box: tuple[int, int, int, int] | None = None
         for sc in scales:
             tw = max(6, int(round(tmpl_src.shape[1] * sc)))
             th = max(6, int(round(tmpl_src.shape[0] * sc)))

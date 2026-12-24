@@ -30,7 +30,10 @@ IDLE_CLOSE_S = 120.0  # everything is saved already, and a forgotten window woul
 _LABELS = {settings.NEVER: "Nie anfassen", settings.ASK: "Immer nachfragen", settings.FREE: "Frei"}
 _STANDARD_MEANS = {settings.NEVER: "nie anfassen", settings.ASK: "nachfragen", settings.FREE: "frei", "": "bei Riskantem fragen"}
 _HELP = (
-    ("Standard", "Fragt vor Klicks auf Löschen, Senden, Bezahlen und Ähnliches, vor Strg+Enter und Umschalt+Entf. In Terminals, Mail und Chat vor jedem Enter, im Browser vor Enter auf heiklen Seiten."),
+    (
+        "Standard",
+        "Fragt vor Klicks auf Löschen, Senden, Bezahlen und Ähnliches, vor Strg+Enter und Umschalt+Entf. In Terminals, Mail und Chat vor jedem Enter, im Browser vor Enter auf heiklen Seiten.",
+    ),
     ("Immer nachfragen", "Wie Standard, und zusätzlich vor jedem Enter."),
     ("Frei", "Keine Rückfrage mehr in dieser App, auch nicht vor Löschen, Senden oder Bezahlen."),
     ("Nie anfassen", "Kein Klick und kein Tastendruck. Auf Bildschirmfotos kann der Agent das Fenster weiterhin sehen."),
@@ -108,7 +111,12 @@ class SettingsWindow(Gtk.ApplicationWindow):
         read = Gtk.Box(spacing=10)
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         text.pack_start(_label("Knöpfe und Schalter der Programme lesen"), False, False, 0)
-        text.pack_start(_label("Der Agent trifft besser. Schaltet dafür die Barrierefreiheit für alle Programme ein.", "detail", wrap=True), False, False, 0)
+        text.pack_start(
+            _label("Der Agent trifft besser. Schaltet dafür die Barrierefreiheit für alle Programme ein.", "detail", wrap=True),
+            False,
+            False,
+            0,
+        )
         read.pack_start(text, True, True, 0)
         self._controls = Gtk.Switch(valign=Gtk.Align.CENTER, active=self._settings.controls)
         self._controls.connect("notify::active", self._on_controls)
@@ -178,7 +186,11 @@ class SettingsWindow(Gtk.ApplicationWindow):
         row = Gtk.ListBoxRow(activatable=False)
         row.app, row.name = app, name
         box = Gtk.Box(spacing=10, margin=8)
-        image = Gtk.Image.new_from_gicon(icon, Gtk.IconSize.LARGE_TOOLBAR) if icon else Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.LARGE_TOOLBAR)
+        image = (
+            Gtk.Image.new_from_gicon(icon, Gtk.IconSize.LARGE_TOOLBAR)
+            if icon
+            else Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.LARGE_TOOLBAR)
+        )
         image.set_pixel_size(24)  # some themes only have larger ones
         box.pack_start(image, False, False, 0)
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
@@ -213,7 +225,9 @@ class SettingsWindow(Gtk.ApplicationWindow):
 
     def _ask_open_windows(self) -> None:
         try:
-            out = subprocess.run([sys.executable, "-m", "fast_cu.kwin_bridge"], capture_output=True, text=True, timeout=10, check=True).stdout
+            out = subprocess.run(
+                [sys.executable, "-m", "fast_cu.kwin_bridge"], capture_output=True, text=True, timeout=10, check=True
+            ).stdout
             windows = json.loads(out)
         except (OSError, ValueError, subprocess.SubprocessError):
             return

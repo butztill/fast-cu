@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import functools
 import inspect
-
 import json
 import math
 import os
@@ -12,7 +11,6 @@ import shutil
 import subprocess
 import threading
 import time
-from typing import Optional
 
 from . import keymap
 from .timing import PROFILES, Timing
@@ -152,9 +150,11 @@ def _interpolate_polyline(
 
 def _locked(fn):
     """Serialize device opening: the server warms devices in a thread while a first batch may open them too."""
+
     def wrapper(self, *a, **k):
         with self._open_lock:
             return fn(self, *a, **k)
+
     return wrapper
 
 
@@ -179,6 +179,7 @@ def _gated(kind: str):
     x/y is where a pointer action starts (None: at the pointer), dx/dy how far it drags, all in capture pixels.
     An input made of others asks again for each (`nested`), because windows can move before the button goes down.
     """
+
     def deco(fn):
         sig = inspect.signature(fn)
 
@@ -196,13 +197,17 @@ def _gated(kind: str):
                     x, y = points[0]
                     dx, dy = points[-1][0] - x, points[-1][1] - y
             outer, me = self._gated_in, threading.get_ident()
-            self.gate(kind, x=x, y=y, dx=dx, dy=dy, combo=str(v.get("combo", "")), button=str(v.get("button", "left")).lower(), nested=outer == me)
+            self.gate(
+                kind, x=x, y=y, dx=dx, dy=dy, combo=str(v.get("combo", "")), button=str(v.get("button", "left")).lower(), nested=outer == me
+            )
             self._gated_in = me
             try:
                 return fn(self, *a, **k)
             finally:
                 self._gated_in = outer
+
         return wrapper
+
     return deco
 
 
@@ -223,12 +228,12 @@ class UInputController:
         self._capture_h = self._screen_h
         self._layout_detected = False
         self.layout_ambiguous = False
-        self._layout_miss: Optional[tuple[int, int, float]] = None  # capture size no monitor matched, and when
+        self._layout_miss: tuple[int, int, float] | None = None  # capture size no monitor matched, and when
         self._ui = None
         self._rel_ui = None
         self._pen_ui = None
         self._ecodes = None
-        self._error: Optional[str] = None
+        self._error: str | None = None
         self._held_ui_keys: set[int] = set()
         self._held_rel_btns: set[int] = set()
         self.last_click_ts: float = 0.0  # monotonic time of last mouse-button release
@@ -237,8 +242,8 @@ class UInputController:
         self._wait_cursor_pos = None
         self._get_cursor_seq = None
         self._eis = None
-        self._gated_in: Optional[int] = None  # thread inside a gated method
-        self._last_move: Optional[tuple[int, int, float]] = None  # logical target and time of the last pointer move
+        self._gated_in: int | None = None  # thread inside a gated method
+        self._last_move: tuple[int, int, float] | None = None  # logical target and time of the last pointer move
 
     def set_cursor_provider(self, get_fn, wait_fn=None) -> None:
         """Register a live desktop cursorPos reader so dual-monitor moves use closed-loop EV_REL."""
@@ -260,10 +265,10 @@ class UInputController:
         desktop_h: int,
         offset_x: int = 0,
         offset_y: int = 0,
-        logical_w: Optional[int] = None,
-        logical_h: Optional[int] = None,
-        capture_w: Optional[int] = None,
-        capture_h: Optional[int] = None,
+        logical_w: int | None = None,
+        logical_h: int | None = None,
+        capture_w: int | None = None,
+        capture_h: int | None = None,
     ) -> None:
         """Map captured monitor pixels into the combined multi-monitor desktop space."""
         self._screen_w = max(1, int(desktop_w))
@@ -276,7 +281,7 @@ class UInputController:
         self._capture_h = max(1, int(capture_h if capture_h is not None else self._logical_h))
         self._layout_detected = True
 
-    def detect_kde_layout(self, capture_w: int, capture_h: int, position: Optional[tuple[int, int]] = None) -> bool:
+    def detect_kde_layout(self, capture_w: int, capture_h: int, position: tuple[int, int] | None = None) -> bool:
         """Detect total virtual desktop bounds and matching output offset via kscreen-doctor.
 
         `position` is the logical top left of the captured screen; it tells monitors of the same size apart."""
@@ -324,11 +329,20 @@ class UInputController:
         matched = next((m for m in matches if m[:2] == position), matches[0] if matches else None)
         self.layout_ambiguous = len(matches) > 1 and matched[:2] != position
 
-        if matched is None and len(outputs) > 1 and max_x > 0 and max_y > 0:
-            if abs(capture_w - max_x) <= 2 and abs(capture_h - max_y) <= 2:
-                matched = (0, 0, max_x, max_y, capture_w, capture_h)
-            elif capture_h > 0 and max_y > 0 and abs((capture_w / capture_h) - (max_x / max_y)) <= 0.02:
-                matched = (0, 0, max_x, max_y, capture_w, capture_h)
+        if (
+            matched is None
+            and len(outputs) > 1
+            and max_x > 0
+            and max_y > 0
+            and (
+                abs(capture_w - max_x) <= 2
+                and abs(capture_h - max_y) <= 2
+                or capture_h > 0
+                and max_y > 0
+                and abs((capture_w / capture_h) - (max_x / max_y)) <= 0.02
+            )
+        ):
+            matched = (0, 0, max_x, max_y, capture_w, capture_h)
 
         if matched is None or max_x <= 0 or max_y <= 0:
             self._layout_miss = (capture_w, capture_h, time.monotonic())
@@ -353,8 +367,13 @@ class UInputController:
     def status(self) -> dict:
         return {
             "uinput_writable": self.available,
-            **({"warning": "several monitors have this size and the desktop does not say which one is captured: clicks may land on the other one"}
-               if self.layout_ambiguous else {}),
+            **(
+                {
+                    "warning": "several monitors have this size and the desktop does not say which one is captured: clicks may land on the other one"
+                }
+                if self.layout_ambiguous
+                else {}
+            ),
             "open": self._ui is not None,
             "relmouse_open": self._rel_ui is not None,
             "pen_open": self._pen_ui is not None,
@@ -511,7 +530,7 @@ class UInputController:
         corner_dwell_ms: float = 0.0,
         end_dwell_ms: float = 15.0,
         post_release_ms: float = 40.0,
-        cancel_check: Optional[object] = None,
+        cancel_check: object | None = None,
     ) -> dict:
         """Draw a smooth stroke via virtual stylus without moving the user's mouse pointer."""
         if not points or len(points) < 2:
@@ -590,7 +609,7 @@ class UInputController:
             int(round((ly - self._offset_y) * self._capture_h / max(1, self._logical_h))),
         )
 
-    def cursor(self) -> Optional[tuple[int, int]]:
+    def cursor(self) -> tuple[int, int] | None:
         """Logical pointer position. KWin reports a move a few ms late, so right after one wait for the report."""
         pos = self._get_cursor_pos() if callable(self._get_cursor_pos) else None
         if pos is not None and self._last_move is not None:
@@ -690,13 +709,12 @@ class UInputController:
         return {"ok": True, "x": x, "y": y, "method": "uinput_move"}
 
     @_gated("scroll")
-    def scroll(self, dy: int = 0, dx: int = 0, x: Optional[int] = None, y: Optional[int] = None) -> dict:
+    def scroll(self, dy: int = 0, dx: int = 0, x: int | None = None, y: int | None = None) -> dict:
         """Send wheel scroll events (prefers Wayland EIS when active, else dedicated relmouse uinput)."""
         if x is not None and y is not None:
             self.move_to(x, y)
-        if self._eis is not None and self._eis.ready():
-            if self._eis.scroll(dx=int(dx), dy=int(dy)):
-                return {"ok": True, "dx": int(dx), "dy": int(dy), "method": "eis_scroll"}
+        if self._eis is not None and self._eis.ready() and self._eis.scroll(dx=int(dx), dy=int(dy)):
+            return {"ok": True, "dx": int(dx), "dy": int(dy), "method": "eis_scroll"}
         if not self._ensure_rel_open():
             return {"ok": False, "error": self._error}
         e = self._ecodes
@@ -713,7 +731,7 @@ class UInputController:
         dy: int,
         steps: int = 12,
         step_delay_ms: float = 4.0,
-        cancel_check: Optional[object] = None,
+        cancel_check: object | None = None,
     ) -> tuple[int, int, bool]:
         """Emit smooth cumulative-rounded REL_X/REL_Y deltas on _rel_ui."""
         e = self._ecodes
@@ -748,7 +766,7 @@ class UInputController:
         dy: int,
         steps: int = 12,
         step_delay_ms: float = 4.0,
-        cancel_check: Optional[object] = None,
+        cancel_check: object | None = None,
     ) -> dict:
         """Emit bare REL_X/REL_Y deltas on _rel_ui (3D camera look, pointer-locked games)."""
         if not self._ensure_rel_open():
@@ -766,7 +784,7 @@ class UInputController:
         button: str = "right",
         count: int = 1,
         hold_ms: int = 0,
-        cancel_check: Optional[object] = None,
+        cancel_check: object | None = None,
     ) -> dict:
         """Click or hold a mouse button directly on _rel_ui with zero EV_ABS warping."""
         if not self._ensure_rel_open():
@@ -822,10 +840,10 @@ class UInputController:
         dy: int,
         button: str = "left",
         steps: int = 12,
-        start_x: Optional[int] = None,
-        start_y: Optional[int] = None,
+        start_x: int | None = None,
+        start_y: int | None = None,
         step_delay_ms: float = 4.0,
-        cancel_check: Optional[object] = None,
+        cancel_check: object | None = None,
     ) -> dict:
         """Press button and drag by (dx, dy) capture pixels with relative motion (works with Wayland pointer locks)."""
         if start_x is not None and start_y is not None:
@@ -835,7 +853,11 @@ class UInputController:
             time.sleep(0.015)
             if self._layout_detected and callable(self._get_cursor_pos):
                 want, deadline = self._to_logical(start_x, start_y), time.monotonic() + 0.1
-                while (pos := self._get_cursor_pos()) and max(abs(pos[0] - want[0]), abs(pos[1] - want[1])) > 3 and time.monotonic() < deadline:
+                while (
+                    (pos := self._get_cursor_pos())
+                    and max(abs(pos[0] - want[0]), abs(pos[1] - want[1])) > 3
+                    and time.monotonic() < deadline
+                ):
                     time.sleep(0.005)  # the drag is measured from here, so the reported position must have caught up
         if not self._ensure_rel_open():
             return {"ok": False, "error": self._error}
@@ -862,12 +884,13 @@ class UInputController:
             return {"ok": False, "paused": True, **out, "method": "uinput_relmouse"}
         return {"ok": True, **out, "steps": n, "button": button, "method": "uinput_relmouse"}
 
-    def _drag_following_cursor(self, dx: int, dy: int, n: int, step_delay_ms: float, cancel_check: Optional[object]) -> dict:
+    def _drag_following_cursor(self, dx: int, dy: int, n: int, step_delay_ms: float, cancel_check: object | None) -> dict:
         """Move the held pointer by (dx, dy) and correct against the real cursor.
 
         The desktop applies pointer acceleration to relative motion, so raw deltas can land far off (200 px became 369).
         If the cursor does not follow (an app locked the pointer, or no feedback), the raw deltas are what the app wants.
         """
+
         def raw(rest_x: int, rest_y: int, steps: int) -> dict:
             sx, sy, cancelled = self._emit_rel_deltas(rest_x, rest_y, steps=steps, step_delay_ms=step_delay_ms, cancel_check=cancel_check)
             out = {"dx": dx - rest_x + sx, "dy": dy - rest_y + sy}
@@ -922,7 +945,11 @@ class UInputController:
                 if still >= 4:
                     if i < n:  # locked in the middle of the drag, as Blender does once a drag has begun
                         rest = raw(int(round(dx * (1 - part))), int(round(dy * (1 - part))), n - i)
-                        return {**rest, "moved": travelled(), "warning": "the cursor stopped partway (screen edge, or the app locked the pointer); check the result"}
+                        return {
+                            **rest,
+                            "moved": travelled(),
+                            "warning": "the cursor stopped partway (screen edge, or the app locked the pointer); check the result",
+                        }
                     break
         got = travelled()
         out: dict = {"dx": dx, "dy": dy, "moved": got}
@@ -937,10 +964,10 @@ class UInputController:
         self,
         text: str,
         submit: bool = False,
-        key_dwell_ms: Optional[float] = None,
-        inter_key_ms: Optional[float] = None,
-        pre_submit_ms: Optional[float] = None,
-        post_submit_ms: Optional[float] = None,
+        key_dwell_ms: float | None = None,
+        inter_key_ms: float | None = None,
+        pre_submit_ms: float | None = None,
+        post_submit_ms: float | None = None,
     ) -> dict:
         """Type numeric expressions via NumLock-independent scancodes (DE & US identical)."""
         if not self._ensure_open():
@@ -998,7 +1025,7 @@ class UInputController:
         y: int,
         button: str = "left",
         count: int = 1,
-        hover_settle_ms: Optional[float] = None,
+        hover_settle_ms: float | None = None,
     ) -> dict:
         if hover_settle_ms is None:
             hover_settle_ms = self.timing.hover_settle * 1000.0
@@ -1017,7 +1044,15 @@ class UInputController:
                 btn_hold_ms = max(2, int(round(self.timing.key_dwell * 1000.0)))
                 btn_res = self.rel_button(button=button, count=count, hold_ms=btn_hold_ms)
                 if btn_res.get("ok"):
-                    return {"ok": True, "x": x, "y": y, "logical": [tx, ty], "button": button, "count": count, "method": "uinput_rel_closed_loop"}
+                    return {
+                        "ok": True,
+                        "x": x,
+                        "y": y,
+                        "logical": [tx, ty],
+                        "button": button,
+                        "count": count,
+                        "method": "uinput_rel_closed_loop",
+                    }
                 return btn_res
         if not self._ensure_open():
             return {"ok": False, "error": self._error}
@@ -1050,7 +1085,7 @@ class UInputController:
         corner_dwell_ms: float = 0.0,
         end_dwell_ms: float = 15.0,
         post_release_ms: float = 40.0,
-        cancel_check: Optional[object] = None,
+        cancel_check: object | None = None,
     ) -> dict:
         """Draw a smooth continuous polyline stroke via persistent /dev/uinput."""
         if not points or len(points) < 2:
@@ -1106,7 +1141,7 @@ class UInputController:
             return {"ok": False, "paused": True, "cancelled": True, "button": button, "method": "uinput"}
         return {"ok": True, "points": len(samples), "button": button, "method": "uinput"}
 
-    def _resolve_combo_codes(self, combo: str) -> tuple[Optional[list[int]], Optional[str]]:
+    def _resolve_combo_codes(self, combo: str) -> tuple[list[int] | None, str | None]:
         e = self._ecodes
         parts = split_combo(combo)
         if not parts:
@@ -1177,7 +1212,7 @@ class UInputController:
         self,
         combo: str,
         duration_ms: int = 0,
-        cancel_check: Optional[object] = None,
+        cancel_check: object | None = None,
     ) -> dict:
         """Press a key chord, optionally holding for duration_ms (slice-polled for safety cancel)."""
         kbd = self._kbd()

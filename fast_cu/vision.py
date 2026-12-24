@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import base64
 import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Callable, Iterable, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -34,7 +34,7 @@ class Mark:
     role: str = ""
 
     @property
-    def center(self) -> Tuple[int, int]:
+    def center(self) -> tuple[int, int]:
         return (self.x + self.w // 2, self.y + self.h // 2)
 
     def to_dict(self) -> dict:
@@ -83,7 +83,7 @@ def same_pixels(a: np.ndarray, b: np.ndarray) -> bool:
     return np.array_equal(a, b)
 
 
-def changed_rect(prev: np.ndarray, curr: np.ndarray, pad: int = 18) -> Optional[Rect]:
+def changed_rect(prev: np.ndarray, curr: np.ndarray, pad: int = 18) -> Rect | None:
     """Bounding box of every changed pixel, however small the change; None only if the frames are identical."""
     h, w = curr.shape[:2]
     if prev.shape != curr.shape:
@@ -104,7 +104,7 @@ def compute_dirty_rect(
     pixel_threshold: int = 15,
     pad: int = 24,
     min_area: int = 64,
-) -> Optional[Rect]:
+) -> Rect | None:
     """Compute minimal bounding box of changed region between two RGB frames.
 
     Returns None if frames are effectively identical.
@@ -169,7 +169,7 @@ def roi_edges(width: int, height: int, roi: list | tuple) -> tuple[int, int, int
     return left, top, max(left + 1, min(width, x + w)), max(top + 1, min(height, y + h))
 
 
-def clamp_roi(shape: tuple[int, ...], roi: Optional[list | tuple]) -> Optional[Rect]:
+def clamp_roi(shape: tuple[int, ...], roi: list | tuple | None) -> Rect | None:
     """Clamp an [x, y, w, h] ROI to frame bounds; return None if missing or invalid/empty."""
     if not roi or len(roi) != 4 or len(shape) < 2:
         return None
@@ -191,13 +191,13 @@ def crop_rect(image: np.ndarray, rect: Rect) -> np.ndarray:
 
 
 def wait_until_settled(
-    get_frame: Callable[[], Optional[np.ndarray]],
-    baseline: Optional[np.ndarray] = None,
+    get_frame: Callable[[], np.ndarray | None],
+    baseline: np.ndarray | None = None,
     stable_ms: int = 100,
     timeout_ms: int = 1200,
     poll_ms: int = 25,
     diff_threshold: float = 0.002,
-    is_busy: Optional[Callable[[], bool]] = None,
+    is_busy: Callable[[], bool] | None = None,
 ) -> dict:
     """Wait until KDE animations / app loading settle without touching desktop settings.
 
@@ -205,7 +205,7 @@ def wait_until_settled(
     """
     start = time.monotonic()
     deadline = start + max(0.05, timeout_ms / 1000.0)
-    stable_since: Optional[float] = None
+    stable_since: float | None = None
     last_frame = get_frame()
     changed_from_baseline = False
     frames_seen = 1 if last_frame is not None else 0
@@ -217,9 +217,8 @@ def wait_until_settled(
             continue
         frames_seen += 1
 
-        if baseline is not None and not changed_from_baseline:
-            if compute_frame_diff_ratio(baseline, curr) > diff_threshold:
-                changed_from_baseline = True
+        if baseline is not None and not changed_from_baseline and compute_frame_diff_ratio(baseline, curr) > diff_threshold:
+            changed_from_baseline = True
 
         busy_now = bool(is_busy()) if is_busy else False
         if last_frame is not None and not busy_now:
@@ -253,7 +252,7 @@ def wait_until_settled(
 
 def render_coord_grid(
     image: np.ndarray,
-    offset: Tuple[int, int] = (0, 0),
+    offset: tuple[int, int] = (0, 0),
     step: int = 100,
 ) -> np.ndarray:
     """Draw a subtle coordinate grid labeled in absolute screen pixels for zero-guess ROI clicks."""
@@ -283,8 +282,8 @@ def render_coord_grid(
 def render_som_overlay(
     image: np.ndarray,
     marks: Iterable[Mark],
-    offset: Tuple[int, int] = (0, 0),
-) -> Tuple[np.ndarray, list[dict]]:
+    offset: tuple[int, int] = (0, 0),
+) -> tuple[np.ndarray, list[dict]]:
     """Render compact numbered Set-of-Mark badges onto an RGB image copy."""
     ox, oy = offset
     h, w = image.shape[:2]

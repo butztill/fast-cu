@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Optional
+from typing import Any
 
 from . import deps, local_vlm
 from .atspi_tree import compute_tree_diff, nodes_to_marks
@@ -32,7 +32,7 @@ class ObserveMixin:
         except Exception:
             return False
 
-    def observe(self, args: dict) -> tuple[dict, Optional[dict]]:
+    def observe(self, args: dict) -> tuple[dict, dict | None]:
         mode = args.get("mode", "dirty")
         tree_mode = args.get("tree", "diff")
         app_filter = args.get("app_filter")
@@ -48,7 +48,7 @@ class ObserveMixin:
         max_width = int(args.get("max_width", 1280))
 
         payload: dict[str, Any] = {"ok": True}
-        image_block: Optional[dict] = None
+        image_block: dict | None = None
 
         # Tree snapshot / diff
         curr_nodes = []
@@ -72,7 +72,7 @@ class ObserveMixin:
             else:
                 if do_wait:
                     settled = deps.wait_until_settled(
-                        get_frame=lambda: (f.image if (f := self.capture.get_latest()) else None),
+                        get_frame=lambda: f.image if (f := self.capture.get_latest()) else None,
                         baseline=self._last_sent_frame,
                         stable_ms=stable_ms,
                         timeout_ms=timeout_ms,

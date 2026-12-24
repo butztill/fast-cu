@@ -12,8 +12,9 @@ import json
 import os
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any
 
 from .batch_helpers import expand_repeat
 from .policy import Denied
@@ -46,7 +47,7 @@ def _substitute(value: Any, params: dict[str, Any]) -> Any:
 class SkillStore:
     """File-backed store and runner for semantic computer-use skills."""
 
-    def __init__(self, directory: Optional[Path] = None) -> None:
+    def __init__(self, directory: Path | None = None) -> None:
         self._dir = directory or SKILLS_DIR
 
     def _path_for(self, name: str) -> Path:
@@ -58,8 +59,8 @@ class SkillStore:
         steps: list[dict],
         description: str = "",
         keep: bool = False,
-        triggers: Optional[list[str]] = None,
-        recorded: Optional[dict] = None,
+        triggers: list[str] | None = None,
+        recorded: dict | None = None,
     ) -> dict:
         if not isinstance(steps, list) or not steps:
             return {"ok": False, "error": "steps must be a non-empty list"}
@@ -92,14 +93,14 @@ class SkillStore:
         if (skill := self.load(name)) is not None:
             self._write(_safe_name(name), {**skill, "last_used": time.time(), "uses": int(skill.get("uses", 0)) + 1})
 
-    def match_trigger(self, text: str, app_id: str = "") -> Optional[dict]:
+    def match_trigger(self, text: str, app_id: str = "") -> dict | None:
         """Return the best matching saved skill for an incoming input/context trigger (0 LLM tokens)."""
         needle = str(text or "").strip().lower()
         app_low = str(app_id or "").strip().lower()
         if not needle or not self._dir.exists():
             return None
         best_score = 0
-        best_skill: Optional[dict] = None
+        best_skill: dict | None = None
         for path in sorted(self._dir.glob("*.json")):
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
@@ -122,7 +123,7 @@ class SkillStore:
                 best_skill = data
         return best_skill
 
-    def load(self, name: str) -> Optional[dict]:
+    def load(self, name: str) -> dict | None:
         path = self._path_for(name)
         if not path.exists():
             return None
@@ -135,7 +136,7 @@ class SkillStore:
         path.unlink()
         return {"ok": True, "deleted": path.stem}
 
-    def expire(self, ttl_days: Optional[float] = None) -> list[str]:
+    def expire(self, ttl_days: float | None = None) -> list[str]:
         """Delete skills unused for ttl_days (pinned ones and files without a timestamp are kept)."""
         ttl = SKILL_TTL_DAYS if ttl_days is None else ttl_days
         removed: list[str] = []
@@ -177,7 +178,7 @@ class SkillStore:
     def run(
         self,
         name: str,
-        params: Optional[dict[str, Any]],
+        params: dict[str, Any] | None,
         execute_step: Callable[[dict], dict],
     ) -> dict:
         """Execute a saved skill step-by-step with immediate structured fallback on failure."""

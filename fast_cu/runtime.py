@@ -9,7 +9,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 
@@ -66,8 +66,10 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         self.policy = Policy.load()
         self.uinput.gate = self._gate
         self._approved = False
-        self._under_pointer: Optional[tuple[int, int, np.ndarray, tuple[int, int]]] = None  # where the pointer went, and how it looked there before
-        self._search_field: Optional[tuple[str, float]] = None  # browser app_id, when its address/search field got focus
+        self._under_pointer: tuple[int, int, np.ndarray, tuple[int, int]] | None = (
+            None  # where the pointer went, and how it looked there before
+        )
+        self._search_field: tuple[str, float] | None = None  # browser app_id, when its address/search field got focus
         self.call_lock = threading.Lock()  # one source of input at a time: a tool call or a watcher
         self.watchers = Watchers(self, lambda: deps.active_window_kwin())
         self.skills = SkillStore()
@@ -78,14 +80,14 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         self.safety.agent_pid = os.getpid()
         self.epoch = EpochController(self.safety.is_paused)
         self.prefetch = PrefetchManager(self.epoch)
-        self._active_epoch: Optional[int] = None
+        self._active_epoch: int | None = None
         self.correlator = CausalCorrelator()
         self._busy = False
         self._call_running = False  # a tool call that a note may stop
         self.delivered_notes: list[dict] = []
-        self.last_note: Optional[dict] = None  # as sent to the agent
+        self.last_note: dict | None = None  # as sent to the agent
         self.note_read_after = 0.0  # no input before this moment, see rpc._not_now
-        self._last_sent_frame: Optional[np.ndarray] = None
+        self._last_sent_frame: np.ndarray | None = None
         self._last_obs_meta: dict[str, Any] = {"offset": (0, 0), "scale": 1.0}
         self._anchors: dict[str, tuple[int, int]] = {}
         self._in_batch_clip: bool = False
@@ -123,7 +125,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
             time.sleep(0.05)
         return ""
 
-    def _resolve_point(self, args: dict) -> Optional[tuple[int, int]]:
+    def _resolve_point(self, args: dict) -> tuple[int, int] | None:
         """Resolve anchor+dx/dy, absolute x/y, or zero-math crop-relative rx/ry."""
         anchor_name = args.get("anchor")
         if anchor_name and anchor_name in self._anchors:
@@ -181,9 +183,14 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
             wins = sorted((w for w in table[0] if w["shown"]), key=lambda w: w["stack"], reverse=True)
         else:  # the stacking order is unknown: take every window there
             wins = [w for w in deps.list_windows_kwin() if not w.get("minimized")]
-        hits = [w for w in wins if w["x"] <= spot[0] < w["x"] + w["w"] and w["y"] <= spot[1] < w["y"] + w["h"]
-                # the ghost cursor lets clicks through
-                and not ((w["w"], w["h"]) == (GHOST_CURSOR_PX, GHOST_CURSOR_PX) and deps.is_fast_cu_window(w))]
+        hits = [
+            w
+            for w in wins
+            if w["x"] <= spot[0] < w["x"] + w["w"]
+            and w["y"] <= spot[1] < w["y"] + w["h"]
+            # the ghost cursor lets clicks through
+            and not ((w["w"], w["h"]) == (GHOST_CURSOR_PX, GHOST_CURSOR_PX) and deps.is_fast_cu_window(w))
+        ]
         return hits[:1] if table is not None else hits
 
     def _refuse_raising(self, query: str) -> None:
@@ -203,7 +210,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         text = str(grounding.ocr_read_text(cached.image, roi=[x - _READ_W // 2, y - _READ_H // 2, _READ_W, _READ_H]).get("text", ""))
         return text if text.strip() else grounding.read_label(*look.cut(cached.image, x, y))[2]
 
-    def _remember_place(self, kind: str, x: Optional[int], y: Optional[int], dx: int, dy: int) -> None:
+    def _remember_place(self, kind: str, x: int | None, y: int | None, dx: int, dy: int) -> None:
         """Keep how a place looks before the pointer covers what is written there."""
         cached, tip = self.capture.get_latest(), self.pointer_at()
         if kind == "move" and x is None and tip is not None:
@@ -228,7 +235,9 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         px, py, picture, at = self._under_pointer
         if abs(px - x) > _READ_W // 4 or abs(py - y) > _READ_H // 2:
             return False
-        return look.is_there(cached.image, picture, at, px, py, (None, self.pointer_near(px, py))) or look.alike(cached.image, picture, at, px, py, 0.7)
+        return look.is_there(cached.image, picture, at, px, py, (None, self.pointer_near(px, py))) or look.alike(
+            cached.image, picture, at, px, py, 0.7
+        )
 
     def _read_under_pointer(self, x: int, y: int) -> str:
         """The text that the pointer hides at (x, y), from the picture before it came."""
@@ -257,7 +266,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
                 self.uinput.move_to(*tip)
         return text
 
-    def pointer_at(self) -> Optional[tuple[int, int]]:
+    def pointer_at(self) -> tuple[int, int] | None:
         """The pointer's tip in the picture of the screen."""
         spot = self.uinput.cursor()
         if spot is None:
@@ -265,7 +274,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         x, y = self.uinput.to_capture(*spot)
         return int(x), int(y)
 
-    def pointer_near(self, x: int, y: int, size: tuple[int, int] = look.SIZE) -> Optional[tuple[int, int]]:
+    def pointer_near(self, x: int, y: int, size: tuple[int, int] = look.SIZE) -> tuple[int, int] | None:
         """The pointer's tip, counted from (x, y), if it is in the picture that `look.cut` takes there."""
         tip = self.pointer_at()
         if tip is None:
@@ -281,8 +290,19 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
             self.safety.mark_agent_key()
         self.recorder.on_input(kind, *args, **target)
 
-    def _check_input(self, kind: str, x: Optional[int] = None, y: Optional[int] = None, dx: int = 0, dy: int = 0, combo: str = "",
-                     button: str = "left", label: str = "", node: Any = None, nested: bool = False) -> None:
+    def _check_input(
+        self,
+        kind: str,
+        x: int | None = None,
+        y: int | None = None,
+        dx: int = 0,
+        dy: int = 0,
+        combo: str = "",
+        button: str = "left",
+        label: str = "",
+        node: Any = None,
+        nested: bool = False,
+    ) -> None:
         """Raises Denied. Rules come from the user's policy and settings, never from tool arguments.
 
         x/y/dx/dy as in input_ctrl._gated; `node` is an accessibility element that is pressed without the pointer.
@@ -344,18 +364,20 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
                 with self.recorder.unnoticed():  # the user's hand took it to the question
                     self.uinput.move_to(*at)
 
-    def _refuse_at(self, spot: tuple[float, float], dx: int = 0, dy: int = 0) -> Optional[dict]:
+    def _refuse_at(self, spot: tuple[float, float], dx: int = 0, dy: int = 0) -> dict | None:
         """Refuse a pointer action that starts, or drops something, where the agent may not go. Returns the window at the start, if known."""
         first = None
         stacked = deps.window_table_kwin() is not None
         ui = self.uinput
-        for end in [spot, (spot[0] + dx * ui._logical_w / ui._capture_w, spot[1] + dy * ui._logical_h / ui._capture_h)][: 2 if dx or dy else 1]:
+        for end in [spot, (spot[0] + dx * ui._logical_w / ui._capture_w, spot[1] + dy * ui._logical_h / ui._capture_h)][
+            : 2 if dx or dy else 1
+        ]:
             for w in self._windows_at(end):
                 self._refuse(w, "" if w.get("active") else "nothing was sent, another window lies at that position: ")
                 first = first or (w if stacked and end is spot else None)
         return first
 
-    def _refuse_other_window(self, landed: Optional[dict], active: dict) -> None:
+    def _refuse_other_window(self, landed: dict | None, active: dict) -> None:
         """With require_window, the pointer may not act in another app's window that lies beside or over the required one.
         Menus count as the window that opened them, and panels, the desktop and dialogs of the active window stay open."""
         want = self._batch_require_window or self._call_require_window
@@ -363,7 +385,9 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
             return
         app = str(landed.get("app_id") or "")
         if app and app != active.get("app_id") and not any(p["app_id"] == active.get("app_id") for p in landed.get("parents") or []):
-            raise Denied(f"nothing was sent: a window of '{app}' lies at that position, not '{want}'. Pass the window you mean as require_window")
+            raise Denied(
+                f"nothing was sent: a window of '{app}' lies at that position, not '{want}'. Pass the window you mean as require_window"
+            )
 
     def _still_there(self, spot: tuple[float, float], dx: int, dy: int, app: str) -> None:
         """After the user said yes: the same app must still lie there. The dialog itself needs a moment to go."""
@@ -373,7 +397,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
                 raise Denied(f"another window lies there now ({now.get('app_id')}); nothing was sent")
             time.sleep(0.02)
 
-    def _picture_of(self, x: int, y: int) -> Optional[tuple[np.ndarray, tuple[int, int], Optional[tuple[int, int]]]]:
+    def _picture_of(self, x: int, y: int) -> tuple[np.ndarray, tuple[int, int], tuple[int, int] | None] | None:
         """(picture, where the point lies in it, the pointer's tip counted from the point)"""
         cached = self.capture.get_latest()
         if cached is None:
@@ -381,18 +405,22 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         picture, at = look.cut(cached.image, x, y)
         return None if picture is None else (picture, at, self.pointer_near(x, y))
 
-    def _still_looks(self, place: tuple[int, int], asked_about: Optional[tuple]) -> None:
+    def _still_looks(self, place: tuple[int, int], asked_about: tuple | None) -> None:
         """A question takes the focus, which closes an open menu; the click would hit what lies behind it."""
         if asked_about is None:
             return
         picture, at, tip = asked_about
         deadline = time.monotonic() + 1.0
         while (cached := self.capture.get_latest()) is not None:
-            if look.is_there(cached.image, picture, at, *place, (tip, self.pointer_near(*place))) or look.alike(cached.image, picture, at, *place, 0.7):
+            if look.is_there(cached.image, picture, at, *place, (tip, self.pointer_near(*place))) or look.alike(
+                cached.image, picture, at, *place, 0.7
+            ):
                 return
             if time.monotonic() > deadline:
-                raise Denied("the user said yes, but the place looks different now (a menu closes when the question opens); nothing was sent. "
-                             "Do not repeat it the same way: use a button or a key for it, or ask the user to do this step")
+                raise Denied(
+                    "the user said yes, but the place looks different now (a menu closes when the question opens); nothing was sent. "
+                    "Do not repeat it the same way: use a button or a key for it, or ask the user to do this step"
+                )
             time.sleep(0.02)
 
     def _track_focus_key(self, combo: str, app: str) -> None:
@@ -402,7 +430,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         elif keys not in _EDIT_KEYS:
             self._search_field = None
 
-    def _enter_risk(self, app: str) -> Optional[str]:
+    def _enter_risk(self, app: str) -> str | None:
         """Enter in a browser: opening an address or searching is fine, otherwise judge what the page offers."""
         if not is_browser(app):
             return None
@@ -418,13 +446,13 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
             _, r = self._active_app_and_rect({})
             if r:
                 x, y = max(0, r["x"]), max(0, r["y"])
-                image = image[y:max(y, r["y"] + r["h"]), x:max(x, r["x"] + r["w"])]
+                image = image[y : max(y, r["y"] + r["h"]), x : max(x, r["x"] + r["w"])]
             if image.size:
                 phrases = grounding.read_phrases(np.ascontiguousarray(image))
         return self.policy.page_risk(phrases, str(aw.get("caption") or ""))
 
     @staticmethod
-    def _window_identity() -> Optional[tuple]:
+    def _window_identity() -> tuple | None:
         """The exact active window: several windows share an app_id (three terminals), so app_id alone is not enough."""
         w = next((w for w in deps.list_windows_kwin() if w.get("active")), None) or deps.active_window_kwin()
         if isinstance(w, dict) and isinstance(w.get("window"), dict):
@@ -432,11 +460,11 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         return tuple(w.get(k) for k in ("app_id", "pid", "caption", "x", "y", "w", "h")) if w else None
 
     @staticmethod
-    def _same_window(a: Optional[tuple], b: Optional[tuple]) -> bool:
+    def _same_window(a: tuple | None, b: tuple | None) -> bool:
         if not a or not b:
             return a == b
         # shortcut: geometry may jitter by a pixel under fractional scaling; a KWin window id would be exact
-        return a[:3] == b[:3] and all(abs((p or 0) - (q or 0)) <= 4 for p, q in zip(a[3:], b[3:]))
+        return a[:3] == b[:3] and all(abs((p or 0) - (q or 0)) <= 4 for p, q in zip(a[3:], b[3:], strict=True))
 
     def _confirm(self, action: str, app: str) -> None:
         before = self._window_identity()
@@ -465,12 +493,12 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         if self.epoch.is_stale(asked_in):
             raise Denied("cancelled while waiting for confirmation")
 
-    def _active_app_and_rect(self, step: dict) -> tuple[str, Optional[dict]]:
+    def _active_app_and_rect(self, step: dict) -> tuple[str, dict | None]:
         aw = deps.active_window_kwin() or {}
         if isinstance(aw.get("window"), dict):
             aw = aw["window"]
         app_id = str(step.get("app_id") or aw.get("app_id") or "global")
-        win_rect: Optional[dict] = None
+        win_rect: dict | None = None
         if aw.get("w") and aw.get("h"):
             self._sync_screen_size()  # without the monitor layout the rect lands on other windows
             cached = self.capture.get_latest()
@@ -495,19 +523,17 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         f = self.capture.get_latest()
         if f is None:
             return
-        if (
-            self.uinput._layout_detected
-            and self.uinput._capture_w == f.width
-            and self.uinput._capture_h == f.height
-        ):
+        if self.uinput._layout_detected and self.uinput._capture_w == f.width and self.uinput._capture_h == f.height:
             return
         if not self.uinput.detect_kde_layout(f.width, f.height, self.capture.stream_position):
             self.uinput.set_screen_size(f.width, f.height)
 
-    def _element_bounds(self, pid: int, title: str, box: tuple[int, int, int, int]) -> Optional[tuple[int, int, int, int]]:
+    def _element_bounds(self, pid: int, title: str, box: tuple[int, int, int, int]) -> tuple[int, int, int, int] | None:
         """An element's place in the captured picture. `box` counts from the surface its window is drawn on.
         None if it is not clear which window that is."""
-        wins = [w for w in (deps.window_table_kwin() or ([], 0.0))[0] if pid and w.get("pid") == pid and w.get("target") and w.get("surface")]
+        wins = [
+            w for w in (deps.window_table_kwin() or ([], 0.0))[0] if pid and w.get("pid") == pid and w.get("target") and w.get("surface")
+        ]
         if len(wins) > 1:
             title = " ".join(title.split())  # KWin also shortens repeated spaces
             wins = [w for w in wins if title and " ".join(str(w.get("caption") or "").split()).startswith(title)]
@@ -530,14 +556,16 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         app = str(win.get("app_id") or "")
         if not app or not self.atspi.available:
             return []
-        return controls.from_nodes(self.atspi.snapshot(app_filter=app, pid=int(win.get("pid") or 0), max_nodes=1500, max_s=_CONTROLS_MAX_S, visible_only=True))
+        return controls.from_nodes(
+            self.atspi.snapshot(app_filter=app, pid=int(win.get("pid") or 0), max_nodes=1500, max_s=_CONTROLS_MAX_S, visible_only=True)
+        )
 
-    def _cancel_check(self, epoch: Optional[int] = None):
+    def _cancel_check(self, epoch: int | None = None):
         """Return a fast cancel predicate True on PAUSE or stale/cancelled epoch."""
         eff_epoch = self._active_epoch if epoch is None else epoch
         return self.epoch.cancel_checker(eff_epoch)
 
-    def _check_active_epoch(self, kind: str = "step", detail: str = "") -> Optional[dict]:
+    def _check_active_epoch(self, kind: str = "step", detail: str = "") -> dict | None:
         """Return an abort dict if the currently bound epoch was superseded/cancelled."""
         eff = self._active_epoch
         if eff is None:
@@ -552,7 +580,12 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
             "paused": self.safety.is_paused(),
             "pause_file": str(self.safety.pause_file),
             "background_routes": ["atspi", "dbus"],
-            "policy": {"file": self.policy.path or "defaults", "error": self.policy.broken() or "", "confirm": self.policy.confirm, "apps_set_by_user": self.policy.apps},
+            "policy": {
+                "file": self.policy.path or "defaults",
+                "error": self.policy.broken() or "",
+                "confirm": self.policy.confirm,
+                "apps_set_by_user": self.policy.apps,
+            },
             "pipewire": self.capture.status(),
             "uinput": self.uinput.status(),
             "eis": self.eis.status(),

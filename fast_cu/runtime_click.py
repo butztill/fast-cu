@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 
@@ -27,11 +27,11 @@ class ClickMixin:
         self,
         app_id: str,
         key: str,
-        win_rect: Optional[dict],
-        img: Optional[np.ndarray],
+        win_rect: dict | None,
+        img: np.ndarray | None,
         step: dict,
-        default_min_tpl: Optional[float] = None,
-    ) -> Optional[dict]:
+        default_min_tpl: float | None = None,
+    ) -> dict | None:
         max_diff = float(step["max_rgb_diff"]) if "max_rgb_diff" in step else None
         raw_tpl = step.get("min_template_score")
         min_tpl = float(raw_tpl) if raw_tpl is not None else default_min_tpl
@@ -52,9 +52,9 @@ class ClickMixin:
         query: str,
         lang: str,
         min_score: float,
-        roi: Optional[list[int]],
+        roi: list[int] | None,
         prefer_window: bool = True,
-    ) -> tuple[list[Any], Optional[str]]:
+    ) -> tuple[list[Any], str | None]:
         """Without a roi, look in the active window first: the same word may also stand in another window.
         The rest of the screen comes second, for menus and dialogs that reach out of the window. It also wins
         when the window only has something similar ("Zebra Hold") and the menu has the text itself ("Zebra tools")."""
@@ -126,12 +126,16 @@ class ClickMixin:
         if cached is None:
             return {"ok": False, "error": f"'{query}' not found in AT-SPI and no PipeWire frame cached"}
         prefer_window = args.get("occurrence") is None  # saved occurrence numbers count matches on the whole screen
-        matches, roi_fallback = self._find_text_with_roi_fallback(cached.image, query, lang=lang, min_score=min_score, roi=roi, prefer_window=prefer_window)
+        matches, roi_fallback = self._find_text_with_roi_fallback(
+            cached.image, query, lang=lang, min_score=min_score, roi=roi, prefer_window=prefer_window
+        )
         if not matches:
             return {"ok": False, "error": f"'{query}' not found via AT-SPI or local OCR"}
         below = str(args.get("below") or "").strip()
         if below:
-            below_hits, _ = self._find_text_with_roi_fallback(cached.image, below, lang=lang, min_score=min_score, roi=roi, prefer_window=prefer_window)
+            below_hits, _ = self._find_text_with_roi_fallback(
+                cached.image, below, lang=lang, min_score=min_score, roi=roi, prefer_window=prefer_window
+            )
             if not below_hits:
                 return {"ok": False, "error": f"below anchor '{below}' not found via local OCR"}
             anchor_y = min(h.center[1] for h in below_hits)
@@ -182,7 +186,7 @@ class ClickMixin:
         cached = self.capture.get_latest()
         img = cached.image if cached is not None else None
 
-        def _maybe_learn(cx: int, cy: int) -> Optional[str]:
+        def _maybe_learn(cx: int, cy: int) -> str | None:
             if not learn or not key:
                 return None
             saved = self.ui_map.remember(app_id, spot_key, int(cx), int(cy), win_rect=win_rect, image=img, context=context)
@@ -294,7 +298,7 @@ class ClickMixin:
 
         return {"ok": False, "error": f"smart_click failed for '{key or query}' across all enabled backends"}
 
-    def _check_cursor_in_window(self, req_win: str) -> Optional[dict]:
+    def _check_cursor_in_window(self, req_win: str) -> dict | None:
         """Refuse coordinate-free clicks/holds when the desktop cursor is outside require_window."""
         want = str(req_win or "").strip()
         if not want:
@@ -338,7 +342,9 @@ class ClickMixin:
         return None
 
     def servo_drag(self, **kwargs: Any) -> dict:
-        self._gate("drag", dx=int(kwargs.get("dx", 0)), dy=int(kwargs.get("dy", 0)), button=str(kwargs.get("button", "left")))  # writes to the device directly
+        self._gate(
+            "drag", dx=int(kwargs.get("dx", 0)), dy=int(kwargs.get("dy", 0)), button=str(kwargs.get("button", "left"))
+        )  # writes to the device directly
         app_id, _ = self._active_app_and_rect({})
         eff_epoch = self._active_epoch
         res = servo_drag(
@@ -353,7 +359,7 @@ class ClickMixin:
             return {**res, **self.epoch.abort_dict(eff_epoch, kind="servo", detail="servo_drag")}
         return res
 
-    def _scrolled_area(self) -> Optional[list[int]]:
+    def _scrolled_area(self) -> list[int] | None:
         """The window under the pointer, which is the one the wheel scrolls. Reading only that is faster than every
         monitor, and nothing else on the screen passes for the text or for the page still moving."""
         frame, spot = self.capture.get_latest(), self.uinput.cursor()
@@ -396,7 +402,7 @@ class ClickMixin:
             return {**res, **self.epoch.abort_dict(eff_epoch, kind="servo", detail="servo_hold_until")}
         return res
 
-    def click(self, args: dict) -> tuple[dict, Optional[dict]]:
+    def click(self, args: dict) -> tuple[dict, dict | None]:
         button = str(args.get("button", "left"))
         count = int(args.get("count", 1))
         hold_ms = int(args.get("hold_ms", 0))
@@ -408,14 +414,13 @@ class ClickMixin:
             wb = deps.active_window_kwin()
             if isinstance(wb, dict):
                 win_before = wb.get("window") if isinstance(wb.get("window"), dict) else wb
-            if require_window:
-                if not window_hit(require_window, win_before):
-                    return {
-                        "ok": False,
-                        "window_mismatch": True,
-                        "active": win_before,
-                        "error": f"window guard aborted: expected '{require_window}', active is '{(win_before or {}).get('app_id', '')}' ({(win_before or {}).get('caption', '')})",
-                    }, None
+            if require_window and not window_hit(require_window, win_before):
+                return {
+                    "ok": False,
+                    "window_mismatch": True,
+                    "active": win_before,
+                    "error": f"window guard aborted: expected '{require_window}', active is '{(win_before or {}).get('app_id', '')}' ({(win_before or {}).get('caption', '')})",
+                }, None
         self._sync_screen_size()
 
         def _hold() -> dict:

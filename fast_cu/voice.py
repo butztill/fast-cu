@@ -22,7 +22,6 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import Optional
 
 VOICE_DIR = Path.home() / ".local" / "share" / "fast-cu" / "voice"
 RATE = 16000
@@ -33,8 +32,7 @@ ANSWER_TIMEOUT_S = 45.0
 IDLE_EXIT_S = 300.0
 
 ENGINE = "sherpa-onnx==2.0.4"
-MODEL_URL = ("https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
-             "/resolve/47ae16ffe8296c615b38407145d645adf5f9e8c0/")
+MODEL_URL = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/47ae16ffe8296c615b38407145d645adf5f9e8c0/"
 MODEL_FILES = {  # name: sha256
     "encoder.int8.onnx": "269c3819b33395c9a85b68afa6378d76cb52ccb2f38cb9e657285c23e0a1ebe8",
     "decoder.int8.onnx": "0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5",
@@ -96,14 +94,16 @@ class Recognizer:
     """The recognition process. start() returns at once; the model loads while the user speaks."""
 
     def __init__(self) -> None:
-        self._proc: Optional[subprocess.Popen] = None
+        self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()  # a cancelled recording may still be in work when the next one is done
 
     def start(self) -> None:
         if self._proc is None or self._proc.poll() is not None:
             self._proc = subprocess.Popen(
                 [str(_python()), str(Path(__file__).resolve()), "serve"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
             )
 
     def transcribe(self, audio: bytes) -> str:
@@ -168,7 +168,7 @@ class VoiceInput:
         self._take += 1
         self.state = "idle"
 
-    def poll(self) -> Optional[tuple[str, str]]:
+    def poll(self) -> tuple[str, str] | None:
         """("text", what was said) or ("error", why there is nothing), once per recording; otherwise None."""
         if self.state == "recording":
             now = time.monotonic()
@@ -203,14 +203,18 @@ class VoiceInput:
 
 # Below runs in the recognition process, with the Python from VOICE_DIR.
 
+
 def _load():
     import sherpa_onnx
 
     model = VOICE_DIR / "model"
     return sherpa_onnx.OfflineRecognizer.from_transducer(
-        encoder=str(model / "encoder.int8.onnx"), decoder=str(model / "decoder.int8.onnx"),
-        joiner=str(model / "joiner.int8.onnx"), tokens=str(model / "tokens.txt"),
-        model_type="nemo_transducer", num_threads=max(1, min(4, (os.cpu_count() or 2) // 2)),
+        encoder=str(model / "encoder.int8.onnx"),
+        decoder=str(model / "decoder.int8.onnx"),
+        joiner=str(model / "joiner.int8.onnx"),
+        tokens=str(model / "tokens.txt"),
+        model_type="nemo_transducer",
+        num_threads=max(1, min(4, (os.cpu_count() or 2) // 2)),
     )
 
 
@@ -227,7 +231,7 @@ def serve() -> None:
     out = os.fdopen(os.dup(1), "w", encoding="utf-8")
     os.dup2(2, 1)  # the engine prints to stdout
     recognizer = _load()
-    stdin = open(0, "rb", buffering=0, closefd=False)
+    stdin = open(0, "rb", buffering=0, closefd=False)  # noqa: SIM115  (in use until the program ends)
 
     def read(n: int) -> bytes:
         data = b""

@@ -70,10 +70,7 @@ class TextMixin:
         # (KEY_KPMINUS/KPPLUS/KPSLASH/KPASTERISK) emit identically on DE & US with NumLock OFF/ON,
         # so numeric floats bypass Klipper/Wayland async clipboard completely in auto mode.
         use_numpad = method == "numpad" or (
-            method == "auto"
-            and bool(text)
-            and len(text) <= 16
-            and all(ch in NUMPAD_CHAR_MAP for ch in text)
+            method == "auto" and bool(text) and len(text) <= 16 and all(ch in NUMPAD_CHAR_MAP for ch in text)
         )
         prof = str(getattr(self, "_batch_profile", "balanced") or "balanced").lower()
         fast_prof = prof == "fast"
@@ -174,7 +171,16 @@ class TextMixin:
                     "count": int(item.get("count", count)),
                     "submit": bool(item.get("submit", step.get("submit", True))),
                 }
-                for opt_k in ("check_change", "fail_on_no_change", "roi", "change_timeout_ms", "min_diff_ratio", "lang", "below", "occurrence"):
+                for opt_k in (
+                    "check_change",
+                    "fail_on_no_change",
+                    "roi",
+                    "change_timeout_ms",
+                    "min_diff_ratio",
+                    "lang",
+                    "below",
+                    "occurrence",
+                ):
                     val = item.get(opt_k, step.get(opt_k))
                     if val is not None:
                         sub_step[opt_k] = bool(val) if opt_k in ("check_change", "fail_on_no_change") else val
@@ -358,7 +364,7 @@ class TextMixin:
             if fr is not None:
                 vroi = [max(0, int(res["x"]) - 170), max(0, int(res["y"]) - 25), 340, 25 + 22 * max(len(values), 1) + 40]
                 x0, y0, rw, rh = vroi
-                crop = fr.crop_rgb(vroi) if hasattr(fr, "crop_rgb") else fr.image[y0:y0 + rh, x0:x0 + rw]
+                crop = fr.crop_rgb(vroi) if hasattr(fr, "crop_rgb") else fr.image[y0 : y0 + rh, x0 : x0 + rw]
                 read = grounding.ocr_read_text(crop, lang="eng", y_tol=12)
                 bad = compare_read_values(values, read.get("lines", []))
                 # OCR of small UI text misses rows (hover hides one, signs get dropped): report, never abort on it.

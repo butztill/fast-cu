@@ -42,10 +42,12 @@ def main() -> None:
     ap.add_argument("--out")
     args = ap.parse_args()
     from goal_bench import Screen
-    from goal_tasks import TASKS, page as build
+    from goal_tasks import TASKS
+    from goal_tasks import page as build
     from playwright.sync_api import sync_playwright
 
-    from fast_cu import agent_loop as al, local_vlm
+    from fast_cu import agent_loop as al
+    from fast_cu import local_vlm
 
     QUESTIONS["now"] = al._DONE_QUESTION
     rows = []
@@ -97,8 +99,18 @@ def main() -> None:
                 for key, question in QUESTIONS.items():
                     text = question.format(goal=goal, done=done)
                     image = {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{enc['data_base64']}"}}
-                    messages = [{"role": "system", "content": al._SYSTEM_PROMPT}, {"role": "user", "content": [image, {"type": "text", "text": text}]}]
-                    payload = {"messages": messages, "temperature": 0, "max_tokens": 2, "logprobs": True, "top_logprobs": 20, "cache_prompt": True}
+                    messages = [
+                        {"role": "system", "content": al._SYSTEM_PROMPT},
+                        {"role": "user", "content": [image, {"type": "text", "text": text}]},
+                    ]
+                    payload = {
+                        "messages": messages,
+                        "temperature": 0,
+                        "max_tokens": 2,
+                        "logprobs": True,
+                        "top_logprobs": 20,
+                        "cache_prompt": True,
+                    }
                     data, _ms = local_vlm._post_chat(args.url, payload, timeout_s=200)
                     top = data["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
                     p = {w: sum(math.exp(t["logprob"]) for t in top if t["token"].strip().lower() == w) for w in ("yes", "no")}
@@ -112,7 +124,9 @@ def main() -> None:
     for key in QUESTIONS:
         score = {done: sorted((r[key] for r in rows if r["reached"] is done), reverse=True) for done in (True, False)}
         cut = max(score.get(False) or [0])
-        print(f"{key}: finished {score.get(True)}\n   not finished, highest: {score.get(False, [])[:12]}\n   finished states above every unfinished one: {sum(v > cut for v in score.get(True, []))} of {len(score.get(True, []))}")
+        print(
+            f"{key}: finished {score.get(True)}\n   not finished, highest: {score.get(False, [])[:12]}\n   finished states above every unfinished one: {sum(v > cut for v in score.get(True, []))} of {len(score.get(True, []))}"
+        )
 
 
 if __name__ == "__main__":

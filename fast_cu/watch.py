@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from typing import Any, Optional
+from typing import Any
 
 from . import deps
 from .batch_helpers import window_hit
@@ -62,10 +62,24 @@ class Watchers:
         elif fires <= 0:
             fires = math.inf
         self._items[name] = {
-            "window": window.strip(), "when": when, "then": then, "until": time.monotonic() + ttl, "added": time.time(),
-            "left": fires, "armed": True, "base": frame, "seen": None, "win_id": None, "rect": None, "next": 0.0,
-            "seq": -1, "disturbed": 0.0, "settled": 0.0, "still": None,
-            "patient": ttl > 600, "state": "starting",
+            "window": window.strip(),
+            "when": when,
+            "then": then,
+            "until": time.monotonic() + ttl,
+            "added": time.time(),
+            "left": fires,
+            "armed": True,
+            "base": frame,
+            "seen": None,
+            "win_id": None,
+            "rect": None,
+            "next": 0.0,
+            "seq": -1,
+            "disturbed": 0.0,
+            "settled": 0.0,
+            "still": None,
+            "patient": ttl > 600,
+            "state": "starting",
         }
         self._publish()
         if self._thread is None or not self._thread.is_alive():
@@ -83,9 +97,16 @@ class Watchers:
 
     def list(self) -> list[dict]:
         now = time.monotonic()
-        return [{"name": n, "require_window": w["window"], "fires_left": _finite(w["left"]),
-                 "ttl_s": _finite(round(w["until"] - now) if w["until"] < math.inf else math.inf), "state": w["state"]}
-                for n, w in list(self._items.items())]
+        return [
+            {
+                "name": n,
+                "require_window": w["window"],
+                "fires_left": _finite(w["left"]),
+                "ttl_s": _finite(round(w["until"] - now) if w["until"] < math.inf else math.inf),
+                "state": w["state"],
+            }
+            for n, w in list(self._items.items())
+        ]
 
     def pop_events(self) -> list[dict]:
         out, self.events = self.events, []
@@ -143,7 +164,7 @@ class Watchers:
     def _event(self, name: str, **event: Any) -> None:
         if len(self.events) >= _MAX_EVENTS:
             self._dropped += 1
-        self.events = [*self.events[-(_MAX_EVENTS - 1):], {"watcher": name, "at": time.monotonic(), **event}]
+        self.events = [*self.events[-(_MAX_EVENTS - 1) :], {"watcher": name, "at": time.monotonic(), **event}]
 
     def tick(self) -> None:
         if (stopped := self._rt.safety.rules_stopped_at()) > 0:
@@ -160,7 +181,7 @@ class Watchers:
         self._publish()
         self._event(name, **event)
 
-    def _find_window(self, w: dict, table: list[dict]) -> Optional[dict]:
+    def _find_window(self, w: dict, table: list[dict]) -> dict | None:
         """The window a background watcher looks at. It stays with one window: two may match, and their order changes."""
         hits = [t for t in table if t.get("target", True) and window_hit(w["window"], t)]
         win = next((t for t in hits if t["id"] == w["win_id"]), None)
@@ -169,7 +190,7 @@ class Watchers:
             w["win_id"], w["seen"], w["base"] = win["id"], None, None
         return win
 
-    def _background_view(self, w: dict, frame: Any) -> tuple[Optional[dict], str]:
+    def _background_view(self, w: dict, frame: Any) -> tuple[dict | None, str]:
         """The condition placed on its window, or (None, why it cannot be read now)."""
         rt = self._rt
         table, _ = deps.window_table_kwin()
@@ -181,7 +202,7 @@ class Watchers:
         rt._sync_screen_size()
         ui = rt.uinput
 
-        def rect_of(t: dict) -> Optional[list[int]]:
+        def rect_of(t: dict) -> list[int] | None:
             return deps.window_rect_in_capture(t, frame.width, frame.height, (ui._offset_x, ui._offset_y), (ui._logical_w, ui._logical_h))
 
         rect = rect_of(win)
@@ -193,9 +214,14 @@ class Watchers:
         if not win["active"]:
             x, y, width, height = when["roi"]
             for other in table:
-                if other["shown"] and other["stack"] > win["stack"] and not other.get("panel") and (o := rect_of(other)) and (
-                    min(x + width, o[0] + o[2]) - max(x, o[0]) > 2 and min(y + height, o[1] + o[3]) - max(y, o[1]) > 2
-                ) and not deps.is_fast_cu_window(other):
+                if (
+                    other["shown"]
+                    and other["stack"] > win["stack"]
+                    and not other.get("panel")
+                    and (o := rect_of(other))
+                    and (min(x + width, o[0] + o[2]) - max(x, o[0]) > 2 and min(y + height, o[1] + o[3]) - max(y, o[1]) > 2)
+                    and not deps.is_fast_cu_window(other)
+                ):
                     return None, f"covered by {other['app_id'] or 'another window'}"
         return when, "watching" if win["active"] else "watching in the background"
 
@@ -299,7 +325,7 @@ class Watchers:
             self._publish()
 
 
-def _finite(v: float) -> Optional[float]:
+def _finite(v: float) -> float | None:
     return None if v == math.inf else v  # JSON has no infinity; null means "no limit"
 
 
@@ -315,6 +341,9 @@ def _place(when: dict, rect: list[int]) -> dict:
     col = when.get("color")
     if isinstance(col, dict) and col.get("wx") is not None and col.get("wy") is not None:
         cx, cy = int(col["wx"]), int(col["wy"])
-        out["color"] = {**{k: v for k, v in col.items() if k not in ("wx", "wy")},
-                        "x": x + (cx if cx >= 0 else width + cx), "y": y + (cy if cy >= 0 else height + cy)}
+        out["color"] = {
+            **{k: v for k, v in col.items() if k not in ("wx", "wy")},
+            "x": x + (cx if cx >= 0 else width + cx),
+            "y": y + (cy if cy >= 0 else height + cy),
+        }
     return out

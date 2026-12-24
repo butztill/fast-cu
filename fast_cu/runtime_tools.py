@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from typing import Optional
 
 from . import deps
 from .batch_helpers import expand_repeat, is_step_read_only, window_hit
@@ -14,18 +13,20 @@ from .schema import _BATCH_COVERED, _GUARDED_TOOLS, _READ_ONLY_OPS
 class ToolMixin:
     """Part of FastCuRuntime; relies on the state set up in runtime.py."""
 
-    def _active_matches(self, want: str, refocus: bool = True) -> tuple[bool, Optional[dict]]:
+    def _active_matches(self, want: str, refocus: bool = True) -> tuple[bool, dict | None]:
         """Is the active window `want`? If not, raise `want` once and re-check at once (the host app may steal focus back)."""
-        def _check() -> tuple[bool, Optional[dict]]:
+
+        def _check() -> tuple[bool, dict | None]:
             # The watcher's cached state can go stale in BOTH directions (seen live: it said Claude while Blender had focus,
             # so it could just as well say Blender while the user is in Firefox): KWin's direct answer is the truth for input.
             live = next((w for w in deps.list_windows_kwin() if w.get("active")), None)
             truth = live or deps.active_window_kwin()
             return window_hit(want, truth), truth
+
         ok, aw = _check()
         if refocus and not ok:
             self._refuse_raising(want)
-        for attempt in range(3 if refocus else 0):  # the chat app grabs focus back within ms: raise again, check at once
+        for _attempt in range(3 if refocus else 0):  # the chat app grabs focus back within ms: raise again, check at once
             if ok or self.user_wants_stop():  # the user is typing in the overlay: do not take the keyboard away
                 break
             if want.lower().startswith("title:"):
@@ -35,13 +36,11 @@ class ToolMixin:
             ok, aw = _check()
         return ok, aw
 
-    def _window_guard(self, name: str, args: dict) -> Optional[dict]:
+    def _window_guard(self, name: str, args: dict) -> dict | None:
         """Refuse input tools without an explicit target window; check the active window for one-shot tools."""
         if name not in _GUARDED_TOOLS:
             return None
-        if name == "cu_batch" and all(
-            is_step_read_only(st, _READ_ONLY_OPS) for st in expand_repeat(args.get("steps") or [])
-        ):
+        if name == "cu_batch" and all(is_step_read_only(st, _READ_ONLY_OPS) for st in expand_repeat(args.get("steps") or [])):
             return None
         if name == "cu_start" and not bool(args.get("run_skill", True)) and not bool(args.get("plan", False)):
             return None
@@ -56,7 +55,10 @@ class ToolMixin:
                 return {"ok": False, "denied": True, "error": "require_window:false is disabled by policy (allow_unguarded)"}
             if str(args.get("unguarded_reason", "")).strip():
                 return None
-            return {"ok": False, "error": 'require_window:false needs a non-empty "unguarded_reason" explaining why input may go to any window'}
+            return {
+                "ok": False,
+                "error": 'require_window:false needs a non-empty "unguarded_reason" explaining why input may go to any window',
+            }
         want = str(rw or "").strip()
         if not want and name == "cu_skill_run" and (self.skills.load(str(args.get("name", ""))) or {}).get("recorded"):
             return None  # its steps name their windows
@@ -78,7 +80,7 @@ class ToolMixin:
             }
         return None
 
-    def handle_tool(self, name: str, args: dict) -> tuple[dict, Optional[dict]]:
+    def handle_tool(self, name: str, args: dict) -> tuple[dict, dict | None]:
         want, before = args.get("require_window"), self._call_require_window
         if name in _GUARDED_TOOLS:  # not cancel and pause, which run next to another call
             self._call_require_window = want.strip() if isinstance(want, str) else ""
@@ -93,7 +95,7 @@ class ToolMixin:
             if name in _GUARDED_TOOLS:
                 self._call_require_window = before
 
-    def _handle_tool(self, name: str, args: dict) -> tuple[dict, Optional[dict]]:
+    def _handle_tool(self, name: str, args: dict) -> tuple[dict, dict | None]:
         guard_err = self._window_guard(name, args)
         if guard_err is not None:
             return guard_err, None
@@ -145,7 +147,10 @@ class ToolMixin:
             return self.watchers.add(args), None
         if name == "cu_resume":
             if os.environ.get("FAST_CU_ALLOW_AGENT_RESUME") != "1":
-                return {"ok": False, "error": "cu_resume is disabled for agents; ask the user to resume via the overlay or ./fast-cu-toggle (or set FAST_CU_ALLOW_AGENT_RESUME=1)"}, None
+                return {
+                    "ok": False,
+                    "error": "cu_resume is disabled for agents; ask the user to resume via the overlay or ./fast-cu-toggle (or set FAST_CU_ALLOW_AGENT_RESUME=1)",
+                }, None
             self.epoch.cancel("resume")
             self.prefetch.clear()
             return self.safety.resume(), None
@@ -235,14 +240,14 @@ class ToolMixin:
             self._sync_screen_size()
             raw_pts = args.get("points") or []
             pts = [(int(p[0]), int(p[1])) for p in raw_pts if isinstance(p, (list, tuple)) and len(p) >= 2]
-            stroke_kw = dict(
-                step_delay_ms=float(args.get("step_delay_ms", 1.5)),
-                interpolate_px=float(args.get("interpolate_px", 0.0)),
-                corner_dwell_ms=float(args.get("corner_dwell_ms", 0.0)),
-                end_dwell_ms=float(args.get("end_dwell_ms", 15.0)),
-                post_release_ms=float(args.get("post_release_ms", 40.0)),
-                cancel_check=self._cancel_check(self.epoch.current_epoch),
-            )
+            stroke_kw = {
+                "step_delay_ms": float(args.get("step_delay_ms", 1.5)),
+                "interpolate_px": float(args.get("interpolate_px", 0.0)),
+                "corner_dwell_ms": float(args.get("corner_dwell_ms", 0.0)),
+                "end_dwell_ms": float(args.get("end_dwell_ms", 15.0)),
+                "post_release_ms": float(args.get("post_release_ms", 40.0)),
+                "cancel_check": self._cancel_check(self.epoch.current_epoch),
+            }
             if str(args.get("delivery", "pointer")).lower() == "pen":
                 return self.uinput.pen_stroke(pts, **stroke_kw), None
             return self.uinput.stroke(pts, button=str(args.get("button", "left")), **stroke_kw), None

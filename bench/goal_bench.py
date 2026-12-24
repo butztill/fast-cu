@@ -23,7 +23,27 @@ import cv2
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-_KEYS = {"ctrl": "Control", "shift": "Shift", "alt": "Alt", "enter": "Enter", "return": "Enter", "tab": "Tab", "esc": "Escape", "escape": "Escape", "space": "Space", "backspace": "Backspace", "delete": "Delete", "home": "Home", "end": "End", "pagedown": "PageDown", "pageup": "PageUp", "up": "ArrowUp", "down": "ArrowDown", "left": "ArrowLeft", "right": "ArrowRight"}
+_KEYS = {
+    "ctrl": "Control",
+    "shift": "Shift",
+    "alt": "Alt",
+    "enter": "Enter",
+    "return": "Enter",
+    "tab": "Tab",
+    "esc": "Escape",
+    "escape": "Escape",
+    "space": "Space",
+    "backspace": "Backspace",
+    "delete": "Delete",
+    "home": "Home",
+    "end": "End",
+    "pagedown": "PageDown",
+    "pageup": "PageUp",
+    "up": "ArrowUp",
+    "down": "ArrowDown",
+    "left": "ArrowLeft",
+    "right": "ArrowRight",
+}
 
 
 class Screen:
@@ -96,7 +116,8 @@ def main() -> None:
     os.environ.update(FAST_CU_VLM_URL=args.url, FAST_CU_VLM_MODEL=args.model)
     os.environ.setdefault("FAST_CU_VLM_BACKEND", "llama")
     sys.path.insert(0, args.repo)
-    from goal_tasks import TASKS, page as build
+    from goal_tasks import TASKS
+    from goal_tasks import page as build
     from playwright.sync_api import sync_playwright
 
     from fast_cu import local_vlm
@@ -117,7 +138,9 @@ def main() -> None:
             if args.controls:
                 from fast_cu.controls import Control
 
-                rt.visible_controls = lambda page=page: [Control(c["role"], c["name"], tuple(c["box"]), c["on"]) for c in page.evaluate(_CONTROLS_JS)]
+                rt.visible_controls = lambda page=page: [
+                    Control(c["role"], c["name"], tuple(c["box"]), c["on"]) for c in page.evaluate(_CONTROLS_JS)
+                ]
             else:
                 rt.visible_controls = lambda: []
             calls: list[float] = []
@@ -133,8 +156,22 @@ def main() -> None:
             seconds = time.monotonic() - t0
             solved = bool(page.evaluate(f"!!({check})"))
             said = res.get("status") or res.get("error")
-            results.append({"task": name, "group": group, "solved": solved, "said": said, "steps": res.get("steps_run"), "seconds": round(seconds, 1), "call_ms": [round(c) for c in calls], "trace": res.get("trace")})
-            print(f"{name:10} {group:5} {'solved' if solved else 'FAILED':6} says {said:9} {res.get('steps_run'):2} steps {seconds:6.1f} s", flush=True)
+            results.append(
+                {
+                    "task": name,
+                    "group": group,
+                    "solved": solved,
+                    "said": said,
+                    "steps": res.get("steps_run"),
+                    "seconds": round(seconds, 1),
+                    "call_ms": [round(c) for c in calls],
+                    "trace": res.get("trace"),
+                }
+            )
+            print(
+                f"{name:10} {group:5} {'solved' if solved else 'FAILED':6} says {said:9} {res.get('steps_run'):2} steps {seconds:6.1f} s",
+                flush=True,
+            )
             page.close()
             if args.out:  # after every task, so that a stopped run keeps its traces
                 Path(args.out).write_text(json.dumps(results, indent=1, ensure_ascii=False, default=str), encoding="utf-8")

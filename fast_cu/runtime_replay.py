@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Optional
+from typing import Any
 
 from . import deps, grounding, landmark, look
 from .batch_helpers import window_hit
@@ -39,7 +39,9 @@ class ReplayMixin:
         if steps:
             if given or check or args.get("drop"):
                 return {"ok": False, "error": "params, check and drop are for a recorded task; leave out steps to save what was just done"}
-            return self.skills.save(name, steps, str(args.get("description", "")), bool(args.get("keep", False)), triggers=args.get("triggers"))
+            return self.skills.save(
+                name, steps, str(args.get("description", "")), bool(args.get("keep", False)), triggers=args.get("triggers")
+            )
         old = self.skills.load(name) or {}
         old = old if old.get("recorded") else {}
         entries = self.recorder.entries
@@ -53,14 +55,17 @@ class ReplayMixin:
         if len(drop & set(range(len(entries)))) == len(entries):
             return {"ok": False, "error": "no step would be left"}
         # strict, because a check that also accepts a similar text says nothing
-        done = {"min_score": 0.85, **_portable_condition(check, self._active_app_and_rect({})[1])} if check is not None else old.get("check")
+        done = (
+            {"min_score": 0.85, **_portable_condition(check, self._active_app_and_rect({})[1])} if check is not None else old.get("check")
+        )
         made = self.recorder.compile(given, drop, entries, done)
         if made.get("error"):
             return {"ok": False, **made, "hint": "Nothing was saved. Save again with drop:[numbers] to leave steps out."}
         still = {k: v for k, v in (old.get("params") or {}).items() if "{" + k + "}" in repr(made["steps"])}
         params = {**still, **made["params"]}
         res = self.skills.save(
-            name, made["steps"],
+            name,
+            made["steps"],
             str(args.get("description") or old.get("description") or ""),
             bool(args.get("keep", old.get("keep", False))),
             triggers=args.get("triggers", old.get("triggers")),
@@ -69,8 +74,10 @@ class ReplayMixin:
         self.recorder.clear()
         out = {**res, "params": params, "steps": [f"{i}: {brief(s)}" for i, s in enumerate(made["steps"])]}
         out.update({k: made[k] for k in ("warnings", "unchecked") if made[k]})
-        out["hint"] = ("Steps that do not belong to the task: save again under this name with drop:[numbers]. "
-                       "Values that differ next time: params:{name: value as typed}. Typed text that never showed on the screen was not stored; its params are needed for each run.")
+        out["hint"] = (
+            "Steps that do not belong to the task: save again under this name with drop:[numbers]. "
+            "Values that differ next time: params:{name: value as typed}. Typed text that never showed on the screen was not stored; its params are needed for each run."
+        )
         return out
 
     def _check_problem(self, check: Any) -> str:
@@ -91,17 +98,26 @@ class ReplayMixin:
         want = args.get("require_window")
         want = want.strip() if isinstance(want, str) else ""
         steps, first = skill["steps"], int(args.get("from_step", 0))
-        needed = {k: v for k, v in (skill.get("params") or {}).items() if k not in given and any("{" + k + "}" in repr(s) for s in steps[first:])}
+        needed = {
+            k: v for k, v in (skill.get("params") or {}).items() if k not in given and any("{" + k + "}" in repr(s) for s in steps[first:])
+        }
         if needed:
             return {"ok": False, "error": "nothing was sent: these params are needed", "params": needed}
         if unknown := set(given) - set(skill.get("params") or {}):
-            return {"ok": False, "error": f"nothing was sent: the skill has no params {sorted(unknown)}", "params": skill.get("params") or {}}
+            return {
+                "ok": False,
+                "error": f"nothing was sent: the skill has no params {sorted(unknown)}",
+                "params": skill.get("params") or {},
+            }
         if not 0 <= first < len(steps):
             return {"ok": False, "error": f"nothing was sent: from_step must be 0 to {len(steps) - 1}"}
         apps = [str((s.get(NOTE) or {}).get("app") or "") for s in steps[first:] if s.get("op") != "focus_window"]
         if want and not want.lower().startswith("title:"):
             if other := sorted({a for a in apps if a and not window_hit(want, {"app_id": a})}):
-                return {"ok": False, "error": f"nothing was sent: this task also uses {', '.join(other)}. Leave out require_window; every step is checked against the window it was recorded in"}
+                return {
+                    "ok": False,
+                    "error": f"nothing was sent: this task also uses {', '.join(other)}. Leave out require_window; every step is checked against the window it was recorded in",
+                }
         elif not want and not all(apps):
             return {"ok": False, "error": "nothing was sent: the window of some steps is unknown; pass require_window"}
         if first == 0:
@@ -112,7 +128,13 @@ class ReplayMixin:
             sent = self.recorder.sent
             try:
                 with self.recorder:
-                    res = self._replay_step(_fill(steps[i], given), steps[i + 1] if i + 1 < len(steps) else None, want, i == first, _fill(steps[i].get("text"), given) != steps[i].get("text"))
+                    res = self._replay_step(
+                        _fill(steps[i], given),
+                        steps[i + 1] if i + 1 < len(steps) else None,
+                        want,
+                        i == first,
+                        _fill(steps[i].get("text"), given) != steps[i].get("text"),
+                    )
             except Denied as exc:
                 res = {"ok": False, "denied": True, "error": str(exc)}
             except Exception as exc:
@@ -122,9 +144,19 @@ class ReplayMixin:
                 self.recorder.add(Entry(steps[i], sent=True, done=True))  # so that a repaired task can be saved again
             if not res.get("ok"):
                 done = "its input was sent" if was_sent else "nothing was sent for it"
-                out = {**{k: v for k, v in res.items() if k in ("denied", "cancelled", "aborted", "paused", "window_mismatch", "epoch_mismatch")},
-                       "ok": False, "skill": skill["name"], "failed_step": i, "do": brief(steps[i]), "error": f"step {i}: {res.get('error', 'failed')} ({done})",
-                       "still_to_do": [f"{n}: {brief(s)}" for n, s in enumerate(steps) if n > i][:20]}
+                out = {
+                    **{
+                        k: v
+                        for k, v in res.items()
+                        if k in ("denied", "cancelled", "aborted", "paused", "window_mismatch", "epoch_mismatch")
+                    },
+                    "ok": False,
+                    "skill": skill["name"],
+                    "failed_step": i,
+                    "do": brief(steps[i]),
+                    "error": f"step {i}: {res.get('error', 'failed')} ({done})",
+                    "still_to_do": [f"{n}: {brief(s)}" for n, s in enumerate(steps) if n > i][:20],
+                }
                 if not res.get("denied"):
                     out["hint"] = _what_next(i, len(steps), was_sent)
                 return out
@@ -156,7 +188,7 @@ class ReplayMixin:
             time.sleep(0.04)
         return ""
 
-    def _replay_step(self, step: dict, following: Optional[dict], want: str, first: bool, filled: bool) -> dict:
+    def _replay_step(self, step: dict, following: dict | None, want: str, first: bool, filled: bool) -> dict:
         note = step.get(NOTE) or {}
         step = {k: v for k, v in step.items() if k != NOTE}
         app = str(note.get("app") or "")
@@ -193,7 +225,10 @@ class ReplayMixin:
             if note.get("typed") and (why := self._check_typing_places(note["typed"])):
                 return {"ok": False, "error": why}
             if note.get("typed") == [] and filled:
-                return {"ok": False, "error": "it is unknown which field this went to when it was recorded; click into the field and type it"}
+                return {
+                    "ok": False,
+                    "error": "it is unknown which field this went to when it was recorded; click into the field and type it",
+                }
         # The next picture shows by itself whether this step worked. Where none follows, the screen has to react as it did.
         proof = int(note.get("changes") or 0) if "look" not in ((following or {}).get(NOTE) or {}) else 0
         if proof and point is not None and note.get("same") != "field":  # what the pointer lights up is no reaction to the click
@@ -219,6 +254,7 @@ class ReplayMixin:
                 if count >= max(CHANGED // 2, enough):
                     return ""
                 return f"{'hardly anything' if count >= CHANGED else 'nothing'} changed on the screen, unlike when it was recorded. Check whether it worked before you do it again"
+
             if why := self._wait_for(_unchanged, _REACT_S):
                 return {**res, "ok": False, "error": why}
         return res
@@ -287,7 +323,7 @@ class ReplayMixin:
 
         return self._wait_for(_missing, _REACT_S)
 
-    def _find_again(self, note: dict, step: dict) -> tuple[Optional[tuple[int, int]], Optional[dict], str]:
+    def _find_again(self, note: dict, step: dict) -> tuple[tuple[int, int] | None, dict | None, str]:
         """Where the recorded place is now: (point, None, ""). Or the result of the step that looked for its text
         instead of the picture: (None, result, ""). Or (None, None, reason)."""
         picture, spot = unpack(note["look"]["png"]), tuple(note["look"]["spot"])
@@ -313,7 +349,11 @@ class ReplayMixin:
 
         def _similar(image: Any, x: int, y: int) -> bool:
             middle, at = look.middle(picture, spot)
-            return look.alike(image, picture, spot, x, y, 0.7) and look.alike(image, middle, at, x, y, 0.65) and look.same_state(image, picture, spot, x, y)
+            return (
+                look.alike(image, picture, spot, x, y, 0.7)
+                and look.alike(image, middle, at, x, y, 0.65)
+                and look.same_state(image, picture, spot, x, y)
+            )
 
         def _fits(image: Any, rect: dict, x: int, y: int) -> bool:
             if same is None:
@@ -331,15 +371,30 @@ class ReplayMixin:
                 return False
             return look.is_there(image, *around, x, y, field=same == "field")
 
-        def _elsewhere(image: Any, rect: dict, by_reading: bool) -> tuple[Optional[tuple[int, int]], str]:
+        def _elsewhere(image: Any, rect: dict, by_reading: bool) -> tuple[tuple[int, int] | None, str]:
             window = (rect["x"], rect["y"], rect["x"] + rect["w"], rect["y"] + rect["h"])
             if same is None:
                 reach = look.SIZE[0]  # menus reach out of their window
-                found, why = look.find(image, picture, spot, (window[0] - reach, window[1] - reach, window[2] + reach, window[3] + reach), lambda px, py: _is_it(image, px, py))
+                found, why = look.find(
+                    image,
+                    picture,
+                    spot,
+                    (window[0] - reach, window[1] - reach, window[2] + reach, window[3] + reach),
+                    lambda px, py: _is_it(image, px, py),
+                )
                 if found is None and "word" in note["look"] and len(label) > 1:
                     word, word_spot = look.word_of(picture, spot, note["look"]["word"])
-                    found, why = look.find(image, word, word_spot, window, lambda px, py: look.is_there(image, word, word_spot, px, py)
-                                           or look.alike(image, word, word_spot, px, py) and landmark.reads(image, label, px, py))
+                    found, why = look.find(
+                        image,
+                        word,
+                        word_spot,
+                        window,
+                        lambda px, py: (
+                            look.is_there(image, word, word_spot, px, py)
+                            or look.alike(image, word, word_spot, px, py)
+                            and landmark.reads(image, label, px, py)
+                        ),
+                    )
                 if found is not None or label or not marks:
                     return found, why
             if not marks:
@@ -364,7 +419,12 @@ class ReplayMixin:
                 uncovered = True
                 places = [(x, y), *((x + m["at"][0], y + m["at"][1]) for m in marks if same)]
                 tip = self.pointer_near(x, y, look.WIDE)
-                if pointer is None and self.pointer_near(x, y) is not None or tip is not None and any(_hides(x + tip[0] - px, y + tip[1] - py) for px, py in places[1:]):
+                if (
+                    pointer is None
+                    and self.pointer_near(x, y) is not None
+                    or tip is not None
+                    and any(_hides(x + tip[0] - px, y + tip[1] - py) for px, py in places[1:])
+                ):
                     self._move_aside(places, image, (rect["x"], rect["y"], rect["x"] + rect["w"], rect["y"] + rect["h"]))
                     return "the pointer is in the way"
             if _fits(image, rect, x, y):

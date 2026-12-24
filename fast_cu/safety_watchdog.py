@@ -13,8 +13,8 @@ import selectors
 import signal
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable, Optional
 
 from .safety import DEFAULT_TAKEOVER_COUNTS, PAUSE_FILE, STATUS_FILE, SafetyGuard
 
@@ -41,7 +41,7 @@ def run_watchdog(
     window_s: float = 0.15,
     pause_file: Path = PAUSE_FILE,
     status_file: Path = STATUS_FILE,
-    on_takeover: Optional[Callable[[], None]] = None,
+    on_takeover: Callable[[], None] | None = None,
 ) -> int:
     """Watch until `parent_pid` ends. `on_takeover` replaces the signal when this runs inside the server."""
     try:

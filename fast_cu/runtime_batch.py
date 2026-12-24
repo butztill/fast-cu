@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Any, Optional
+from typing import Any
 
 from . import deps
 from .batch_helpers import expand_repeat, is_step_read_only, window_hit
@@ -17,7 +17,7 @@ from .timing import PROFILES, timing_for
 class BatchMixin:
     """Part of FastCuRuntime; relies on the state set up in runtime.py."""
 
-    def _run_batch(self, args: dict) -> tuple[dict, Optional[dict]]:
+    def _run_batch(self, args: dict) -> tuple[dict, dict | None]:
         steps = expand_repeat(args.get("steps", []))
         stop_on_error = bool(args.get("stop_on_error", True))
         wait_settled_end = bool(args.get("wait_settled", True))
@@ -69,8 +69,7 @@ class BatchMixin:
         guard_ttl_s = max(0.0, float(os.environ.get("FAST_CU_GUARD_TTL_MS", "600")) / 1000.0)
         last_live_guard_ts = 0.0
         has_mutating = any(
-            not is_step_read_only(s, _READ_ONLY_OPS) or str(s.get("op", "")).strip().lower() == "focus_window"
-            for s in steps
+            not is_step_read_only(s, _READ_ONLY_OPS) or str(s.get("op", "")).strip().lower() == "focus_window" for s in steps
         )
         self._batch_effects = bool(args.get("effects", False))
         self._batch_profile = str(args.get("profile", "fast") or "fast").lower()
@@ -92,9 +91,15 @@ class BatchMixin:
                 self._batch_guard_checked = False
                 if op_name == "focus_window":
                     last_live_guard_ts = 0.0  # force a live KWin check on the next mutating step
-                if require_window and op_name not in _READ_ONLY_OPS and op_name != "focus_window":  # focus_window checks its own target below
+                if (
+                    require_window and op_name not in _READ_ONLY_OPS and op_name != "focus_window"
+                ):  # focus_window checks its own target below
                     now_g = time.monotonic()
-                    watcher_ok = last_live_guard_ts > 0.0 and (now_g - last_live_guard_ts) < guard_ttl_s and window_hit(require_window, deps.active_window_kwin())
+                    watcher_ok = (
+                        last_live_guard_ts > 0.0
+                        and (now_g - last_live_guard_ts) < guard_ttl_s
+                        and window_hit(require_window, deps.active_window_kwin())
+                    )
                     if watcher_ok:
                         ok_w, aw = True, None
                     else:
@@ -152,7 +157,8 @@ class BatchMixin:
         if not bool(args.get("verbose", False)):
             # Success on a mutating step carries no information; keep failures, warnings, and data-returning ops.
             kept = [
-                r for r in results
+                r
+                for r in results
                 if not r["result"].get("ok", False)
                 or r["result"].get("no_visible_change")
                 or (
@@ -190,7 +196,7 @@ class BatchMixin:
         if obs_end != "none" or tree_end != "none":
             if obs_end != "none" and has_mutating and settle_end and not wait_settled_end:
                 deps.wait_until_settled(
-                    get_frame=lambda: (f.image if (f := self.capture.get_latest()) else None),
+                    get_frame=lambda: f.image if (f := self.capture.get_latest()) else None,
                     stable_ms=80,
                     timeout_ms=400,
                 )
@@ -207,7 +213,7 @@ class BatchMixin:
             if obs_end == "none" and has_mutating:
                 if wait_settled_end or settle_end:
                     deps.wait_until_settled(
-                        get_frame=lambda: (f.image if (f := self.capture.get_latest()) else None),
+                        get_frame=lambda: f.image if (f := self.capture.get_latest()) else None,
                         stable_ms=100 if wait_settled_end else 80,
                         timeout_ms=800 if wait_settled_end else 400,
                     )
@@ -222,23 +228,66 @@ class BatchMixin:
                 is_yn = (
                     args.get("vlm_max_tokens") is None
                     and ql.endswith("?")
-                    and ql.startswith(("is ", "are ", "does ", "do ", "has ", "have ", "can ", "was ", "were ", "will ", "ist ", "sind ", "hat ", "haben ", "kann ", "gibt ", "sieht "))
+                    and ql.startswith(
+                        (
+                            "is ",
+                            "are ",
+                            "does ",
+                            "do ",
+                            "has ",
+                            "have ",
+                            "can ",
+                            "was ",
+                            "were ",
+                            "will ",
+                            "ist ",
+                            "sind ",
+                            "hat ",
+                            "haben ",
+                            "kann ",
+                            "gibt ",
+                            "sieht ",
+                        )
+                    )
                 )
                 if is_yn:
                     vr = deps.check_with_local_vlm(fr.image, vlm_q, roi=vlm_roi, max_side=392, timeout_s=12.0)
-                    out["vlm"] = {"text": vr.get("raw") or ("Yes" if vr.get("passed") else "No"), "passed": vr.get("passed"), "ms": vr.get("latency_ms"), "fast": True} if vr.get("ok") else {"ok": False, "error": vr.get("error"), "hint": "VLM unavailable: use observe_end"}
+                    out["vlm"] = (
+                        {
+                            "text": vr.get("raw") or ("Yes" if vr.get("passed") else "No"),
+                            "passed": vr.get("passed"),
+                            "ms": vr.get("latency_ms"),
+                            "fast": True,
+                        }
+                        if vr.get("ok")
+                        else {"ok": False, "error": vr.get("error"), "hint": "VLM unavailable: use observe_end"}
+                    )
                 else:
                     vr = deps.query_local_vlm(fr.image, vlm_q, roi=vlm_roi, max_tokens=int(args.get("vlm_max_tokens", 96)), timeout_s=30.0)
-                    out["vlm"] = {"text": vr.get("text"), "ms": vr.get("latency_ms")} if vr.get("ok") else {"ok": False, "error": vr.get("error"), "hint": "VLM unavailable: use observe_end"}
-        if prev_win and prev_win.get("app_id") and require_window and not window_hit(require_window, prev_win) and os.environ.get("FAST_CU_RESTORE_FOCUS") == "1":  # opt-in: the user found the focus jumping annoying
-            if window_hit(require_window, deps.active_window_kwin()):  # only if nobody else took focus meanwhile
-                deps.focus_window_kwin(str(prev_win["app_id"]), class_only=True)
+                    out["vlm"] = (
+                        {"text": vr.get("text"), "ms": vr.get("latency_ms")}
+                        if vr.get("ok")
+                        else {"ok": False, "error": vr.get("error"), "hint": "VLM unavailable: use observe_end"}
+                    )
+        if (
+            prev_win
+            and prev_win.get("app_id")
+            and require_window
+            and not window_hit(require_window, prev_win)
+            and os.environ.get("FAST_CU_RESTORE_FOCUS") == "1"  # opt-in: the user found the focus jumping annoying
+            and window_hit(require_window, deps.active_window_kwin())  # only if nobody else took focus meanwhile
+        ):
+            deps.focus_window_kwin(str(prev_win["app_id"]), class_only=True)
         return out, img_block
 
-    def _run_start(self, args: dict) -> tuple[dict, Optional[dict]]:
+    def _run_start(self, args: dict) -> tuple[dict, dict | None]:
         input_text = str(args.get("input", "")).strip()
         req_win = str(args.get("require_window", "") or "").strip()
-        my_epoch = self.epoch.ensure_epoch(args.get("epoch")) if args.get("epoch") is not None else self.epoch.advance(f"cu_start: {input_text[:40]}")
+        my_epoch = (
+            self.epoch.ensure_epoch(args.get("epoch"))
+            if args.get("epoch") is not None
+            else self.epoch.advance(f"cu_start: {input_text[:40]}")
+        )
         if self.epoch.is_stale(my_epoch):
             return self.epoch.abort_dict(my_epoch, kind="batch", detail="cu_start"), None
         self.recorder.clear()  # a new request is a new task
@@ -267,10 +316,14 @@ class BatchMixin:
             optimistic = bool(args.get("optimistic", True))
             if matched_skill.get("recorded") and (not optimistic or check_batch_optimistic(skill_steps)[0]):
                 self.epoch.record_stage0("skill")
-                sres, _ = self.handle_tool("cu_skill_run", {
-                    "name": matched_skill["name"], "epoch": my_epoch,
-                    **{k: args[k] for k in ("require_window", "unguarded_reason") if k in args},
-                })
+                sres, _ = self.handle_tool(
+                    "cu_skill_run",
+                    {
+                        "name": matched_skill["name"],
+                        "epoch": my_epoch,
+                        **{k: args[k] for k in ("require_window", "unguarded_reason") if k in args},
+                    },
+                )
                 out_s["stage0"] = {"kind": "skill", "skill": matched_skill["name"], "result": sres}
                 out_s["ok"] = bool(sres.get("ok"))
             elif optimistic:

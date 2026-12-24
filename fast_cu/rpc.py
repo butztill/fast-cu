@@ -7,7 +7,7 @@ import os
 import queue
 import threading
 import time
-from typing import Any, Optional
+from typing import Any
 
 try:
     import orjson as _orjson
@@ -18,7 +18,7 @@ from . import __version__, local_vlm
 from .batch_helpers import expand_repeat, is_step_read_only
 from .deps import _maybe_hot_reload, _stale_core_files
 from .runtime import FastCuRuntime
-from .schema import PROTOCOL_VERSION, TOOLS, _AGENT_HIDDEN, _BATCH_COVERED, _READ_ONLY_OPS
+from .schema import _AGENT_HIDDEN, _BATCH_COVERED, _READ_ONLY_OPS, PROTOCOL_VERSION, TOOLS
 
 
 def build_instructions() -> str:
@@ -33,17 +33,17 @@ def build_instructions() -> str:
     if local_vlm.vlm_configured():
         text += (
             " Prefer vlm_end/vlm_check/expect:{vlm} (one yes/no question, text only); "
-            "when an image is needed (observe_end), use mode:\"window\" or \"roi\" on multi-monitor."
+            'when an image is needed (observe_end), use mode:"window" or "roi" on multi-monitor.'
         )
     else:
-        text += " Check results with expect:{text} or observe_end mode:\"window\"/\"roi\"."
+        text += ' Check results with expect:{text} or observe_end mode:"window"/"roi".'
     return text
 
 
 _NOTE_READ_S = 1.0
 
 
-def _not_now(runtime: FastCuRuntime) -> Optional[dict]:
+def _not_now(runtime: FastCuRuntime) -> dict | None:
     """Before sending input: wait for the user. A result if the call must not run any more."""
     if runtime.safety.is_paused():
         return None  # refused with the reason further down
@@ -51,8 +51,12 @@ def _not_now(runtime: FastCuRuntime) -> Optional[dict]:
         # Some agents run many calls from one script, and the model reads the results only when the script ends.
         # A model needs longer than this to answer, a script does not, so its remaining calls fail quickly.
         runtime.note_read_after = time.monotonic() + _NOTE_READ_S
-        return {"user_note": runtime.last_note, "ok": False, "not_run": True,
-                "error": "nothing was sent, because the user just wrote to you. Read user_note, adjust your plan, then send this action again and finish the task."}
+        return {
+            "user_note": runtime.last_note,
+            "ok": False,
+            "not_run": True,
+            "error": "nothing was sent, because the user just wrote to you. Read user_note, adjust your plan, then send this action again and finish the task.",
+        }
     why = runtime.wait_for_user()
     if runtime.safety.notes_waiting():
         return {"ok": False, "not_run": True, "error": "nothing was sent: read user_note first"}
@@ -61,7 +65,7 @@ def _not_now(runtime: FastCuRuntime) -> Optional[dict]:
     return None
 
 
-def _with_user(runtime: FastCuRuntime, payload: dict, img: Optional[dict], mutating: bool) -> tuple[dict, Optional[dict]]:
+def _with_user(runtime: FastCuRuntime, payload: dict, img: dict | None, mutating: bool) -> tuple[dict, dict | None]:
     """Add what the user did meanwhile: took over (wait until they are done), or wrote a note."""
     if mutating and not payload.get("ok", True) and runtime.safety.user_busy() and not runtime.safety.is_paused():
         why = runtime.wait_for_user()
@@ -70,7 +74,8 @@ def _with_user(runtime: FastCuRuntime, payload: dict, img: Optional[dict], mutat
         if not runtime.safety.notes_waiting():  # a note says it all
             payload["interrupted_by_user"] = (
                 f"the action stopped part-way: {why}. Your next action waits for them."
-                if why else "the action stopped part-way because the user used the mouse or keyboard. They are done: look at the screen again, then continue."
+                if why
+                else "the action stopped part-way because the user used the mouse or keyboard. They are done: look at the screen again, then continue."
             )
     runtime.delivered_notes = runtime.safety.take_notes()
     if runtime.delivered_notes:
@@ -80,7 +85,7 @@ def _with_user(runtime: FastCuRuntime, payload: dict, img: Optional[dict], mutat
     return payload, img
 
 
-def _tool_result(req_id: Any, payload: dict, img: Optional[dict]) -> dict:
+def _tool_result(req_id: Any, payload: dict, img: dict | None) -> dict:
     text = _orjson.dumps(payload).decode("utf-8") if _orjson is not None else json.dumps(payload, ensure_ascii=False)
     content: list[dict] = [{"type": "text", "text": text}]
     if img is not None:
@@ -88,7 +93,7 @@ def _tool_result(req_id: Any, payload: dict, img: Optional[dict]) -> dict:
     return {"jsonrpc": "2.0", "id": req_id, "result": {"content": content, "isError": not payload.get("ok", True)}}
 
 
-def handle_jsonrpc(req: dict, runtime: FastCuRuntime) -> Optional[dict]:
+def handle_jsonrpc(req: dict, runtime: FastCuRuntime) -> dict | None:
     """Process a single JSON-RPC 2.0 request and return a response dict (or None for notifications)."""
     method = req.get("method")
     req_id = req.get("id")
@@ -127,7 +132,9 @@ def handle_jsonrpc(req: dict, runtime: FastCuRuntime) -> Optional[dict]:
         args = params.get("arguments") or {}
         try:
             if name == "cu_batch":
-                mutating_call = any(not is_step_read_only(st, _READ_ONLY_OPS, for_pause=True) for st in expand_repeat(args.get("steps") or []))
+                mutating_call = any(
+                    not is_step_read_only(st, _READ_ONLY_OPS, for_pause=True) for st in expand_repeat(args.get("steps") or [])
+                )
             else:
                 mutating_call = name in {
                     "cu_click",
@@ -189,7 +196,7 @@ def serve(runtime: FastCuRuntime, lines: Any, out: Any) -> None:
     state: dict[str, Any] = {"stops": 0, "running": None}
     dropped: set = set()  # request ids the client cancelled; they get no response
 
-    def send(resp: Optional[dict]) -> None:
+    def send(resp: dict | None) -> None:
         if resp is not None:
             with lock:
                 out.write(json.dumps(resp, ensure_ascii=False) + "\n")
