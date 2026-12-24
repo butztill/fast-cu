@@ -18,7 +18,7 @@ from typing import Iterable, Optional
 
 from . import settings
 from .capture import CACHE_DIR
-from .input_ctrl import KEY_ALIASES
+from .input_ctrl import KEY_ALIASES, split_combo
 
 # Set while a dialog is open, so a second fast-cu instance cannot click "Allow" for this one.
 CONFIRM_LOCK = CACHE_DIR / "CONFIRM"
@@ -147,7 +147,7 @@ class Policy:
         if is_enter(combo) and (keys & _CTRL or self.confirm_app(app_id, desktop)):
             return f"press {combo}" + (" with ctrl held" if keys & _CTRL and not key_names(combo) & _CTRL else "")
         if keys & _SHIFT and key_names(combo) & _DELETE:
-            return f"press shift+{combo.split('+')[-1].strip()} (permanent delete)"
+            return f"press shift+{split_combo(combo)[-1]} (permanent delete)"
         return None
 
     def _search(self, words: str, text: str) -> Optional[re.Match]:
@@ -170,7 +170,7 @@ class Policy:
 
 
 def key_names(combo: str) -> set[str]:
-    return {KEY_ALIASES.get(p, f"KEY_{p.upper()}") for p in (q.strip().lower() for q in combo.split("+")) if p}
+    return {KEY_ALIASES.get(p, f"KEY_{p.upper()}") for p in split_combo(combo)}
 
 
 def is_enter(combo: str) -> bool:

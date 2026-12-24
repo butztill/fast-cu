@@ -18,6 +18,6 @@ jobs:
         with:
           python-version: "3.12"
       # No KDE, PipeWire, gi, uinput or libfast_cu_eis.so: tests fake or skip those.
-      - run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-eng tesseract-ocr-deu fonts-dejavu-core
+      - run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-eng tesseract-ocr-deu fonts-dejavu-core libxkbcommon0 xkb-data
       - run: pip install numpy opencv-python-headless pillow evdev orjson pytest
       - run: python -m pytest -q
