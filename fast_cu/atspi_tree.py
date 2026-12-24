@@ -271,8 +271,11 @@ class AtSpiCache:
             pass
         return pid, name
 
-    def invoke_action(self, node: TreeNode, preferred: tuple[str, ...] = ("click", "press", "toggle", "activate")) -> dict:
-        """Invoke a native AT-SPI action on a cached node."""
+    def invoke_action(self, node: TreeNode, preferred: tuple[str, ...] = ("click", "press", "toggle", "activate"), only_preferred: bool = False) -> dict:
+        """Invoke a native AT-SPI action on a cached node.
+
+        `only_preferred` leaves out others, such as "SetFocus" or "Increase", which do not do what a click does.
+        """
         obj = node.raw_obj
         if obj is None:
             return {"ok": False, "error": "node has no live AT-SPI handle"}
@@ -287,11 +290,11 @@ class AtSpiCache:
                     if name == target:
                         ok = bool(action_iface.do_action(idx))
                         return {"ok": ok, "action": name, "method": "atspi"}
-            if names:
+            if names and not only_preferred:
                 idx, name = names[0]
                 ok = bool(action_iface.do_action(idx))
                 return {"ok": ok, "action": name, "method": "atspi"}
-            return {"ok": False, "error": "element has 0 AT-SPI actions"}
+            return {"ok": False, "error": "element has no AT-SPI action that clicks it" if names else "element has 0 AT-SPI actions"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -307,7 +310,8 @@ class AtSpiCache:
     ) -> list[TreeNode]:
         """Traverse AT-SPI2 tree (scoped to app_filter if given) and update cache.
 
-        `pid` also finds a program that calls itself something else than its window does. After `max_s` seconds the rest is left out.
+        `pid` picks one process: it may call itself something else than its window does, and several may have the same name.
+        Only if none has this id (as in a sandbox) does the name decide. After `max_s` seconds the rest is left out.
         `visible_only` reads just what is showing in the active window, so that big programs do not reach `max_nodes`.
         """
         Atspi = self._ensure_atspi()
@@ -451,15 +455,16 @@ class AtSpiCache:
         except Exception:
             app_count = 0
 
+        apps = []
         for idx in range(app_count):
             try:
                 app = desktop.get_child_at_index(idx)
                 app_name = (app.get_name() or "").strip()
             except Exception:
                 continue
-            owner = _toolkit(app)
-            if filt and filt not in app_name.casefold() and not (wanted_pid and owner[0] == wanted_pid):
-                continue
+            apps.append((idx, app, app_name, _toolkit(app)))
+        same_process = [a for a in apps if wanted_pid and a[3][0] == wanted_pid]
+        for idx, app, _name, owner in same_process or [a for a in apps if filt in a[2].casefold()]:
             _visit(app, f"{idx}", 0, *owner)
 
         self._last_nodes = nodes

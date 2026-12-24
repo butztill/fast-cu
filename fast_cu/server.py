@@ -21,10 +21,10 @@ import signal
 import subprocess
 import sys
 import threading
-from pathlib import Path
 from typing import Optional
 
 from . import kwin_bridge
+from .model_server import ModelServer
 from .rpc import handle_jsonrpc, serve  # noqa: F401  (handle_jsonrpc: public name)
 from .runtime import FastCuRuntime
 from .safety_watchdog import run_watchdog
@@ -43,42 +43,6 @@ def _spawn_overlay() -> Optional[subprocess.Popen]:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=os.environ.copy(),
-        )
-    except Exception:
-        return None
-
-
-def _maybe_spawn_llama() -> Optional[subprocess.Popen]:
-    """Auto-start fast-cu-llama alongside the MCP server when FAST_CU_VLM_BACKEND=llama and port is free."""
-    if os.environ.get("FAST_CU_VLM_BACKEND", "").strip().lower() != "llama":
-        return None
-    if os.environ.get("FAST_CU_NO_AUTO_LLAMA") == "1":
-        return None
-    launcher = Path(__file__).resolve().parent.parent / "fast-cu-llama"
-    if not launcher.exists():
-        return None
-    import socket
-    from urllib.parse import urlparse
-
-    url = os.environ.get("FAST_CU_VLM_URL", "http://127.0.0.1:11435/v1")
-    parsed = urlparse(url)
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or 11435
-    try:
-        with socket.create_connection((host, port), timeout=0.15):
-            return None  # already listening
-    except OSError:
-        pass
-    try:
-        env = os.environ.copy()
-        env.setdefault("FAST_CU_LLAMA_HOST", host)
-        env.setdefault("FAST_CU_LLAMA_PORT", str(port))
-        return subprocess.Popen(
-            [str(launcher)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
         )
     except Exception:
         return None
@@ -120,7 +84,8 @@ def main() -> None:
             name="fast-cu-takeover", daemon=True,
         ).start()
     overlay_proc = _spawn_overlay()
-    llama_proc = _maybe_spawn_llama()
+    model = ModelServer()
+    model.start()
     def _warm() -> None:  # each first use would otherwise pay ~2 s (watcher, two uinput devices)
         kwin_bridge.window_table_kwin()  # starts the focus watcher too
         runtime.uinput._ensure_open()
@@ -170,7 +135,7 @@ def main() -> None:
         stop_release.set()
         release_event.set()
         runtime.watchers.stop()
-        for proc in (watchdog_proc, overlay_proc, llama_proc):
+        for proc in (watchdog_proc, overlay_proc):
             if proc is not None and proc.poll() is None:
                 try:
                     proc.terminate()
@@ -180,6 +145,7 @@ def main() -> None:
                         proc.kill()
                     except Exception:
                         pass
+        model.stop()
         runtime.capture.stop()
         runtime.eis.stop()
         runtime.uinput.close()

@@ -107,18 +107,12 @@ class ClickMixin:
             and not args.get("below")
             and args.get("occurrence") is None
         ):
-            eff_filter = app_filter
-            if not eff_filter:
-                aw = deps.active_window_kwin() or {}
-                if isinstance(aw.get("window"), dict):
-                    aw = aw["window"]
-                eff_filter = aw.get("app_id") or None
-            nodes = self.atspi.snapshot(app_filter=eff_filter, interactive_only=True, visible_only=True) if eff_filter else []
+            nodes = self._visible_elements(app_filter)
             hits = self.atspi.find_semantic(text=query, nodes=nodes) if nodes else []
             if hits:
                 node = hits[0]
                 self._gate("click", label=str(node.name or ""), node=node)
-                act = self.atspi.invoke_action(node)
+                act = self.atspi.invoke_action(node, only_preferred=True)
                 if act.get("ok"):
                     return {"ok": True, "matched": node.name, "role": node.role, **act}
                 if node.bounds:
@@ -162,6 +156,14 @@ class ClickMixin:
             out["roi_fallback"] = roi_fallback
         return out
 
+    def _visible_elements(self, app_filter: Any) -> list:
+        """What the named program shows, or without a name the active one, to click on by name."""
+        if app_filter:
+            return self.atspi.snapshot(app_filter=str(app_filter), visible_only=True)
+        win = self._active_window()
+        app = str(win.get("app_id") or "")
+        return self.atspi.snapshot(app_filter=app, pid=int(win.get("pid") or 0), visible_only=True) if app else []
+
     def _smart_click(self, step: dict) -> dict:
         """Unified grounding cascade: AT-SPI -> ui_map (stable) -> OCR -> Icon -> Color -> Local VLM."""
         button = str(step.get("button", "left"))
@@ -188,13 +190,12 @@ class ClickMixin:
 
         # 1) AT-SPI (exact, fastest, 0 pixels)
         if self.atspi.available and text and button == "left" and count == 1 and not roi and dx == 0 and dy == 0:
-            eff_filter = step.get("app_filter") or (app_id if app_id and app_id != "global" else None)
-            nodes = self.atspi.snapshot(app_filter=eff_filter, interactive_only=True, visible_only=True) if eff_filter else []
+            nodes = self._visible_elements(step.get("app_filter") or step.get("app_id"))
             hits = self.atspi.find_semantic(text=text, nodes=nodes) if nodes else []
             if hits:
                 node = hits[0]
                 self._gate("click", label=str(node.name or ""), node=node)
-                act = self.atspi.invoke_action(node)
+                act = self.atspi.invoke_action(node, only_preferred=True)
                 if act.get("ok"):
                     return {"ok": True, "source": "atspi_action", "matched": node.name, "role": node.role, **act}
                 if node.bounds:
