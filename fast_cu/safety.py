@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import settings
 from .capture import CACHE_DIR
+from .quiet import ignored
 
 PAUSE_FILE = CACHE_DIR / "PAUSE"
 STATUS_FILE = CACHE_DIR / "STATUS.json"
@@ -63,7 +64,7 @@ class SafetyGuard:
                 mine = self._side_file(f"busy-{self.agent_pid}")
                 mine.touch() if busy else mine.unlink(missing_ok=True)
         except Exception:
-            pass
+            ignored("write the status")
 
     def acting(self, pid: int) -> bool:
         """Is this server sending input right now?"""
@@ -77,6 +78,7 @@ class SafetyGuard:
             data["paused"] = self.is_paused()
             return data
         except Exception:
+            ignored("read the status")
             return {"paused": self.is_paused(), "action": "idle", "detail": "", "busy": False, "ts": 0}
 
     # Running rules (cu_watch): each server lists its own, so the overlay can show them and stop them all.
@@ -246,7 +248,7 @@ class SafetyGuard:
         if self.is_paused():
             try:
                 reason = self._pause_file.read_text(encoding="utf-8").strip() or "paused by user"
-            except Exception:
+            except (OSError, ValueError):
                 reason = "paused by user"
             return {
                 "ok": False,

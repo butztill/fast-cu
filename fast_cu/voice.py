@@ -24,6 +24,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .quiet import ignored, setup_logging
+
 VOICE_DIR = Path.home() / ".local" / "share" / "fast-cu" / "voice"
 RATE = 16000
 MAX_SPEECH_S = 60.0  # then the microphone goes off by itself
@@ -152,6 +154,7 @@ class VoiceInput:
             self._mic.open()
             self._recognizer.start()
         except Exception:  # GStreamer and gi raise their own types
+            ignored("open the microphone")
             self._mic.close()
             return False
         self._take += 1
@@ -279,6 +282,7 @@ def install() -> None:
 
 
 def main() -> None:
+    setup_logging()
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "install":
         install()

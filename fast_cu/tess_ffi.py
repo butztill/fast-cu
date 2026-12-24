@@ -15,6 +15,8 @@ from typing import Any
 
 import numpy as np
 
+from .quiet import ignored
+
 _RIL_WORD = 3
 _OEM_LSTM_ONLY = 1
 _PSM_SPARSE_TEXT = 11
@@ -184,7 +186,7 @@ def _cleanup_engines() -> None:
                 try:
                     eng._lib.TessBaseAPIDelete(eng._api)
                 except Exception:
-                    pass
+                    ignored("free the Tesseract engine")
                 eng._ready = False
         _ENGINES.clear()
 

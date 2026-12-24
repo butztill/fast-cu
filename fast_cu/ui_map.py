@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 
 from .capture import CACHE_DIR
+from .quiet import ignored
 
 DEFAULT_MAP_PATH = CACHE_DIR / "ui_map.json"
 _MIN_STABLE_HITS = 2
@@ -71,6 +72,7 @@ def _decode_template(b64: str, size: int = _TEMPLATE_HALF * 2) -> np.ndarray | N
             return None
         return np.frombuffer(raw, dtype=np.uint8).reshape((size, size))
     except Exception:
+        ignored("decode the saved picture")
         return None
 
 
@@ -148,6 +150,7 @@ class UiMapStore:
                 if isinstance(raw, dict):
                     self._data = raw
         except Exception:
+            ignored("read the map of known places")
             self._data = {}
 
     def _save(self) -> None:
@@ -157,7 +160,7 @@ class UiMapStore:
             tmp.write_text(json.dumps(self._data, indent=2, sort_keys=True), encoding="utf-8")
             os.replace(tmp, self.path)
         except Exception:
-            pass
+            ignored("save the map of known places")
 
     @staticmethod
     def _norm_app(app_id: str) -> str:

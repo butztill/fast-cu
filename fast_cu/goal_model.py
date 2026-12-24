@@ -12,6 +12,7 @@ import numpy as np
 from . import local_vlm
 from .goal_commands import SYSTEM_PROMPT
 from .goal_screen import differs
+from .quiet import ignored
 
 # Small models say no too often. Measured with bench/goal_judge.py, GUI-Owl-1.5-4B: at most 0.28 for all but one of 117 unfinished states.
 DONE_IF_CLAIMED = 0.2  # enough if the model says itself that it is done
@@ -94,6 +95,7 @@ class GoalModel:
         try:
             answer, _ms, choice = self._ask(question, jpeg_b64, 8, min(self._timeout_s, 10.0), False, logprobs=True, top_logprobs=20)
         except Exception:
+            ignored("ask the model whether the goal is reached")
             return 0.0
         if (p := local_vlm._extract_p_yes(choice, 1.0)) is not None:
             return p

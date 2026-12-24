@@ -21,6 +21,7 @@ from .fast_start import EpochController, PrefetchManager
 from .icons import IconStore
 from .input_ctrl import UInputController
 from .policy import Policy
+from .quiet import ignored
 from .recorder import Recorder
 from .safety import SafetyGuard
 from .servo import CausalCorrelator
@@ -127,7 +128,7 @@ class RuntimeBase:
         try:
             self.uinput.release_all()
         except Exception:
-            pass
+            ignored("release the keys and buttons")
 
     def wait_for_user(self) -> str:
         """Block while the user is busy. Returns "" when they are done, otherwise what they are still doing."""
@@ -171,7 +172,7 @@ class RuntimeBase:
             )
             os.replace(tmp, p)
         except Exception:
-            pass
+            ignored("tell the bar about the cursor")
 
     def _active_window(self) -> dict:
         aw = deps.active_window_kwin() or {}
@@ -221,6 +222,7 @@ class RuntimeBase:
                     if wrect and len(wrect) == 4 and int(wrect[2]) > 0 and int(wrect[3]) > 0:
                         win_rect = {"x": int(wrect[0]), "y": int(wrect[1]), "w": int(wrect[2]), "h": int(wrect[3])}
                 except Exception:
+                    ignored("find the active window")
                     win_rect = None
             if win_rect is None:
                 win_rect = {"x": int(aw["x"]), "y": int(aw["y"]), "w": int(aw["w"]), "h": int(aw["h"])}
@@ -258,7 +260,7 @@ class RuntimeBase:
             try:
                 share_controls(True)  # it does not outlive a logout
             except Exception:
-                pass
+                ignored("switch the reading of controls on")
         win = self._active_window()
         app = str(win.get("app_id") or "")
         if not app or not self.atspi.available:

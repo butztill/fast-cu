@@ -10,6 +10,7 @@ import numpy as np
 from . import deps, local_vlm
 from .atspi_tree import TreeNode, compute_tree_diff, nodes_to_marks
 from .capture import CachedFrame
+from .quiet import ignored
 from .runtime_base import RuntimeBase
 from .vision import roi_edges
 
@@ -34,6 +35,7 @@ class ObserveMixin(RuntimeBase):
                 self.capture.wait_for_next(after_seq=0, timeout_s=1.5)
             return ok
         except Exception:
+            ignored("start the stream")
             return False
 
     def observe(self, args: dict) -> tuple[dict, dict | None]:

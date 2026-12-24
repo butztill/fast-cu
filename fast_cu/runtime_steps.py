@@ -10,6 +10,7 @@ import numpy as np
 
 from . import deps
 from .batch_helpers import window_hit, wrong_window
+from .quiet import ignored
 from .runtime_base import RuntimeBase
 from .schema import _READ_ONLY_OPS
 from .steps import dispatch_step
@@ -65,7 +66,7 @@ class StepMixin(RuntimeBase):
                 if wrect and len(wrect) == 4:
                     return list(wrect)
         except Exception:
-            pass
+            ignored("find the active window")
         return None
 
     def _eval_predicate(self, pred: dict, prev_img: np.ndarray | None = None) -> dict:

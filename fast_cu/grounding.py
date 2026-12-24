@@ -280,6 +280,7 @@ def detect_default_lang() -> str:
             _DEFAULT_LANG = "eng"
             _FALLBACK_LANG = None
     except Exception:
+        ignored("list the languages of Tesseract")
         _DEFAULT_LANG = "eng"
         _FALLBACK_LANG = None
     return _DEFAULT_LANG
@@ -394,7 +395,7 @@ def _run_tesseract_tophat_cached(
                 _OCR_FB_CACHE.popitem(last=False)
             return boxes
     except Exception:
-        pass
+        ignored("read text with the Tesseract library")
     img_bytes = _encode_pgm(proc_img)
     cmd = ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", "11", "-l", use_lang, "tsv"]
     try:
@@ -843,4 +844,5 @@ def tesseract_available() -> bool:
         r = subprocess.run(["tesseract", "--version"], capture_output=True, text=True, timeout=2.0, check=False)
         return r.returncode == 0
     except Exception:
+        ignored("run tesseract")
         return False

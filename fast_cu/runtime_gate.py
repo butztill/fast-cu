@@ -13,6 +13,7 @@ import numpy as np
 from . import deps, grounding, look
 from .batch_helpers import window_hit
 from .policy import MODIFIERS, Denied, is_browser, is_enter, key_names
+from .quiet import ignored
 from .recorder import read
 from .runtime_base import RuntimeBase
 from .safety import GHOST_CURSOR_PX
@@ -86,6 +87,7 @@ class GateMixin(RuntimeBase):
         try:
             picture, at = look.cut(cached.image, x, y)
         except Exception:  # only an extra look; the action is judged by the picture of the moment anyway
+            ignored("cut out the picture under the pointer")
             return
         if picture is not None:
             self._under_pointer = (x, y, picture, at)

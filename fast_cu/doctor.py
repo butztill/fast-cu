@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .quiet import setup_logging
+
 
 def checks() -> list[tuple[bool, bool, str, str]]:
     """(ok, required, what, how to fix)."""
@@ -61,6 +63,7 @@ def checks() -> list[tuple[bool, bool, str, str]]:
 
 
 def main() -> None:
+    setup_logging()
     failed = False
     for ok, required, what, fix in checks():
         mark = "ok  " if ok else ("FAIL" if required else "warn")

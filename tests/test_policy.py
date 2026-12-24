@@ -18,6 +18,23 @@ from fast_cu.policy import Denied, Policy
 from fast_cu.server import FastCuRuntime
 
 
+class TestPlaceOutsideTheScreen(unittest.TestCase):
+    """Nothing can be read there, but the check before an action has to survive it."""
+
+    def test_nothing_is_read_or_remembered(self):
+        rt = FastCuRuntime()
+        rt.capture.inject_frame(np.zeros((100, 200, 3), np.uint8))
+        rt.uinput.move_to = lambda *_a, **_k: {"ok": True}
+        rt.pointer_at = lambda: (190, 5)
+        rt.pointer_near = lambda _x, _y: (0, 0)
+        self.assertEqual(rt._read_at(500, 500).strip(), "")
+        self.assertEqual(rt._read_uncovered(500, 500).strip(), "")
+        self.assertEqual(rt._read_under_pointer(500, 500).strip(), "")
+        rt.pointer_near = lambda _x, _y: None
+        rt._remember_place("click", 500, 500, 0, 0)
+        self.assertIsNone(rt._under_pointer)
+
+
 class TestPolicy(unittest.TestCase):
     def _rt(self, app="konsole", **policy):
 

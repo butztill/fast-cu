@@ -18,6 +18,7 @@ from typing import Any
 
 from .batch_helpers import expand_repeat
 from .policy import Denied
+from .quiet import ignored
 
 SKILLS_DIR = Path.home() / ".local" / "share" / "fast-cu" / "skills"
 # Unused skills expire so one-off workflows do not pile up; pin with keep=true.
@@ -105,6 +106,7 @@ class SkillStore:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except Exception:
+                ignored("read a saved skill")
                 continue
             score = 0
             for trig in data.get("triggers") or []:
@@ -147,6 +149,7 @@ class SkillStore:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except Exception:
+                ignored("read a saved skill")
                 continue
             last = data.get("last_used")
             if not data.get("keep") and isinstance(last, (int, float)) and last < cutoff:
@@ -172,6 +175,7 @@ class SkillStore:
                     }
                 )
             except Exception:
+                ignored("read a saved skill")
                 continue
         return items
 

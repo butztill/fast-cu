@@ -23,6 +23,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 from . import settings
 from .accessibility import share_controls
 from .policy import Policy
+from .quiet import setup_logging
 from .safety import SafetyGuard
 
 APP_ID = "dev.fastcu.Settings"
@@ -308,6 +309,7 @@ class SettingsWindow(Gtk.ApplicationWindow):
 
 
 def main() -> None:
+    setup_logging()
     GLib.set_prgname(APP_ID)  # the window's app_id on Wayland
     app = Gtk.Application(application_id=APP_ID)
     # a second start only raises the window that is already open

@@ -160,6 +160,7 @@ When a task is done, the agent calls `cu_skill_save` with a name. fast-cu rememb
 | `FAST_CU_NO_OVERLAY` / `FAST_CU_NO_TAKEOVER` / `FAST_CU_NO_AUTO_LLAMA` | Disable overlay pill / evdev watchdog / automatic `llama-server` spawn |
 | `FAST_CU_POLICY` / `FAST_CU_SETTINGS` | Other places for `policy.toml` and `settings.json` |
 | `FAST_CU_MONITOR_ALL` | Set `1` to watch virtual mice in addition to physical `evdev` mice |
+| `FAST_CU_DEBUG` | Set `1` to write the errors that fast-cu works around (a window that has just closed, a missing library) to stderr, where MCP clients keep the log |
 | `FAST_CU_EVAL_DIR` | Screenshot directory for `bench/vlm_eval.py` |
 
 ## Emergency Pause & Live Overlay

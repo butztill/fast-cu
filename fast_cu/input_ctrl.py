@@ -15,7 +15,7 @@ from collections.abc import Callable
 from typing import Any
 
 from . import keymap
-from .quiet import quietly
+from .quiet import ignored, quietly
 from .timing import PROFILES, Timing
 
 UINPUT_MAX = 65535
@@ -305,6 +305,7 @@ class UInputController:
                 return False
             data = json.loads(proc.stdout)
         except Exception:
+            ignored("read the screen layout with kscreen-doctor")
             return False
 
         outputs = [o for o in data.get("outputs", []) if o.get("connected") and o.get("enabled")]
@@ -587,7 +588,7 @@ class UInputController:
                 self._pen_ui.write(e.EV_KEY, e.BTN_TOOL_PEN, 0)
                 self._pen_ui.syn()
             except Exception:
-                pass
+                ignored("lift the pen")
         self.last_click_ts = time.monotonic()
         if post_s > 0 and not cancelled:
             time.sleep(post_s)
@@ -834,7 +835,7 @@ class UInputController:
                     self._rel_ui.write(e.EV_KEY, btn_code, 0)
                     self._rel_ui.syn()
                 except Exception:
-                    pass
+                    ignored("release the mouse button")
                 self._held_rel_btns.discard(btn_code)
         self.last_click_ts = time.monotonic()
         if cancelled:
@@ -885,7 +886,7 @@ class UInputController:
                 self._rel_ui.write(e.EV_KEY, btn_code, 0)
                 self._rel_ui.syn()
             except Exception:
-                pass
+                ignored("release the mouse button")
             self._held_rel_btns.discard(btn_code)
 
         if out.get("cancelled"):
@@ -1147,7 +1148,7 @@ class UInputController:
                 self._ui.write(e.EV_KEY, btn_code, 0)
                 self._ui.syn()
             except Exception:
-                pass
+                ignored("release the mouse button")
         self.last_click_ts = time.monotonic()
         if post_s > 0 and not cancelled:
             time.sleep(post_s)
@@ -1307,7 +1308,7 @@ class UInputController:
                 try:
                     self._eis.key(c, False)
                 except Exception:
-                    pass
+                    ignored("release a key over EIS")
         e = self._ecodes
         if e is None:
             self._held_ui_keys.clear()
@@ -1320,7 +1321,7 @@ class UInputController:
                         dev.write(e.EV_KEY, c, 0)
                     dev.syn()
                 except Exception:
-                    pass
+                    ignored("release the keys")
             self._held_ui_keys.clear()
         if self._rel_ui is not None and self._held_rel_btns:
             try:
@@ -1328,7 +1329,7 @@ class UInputController:
                     self._rel_ui.write(e.EV_KEY, b, 0)
                 self._rel_ui.syn()
             except Exception:
-                pass
+                ignored("release the mouse buttons")
             self._held_rel_btns.clear()
 
     def close(self) -> None:
@@ -1337,17 +1338,17 @@ class UInputController:
             try:
                 self._ui.close()
             except Exception:
-                pass
+                ignored("close the virtual keyboard")
             self._ui = None
         if self._rel_ui is not None:
             try:
                 self._rel_ui.close()
             except Exception:
-                pass
+                ignored("close the virtual mouse")
             self._rel_ui = None
         if self._pen_ui is not None:
             try:
                 self._pen_ui.close()
             except Exception:
-                pass
+                ignored("close the virtual pen")
             self._pen_ui = None

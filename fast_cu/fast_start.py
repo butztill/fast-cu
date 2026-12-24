@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .capture import CACHE_DIR
-from .quiet import quietly
+from .quiet import ignored, quietly
 from .vision import roi_edges
 
 HIGHLIGHT_FILE = CACHE_DIR / "highlight_state.json"
@@ -230,6 +230,7 @@ def compute_frame_sig(cached: Any, win_rect: dict[str, Any] | None = None) -> st
             return None
         return hashlib.blake2b(bytes(memoryview(gray)), digest_size=8).hexdigest()
     except Exception:
+        ignored("sum up the picture")
         return None
 
 
@@ -566,5 +567,5 @@ def write_highlight(
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
     except Exception:
-        pass
+        ignored("save the highlight")
     return {"ok": True, "highlighted": True, "rect": clean_rect, "label": payload["label"], "read_only": True}

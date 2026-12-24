@@ -10,6 +10,7 @@ from unittest.mock import patch
 import numpy as np
 from helpers import watching_runtime
 
+from fast_cu import deps
 from fast_cu.fast_start import is_optimistic_safe
 
 
@@ -182,6 +183,16 @@ class TestWaitAndWatch(unittest.TestCase):
         self._look(rt, 1)
         self.assertEqual(rt.watchers.events, [])
         self.assertEqual(len(rt.watchers.list()), 1)
+
+    def test_background_match_is_dropped_when_kwin_stops_answering(self):
+        rt = watching_runtime()
+        self._desktop(rt, {"app_id": "konsole"}, {"app_id": "firefox", "active": True, "x": 50})
+        rt.handle_tool("cu_watch", {"name": "w", "require_window": "konsole", "when": {"text": "Fehler"}})
+        windows = deps.window_table_kwin()
+        with patch("fast_cu.deps.window_table_kwin", side_effect=[windows, None, None, None]):
+            self._look(rt, 1)
+        self.assertEqual(rt.watchers.events, [])
+        self.assertEqual(len(rt.watchers.list()), 1)  # it goes on when KWin is back
 
     def test_rule_with_steps_never_acts_in_the_background(self):
         rt = watching_runtime()

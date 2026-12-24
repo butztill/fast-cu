@@ -15,6 +15,7 @@ from fast_cu import agent_loop, local_vlm
 from fast_cu.agent_loop import run_local_goal
 from fast_cu.agent_plan import parse_plan_steps, run_local_plan
 from fast_cu.atspi_tree import AtSpiCache, TreeNode
+from fast_cu.capture import PipeWireFrameCache
 from fast_cu.controls import Control, asks_to_open, at, awaited_text, field_beside, meant, named, new_name
 from fast_cu.goal_commands import map_action_to_step, parse_agent_action, parse_review
 from fast_cu.grounding import OcrMatch, tesseract_available
@@ -520,6 +521,28 @@ class TestGoal(unittest.TestCase):
             with patch.object(FastCuRuntime, "_active_window", lambda _rt, win=window: dict(win)):
                 res, steps, _, _ = self._run_goal_on_folder(lambda _image, r=replies: next(r), "Open the folder Fotos", _react)
             self.assertEqual((res["status"], [s.get("combo", s["op"]) for s in steps]), ("done", wanted))
+
+    def test_goal_ends_when_the_screen_goes_while_a_folder_opens(self):
+        replies = iter([{"op": "click", "x": 187, "y": 275}] + [{"op": "stuck"}] * 5)
+        clicked, ended = [], []
+
+        def _react(step):
+            clicked.append(step)
+            return 20
+
+        def _window(_rt):  # asked for its title right before the second look at the screen
+            if clicked:
+                ended.append(True)
+            return {"caption": "test"}
+
+        real = PipeWireFrameCache.get_latest
+        with (
+            patch.object(PipeWireFrameCache, "get_latest", lambda capture: None if ended else real(capture)),
+            patch.object(FastCuRuntime, "_active_window", _window),
+        ):
+            res, steps, _, _ = self._run_goal_on_folder(lambda _image: next(replies), "Open the folder Fotos", _react)
+        self.assertEqual([s["op"] for s in steps], ["click"])
+        self.assertFalse(res["ok"])
 
     def test_goal_stops_at_the_text_it_waits_for(self):
         def _program(rt, step):

@@ -10,6 +10,7 @@ import numpy as np
 from . import deps, kwin_bridge
 from .batch_helpers import window_hit, wrong_window
 from .grounding import SURE_SCORE
+from .quiet import ignored
 from .runtime_base import RuntimeBase
 from .servo import servo_drag, servo_hold_until, servo_scroll_to
 
@@ -315,7 +316,7 @@ class ClickMixin(RuntimeBase):
                 if pos2 is not None:
                     cx, cy = int(pos2[0]), int(pos2[1])
             except Exception:
-                pass
+                ignored("wait for a newer cursor position")
         if ww > 0 and wh > 0 and not (wx <= cx < wx + ww and wy <= cy < wy + wh):
             return {
                 "ok": False,

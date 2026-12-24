@@ -25,6 +25,7 @@ gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gdk, GLib, Gtk, GtkLayerShell
 
 from .capture import CACHE_DIR
+from .quiet import ignored, setup_logging
 from .safety import GHOST_CURSOR_PX, SafetyGuard
 from .voice import VoiceInput
 from .voice import installed as voice_installed
@@ -102,7 +103,7 @@ def _load_pos() -> tuple[int, int] | None:
             data = json.loads(POS_FILE.read_text(encoding="utf-8"))
             return max(0, int(data["left"])), max(0, int(data["top"]))
     except Exception:
-        pass
+        ignored("read the place of the bar")
     return None
 
 
@@ -111,7 +112,7 @@ def _save_pos(left: int, top: int) -> None:
         POS_FILE.parent.mkdir(parents=True, exist_ok=True)
         POS_FILE.write_text(json.dumps({"left": int(left), "top": int(top)}), encoding="utf-8")
     except Exception:
-        pass
+        ignored("save the place of the bar")
 
 
 class FastCuLayerOverlay(Gtk.Window):
@@ -504,7 +505,7 @@ def _read_cursor_event() -> dict | None:
         if p.exists():
             return json.loads(p.read_text(encoding="utf-8"))
     except Exception:
-        pass
+        ignored("read the state of the cursor")
     return None
 
 
@@ -541,7 +542,7 @@ class FastCuGhostCursor(Gtk.Window):
             GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.LEFT, True)
             self._use_layer = True
         except Exception:
-            pass
+            ignored("put the ghost cursor above the windows")
 
         area = Gtk.DrawingArea()
         area.set_size_request(self._size, self._size)
@@ -559,7 +560,7 @@ class FastCuGhostCursor(Gtk.Window):
             empty = cairo.Region()
             self.input_shape_combine_region(empty)
         except Exception:
-            pass
+            ignored("let clicks through the ghost cursor")
 
     def _on_draw(self, _widget, cr) -> bool:
         import cairo
@@ -627,6 +628,7 @@ class FastCuGhostCursor(Gtk.Window):
 def main() -> None:
     import os
 
+    setup_logging()
     # Every server starts an overlay. Only one may answer the shortcuts, or two would record; the others wait their turn.
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     only_one = open(CACHE_DIR / "overlay.lock", "w")  # noqa: SIM115  (locked until the program ends)

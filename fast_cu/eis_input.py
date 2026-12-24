@@ -19,7 +19,7 @@ import threading
 from pathlib import Path
 
 from .portal import KEYBOARD_AND_POINTER, UNTIL_REVOKED, Portal, PortalError
-from .quiet import quietly
+from .quiet import ignored, quietly
 
 _BTN_CODES = {
     "left": 0x110,  # BTN_LEFT
@@ -66,6 +66,7 @@ def _load_shim() -> ctypes.CDLL | None:
         lib.fc_eis_close.restype = None
         return lib
     except Exception:
+        ignored("load the input library")
         return None
 
 

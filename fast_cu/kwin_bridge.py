@@ -19,7 +19,7 @@ import threading
 import time
 from pathlib import Path
 
-from .quiet import ignored, quietly
+from .quiet import ignored, quietly, setup_logging
 
 # Per process: a shared name let every other fast-cu process (diagnostics, tests) unload the server's watcher from KWin.
 _WATCH_SCRIPT_NAME = f"fast_cu_focus_watch_{os.getpid()}"
@@ -355,6 +355,7 @@ def _on_table_report(raw: str) -> None:
     try:
         win = json.loads(raw)
     except Exception:
+        ignored("read the report on a window")
         return
     if win.get("ready"):
         _TABLE_READY.set()
@@ -436,6 +437,7 @@ def screen_locked() -> bool:
         )
         return bool(res.unpack()[0])
     except Exception:
+        ignored("ask whether the screen is locked")
         return False
 
 
@@ -476,6 +478,7 @@ def list_windows_kwin(timeout_s: float = 1.5) -> list[dict]:
     try:
         bus, iface_info, _Gio, GLib = _get_bus_and_iface()
     except Exception:
+        ignored("reach the session bus")
         return []
 
     sender = bus.get_unique_name()
@@ -538,7 +541,7 @@ callDBus("{sender}", "{obj_path}", "dev.fastcu.WindowSink", "Report", JSON.strin
             try:
                 Path(script_path).unlink(missing_ok=True)
             except Exception:
-                pass
+                ignored("delete the script file")
 
     raw = result_box["data"]
     if not raw:
@@ -546,11 +549,13 @@ callDBus("{sender}", "{obj_path}", "dev.fastcu.WindowSink", "Report", JSON.strin
     try:
         return json.loads(raw)
     except Exception:
+        ignored("read the list of windows")
         return []
 
 
 def main() -> None:
     """Print the open windows as JSON. The settings window asks this way: a watcher thread would share GTK's main loop."""
+    setup_logging()
     print(json.dumps(list_windows_kwin()))
 
 

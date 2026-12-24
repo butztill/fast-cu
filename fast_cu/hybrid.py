@@ -6,6 +6,8 @@ import os
 import shutil
 import subprocess
 
+from .quiet import ignored
+
 COMMAND_PALETTES: dict[str, dict] = {
     "kde": {"combo": "ctrl+alt+i", "note": "KDE Command Bar (Dolphin, Kate, Konsole, Okular, etc.)"},
     "krunner": {"combo": "alt+space", "note": "KRunner launcher / calculator / window switcher"},
@@ -81,6 +83,7 @@ def clipboard_get() -> dict:
         )
         return {"ok": True, "output": str(res.unpack()[0])}
     except Exception:
+        ignored("read the clipboard over D-Bus")
         qdbus = _qdbus_bin()
         if not qdbus:
             return {"ok": False, "error": "klipper D-Bus unavailable and qdbus not found"}
@@ -103,6 +106,7 @@ def clipboard_set(text: str) -> dict:
         )
         return {"ok": True, "output": ""}
     except Exception:
+        ignored("set the clipboard over D-Bus")
         qdbus = _qdbus_bin()
         if not qdbus:
             return {"ok": False, "error": "klipper D-Bus unavailable and qdbus not found"}

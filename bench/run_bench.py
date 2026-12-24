@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT))
 
 from fast_cu.atspi_tree import TreeNode, compute_tree_diff
 from fast_cu.grounding import find_text_in_image, ocr_extract_marks
+from fast_cu.policy import Policy
 from fast_cu.safety import SafetyGuard
 from fast_cu.server import FastCuRuntime
 from fast_cu.vision import compute_dirty_rect, crop_rect, encode_jpeg_base64, wait_until_settled
@@ -223,6 +224,7 @@ def bench_atspi_tree_diff() -> dict:
 def bench_safety_mid_batch_abort() -> dict:
     with tempfile.TemporaryDirectory() as td:
         rt = FastCuRuntime()
+        rt.policy = Policy(allow_unguarded=True)
         rt.safety = SafetyGuard(Path(td) / "PAUSE", Path(td) / "STATUS.json")
         executed = []
         orig_exec = rt.execute_step

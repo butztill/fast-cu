@@ -17,6 +17,8 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
+from .quiet import ignored
+
 _TTL_S = 2.0  # the user may switch layouts; asking again takes about a millisecond
 _RETRY_S = 60.0  # nobody answered
 _TIMEOUT_S = 0.3
@@ -50,6 +52,7 @@ def find(char: str) -> Key | None:
                 _active = _active_layout() if len(_layouts) > 1 else 0
                 _expires = time.monotonic() + _TTL_S
             except Exception:  # no Wayland, no libxkbcommon or an unexpected answer: the caller has a fallback
+                ignored("read the keymap of the desktop")
                 _layouts, _keymap, _expires = [], b"", time.monotonic() + _RETRY_S
         return _layouts[_active].get(char) if _active < len(_layouts) else None
 
@@ -109,6 +112,7 @@ def _active_layout() -> int:
     try:
         return active_keyboard_layout()
     except Exception:  # not KDE: the first layout is the likeliest
+        ignored("find the active keyboard layout")
         return 0
 
 

@@ -19,6 +19,7 @@ from pathlib import Path
 from . import settings
 from .capture import CACHE_DIR
 from .input_ctrl import KEY_ALIASES, split_combo
+from .quiet import ignored
 
 # Set while a dialog is open, so a second fast-cu instance cannot click "Allow" for this one.
 CONFIRM_LOCK = CACHE_DIR / "CONFIRM"
@@ -240,6 +241,7 @@ def ask_user(message: str, timeout_s: int) -> bool:
             == 0
         )
     except Exception:
+        ignored("ask the user with zenity")
         return False
 
 

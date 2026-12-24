@@ -17,7 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .quiet import ignored, quietly
+from .quiet import ignored, quietly, setup_logging
 from .safety import DEFAULT_TAKEOVER_COUNTS, PAUSE_FILE, STATUS_FILE, SafetyGuard
 
 _SCAN_EVERY_S = 2.0
@@ -175,6 +175,7 @@ def run_watchdog(
 
 
 def main() -> int:
+    setup_logging()
     parser = argparse.ArgumentParser(description="fast-cu standalone safety watchdog")
     parser.add_argument("--pid", type=int, required=True, help="Parent MCP server PID")
     parser.add_argument("--threshold", type=int, default=DEFAULT_TAKEOVER_COUNTS)

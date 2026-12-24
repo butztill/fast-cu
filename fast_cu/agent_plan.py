@@ -99,7 +99,7 @@ def parse_plan_steps(raw: str) -> list[dict[str, Any]] | None:
     for cand in candidates:
         try:
             obj = json.loads(cand)
-        except Exception:
+        except (ValueError, RecursionError):
             continue
         valid = _validate_plan_list(obj, depth=0)
         if valid is not None:

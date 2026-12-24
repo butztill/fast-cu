@@ -12,7 +12,7 @@ from typing import Any, TextIO
 
 try:
     import orjson as _orjson
-except Exception:
+except ImportError:
     _orjson = None  # type: ignore[assignment]
 
 from . import __version__, local_vlm

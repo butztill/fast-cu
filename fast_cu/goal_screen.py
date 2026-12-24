@@ -12,6 +12,7 @@ import numpy as np
 
 from . import grounding, vision
 from .goal_commands import QUOTED
+from .quiet import ignored
 
 _CHANGED_PIXELS = 40  # a ticked box is about 100 pixels, a blinking text cursor up to 40
 _MAX_READ_AREA = 0.4  # part of the picture that is read after a change; a whole new page takes too long and is seen anyway
@@ -44,6 +45,7 @@ def ocr_labels_hint(image: np.ndarray, max_labels: int = 20) -> str:
                 break
         return ", ".join(seen)
     except Exception:
+        ignored("read the text for the model")
         return ""
 
 
@@ -70,6 +72,7 @@ def text_change(before: np.ndarray, after: np.ndarray) -> list[str]:
     try:
         old, new = (grounding.extract_text_lines(read_words(image[part]), min_conf=0.0) for image in (before, after))
     except Exception:
+        ignored("read the changed lines")
         return []
 
     def _key(line: str) -> str:  # a line that only moved is often read a little differently
@@ -124,6 +127,7 @@ def texts_near(image: np.ndarray, x: int, y: int, reach: int) -> list[tuple[str,
         seen = [b[1:5] for b in boxes]
         boxes += [b for b in read_words(crop, zoom=1) if not any(grounding._overlaps(b[1:5], s) for s in seen)]
     except Exception:
+        ignored("read the text beside the target")
         return []
     phrases: list[list[tuple]] = []
     for b in sorted((b for b in boxes if re.search(r"\w\w|\d", b[0])), key=lambda b: b[1]):
@@ -155,6 +159,7 @@ def way_out(image: np.ndarray, x: int, y: int, goal: str) -> str:
             b[0].strip(" |[](){}<>_.,:;!?\"'") for b in grounding._run_tesseract_cached(image, lang="auto", min_conf=50.0, timeout_s=1.5)
         ]
     except Exception:
+        ignored("read the label of the target")
         return general
     named = list(dict.fromkeys(w for w in words if w.casefold() in wanted and w.casefold() not in hit))[:4]
     if hints := list(dict.fromkeys([*named, *hints])):
@@ -175,6 +180,7 @@ def is_same_button(before: np.ndarray, now: np.ndarray, button: str) -> bool:
     try:
         return len(grounding.find_text_in_image(now, button)) <= len(grounding.find_text_in_image(before, button))
     except Exception:
+        ignored("count the button after the click")
         return True
 
 
@@ -192,6 +198,7 @@ def is_another_row(before: np.ndarray, button: str, beside: str, goal: str, by_t
         try:
             return len(grounding.find_text_in_image(before, button)) > 1
         except Exception:
+            ignored("look for a second button")
             return True
     names = {w.casefold() for w in re.findall(r"\w{3,}", beside)}
     if not names or names & {w.casefold() for w in re.findall(r"\w{3,}", goal)}:
@@ -203,6 +210,7 @@ def is_another_row(before: np.ndarray, button: str, beside: str, goal: str, by_t
             for w in re.findall(r"\w{3,}", b[0])
         }
     except Exception:
+        ignored("read the words before the click")
         return True
     return bool(names & words)
 
@@ -228,6 +236,7 @@ def other_target(image: np.ndarray, button: str, beside: str, goal: str, by_text
             return "", False
         visible = any(grounding.find_text_in_image(image, n) for n in names)
     except Exception:
+        ignored("count the buttons with the same label")
         return "", False
     # Without words beside the button, the name may stand above it.
     return ("", False) if visible and not beside and not by_text else (names[0], visible)

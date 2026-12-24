@@ -18,6 +18,7 @@ from . import controls, goal_screen, grounding, local_vlm, policy
 from .goal_commands import QUOTED, described, map_action_to_step, parse_agent_action, parse_review, signature, spelled
 from .goal_model import CLEARLY_DONE, DONE_IF_CLAIMED, LIKELY_DONE, ChatFn, GoalModel, on_off
 from .goal_screen import FIELD_REACH, NEW_TEXT, SELECT_CHANGE, differs, is_small_change
+from .quiet import ignored
 
 if TYPE_CHECKING:
     from .runtime_base import RuntimeBase
@@ -301,6 +302,7 @@ class GoalRun:
         try:
             return list(self.rt.visible_controls())
         except Exception:
+            ignored("read the controls of the window")
             return None
 
     def _shown_now(self, control: controls.Control) -> controls.Control | None:
@@ -311,6 +313,7 @@ class GoalRun:
         try:
             return str(self.rt._active_window().get("caption") or "")
         except Exception:
+            ignored("read the title of the window")
             return ""
 
     def _title_names(self, entry: str, before: str) -> bool:
@@ -354,6 +357,7 @@ class GoalRun:
                 return True
             return any(_found(t) for t, *_ in goal_screen.read_words(picture))
         except Exception:
+            ignored("check whether the action worked")
             return False
 
     # --- what the last action did ---
@@ -462,7 +466,7 @@ class GoalRun:
             later = self._picture_now()
             if self._shown_now(now) is None or not is_small_change(before, later, SELECT_CHANGE):
                 raise _LookAgain  # the same, in a program that keeps its list or its title
-        if self._stopped():
+        if self._stopped() or self.rt.capture.get_latest() is None:  # never press Enter without seeing the screen
             raise _LookAgain
         self._press_on_entry(now.name, new_name)
         raise _LookAgain

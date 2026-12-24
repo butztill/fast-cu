@@ -124,7 +124,7 @@ def parse_agent_action(raw: str) -> dict[str, Any] | None:
     for cand in candidates:
         try:
             obj = json.loads(cand)
-        except Exception:
+        except (ValueError, RecursionError):
             continue
         if isinstance(obj, dict):
             op = str(obj.get("op", "")).strip().lower()

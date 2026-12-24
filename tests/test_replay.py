@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import tempfile
 import threading
@@ -15,7 +16,18 @@ from evdev import ecodes
 from PIL import Image, ImageDraw, ImageFont
 
 from fast_cu import grounding, look
-from fast_cu.recorder import CHANGED, Entry, _is_shown, _portable, _short_runs, _typed_places, _without_secrets, changed_pixels
+from fast_cu.recorder import (
+    CHANGED,
+    Entry,
+    _is_shown,
+    _portable,
+    _short_runs,
+    _typed_places,
+    _without_secrets,
+    changed_pixels,
+    pack,
+    unpack,
+)
 from fast_cu.runtime import FastCuRuntime
 from fast_cu.settings import NEVER
 from fast_cu.skills import SkillStore
@@ -690,6 +702,11 @@ def _button(text: str, fill=(30, 110, 220), at=(300, 100), pointer: bool = False
 
 @unittest.skipUnless(grounding.tesseract_available() and Path(_FONT).exists(), "needs tesseract and DejaVu Sans")
 class TestLook(unittest.TestCase):
+    def test_damaged_picture_is_reported(self):
+        self.assertEqual(unpack(pack(np.full((4, 6), 7, np.uint8))).shape, (4, 6))
+        with self.assertRaisesRegex(ValueError, "damaged"):
+            unpack(base64.b64encode(b"no picture").decode())
+
     def test_same_shape_with_another_text_is_another_button(self):
         for fill in ((30, 110, 220), (225, 228, 232), (50, 54, 60)):
             for text, other in (("Allow", "Deny"), ("Save", "Send"), ("OK", "No"), ("Invoice 2024", "Invoice 2021")):
