@@ -6,6 +6,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import types
 import unittest
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from fast_cu import kwin_bridge
+from fast_cu import kwin_bridge, settings
 from fast_cu.atspi_tree import AtSpiCache
 from fast_cu.capture import PipeWireFrameCache
 from fast_cu.kwin_bridge import focus_window_kwin  # by name: test_core replaces it in its module
@@ -180,6 +181,24 @@ class TestVisibleControls(_PointerTest):
              patch.object(self.rt, "_active_window", return_value={"app_id": "org.kde.program", "pid": 42}):
             found = self.rt.visible_controls()
         self.assertEqual([(c.name, c.box) for c in found], [("OK", (1463, 100, 100, 30))])
+
+
+class TestSharedControlsSetting(_PointerTest):
+    def test_programs_are_asked_to_share_only_if_the_user_wants_it(self):
+        with patch.object(self.rt, "_active_window", return_value={}), patch("fast_cu.runtime.share_controls", side_effect=OSError) as share:
+            for wanted, calls in ((False, 0), (True, 1), (True, 1)):
+                with patch("fast_cu.runtime.settings.load", return_value=settings.Settings(controls=wanted)):
+                    self.assertEqual(self.rt.visible_controls(), [])
+                self.assertEqual(share.call_count, calls)
+
+    def test_the_choice_is_saved_and_missing_in_old_files(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", FAST_CU_SETTINGS=f"{folder}/settings.json"):
+            settings.save(settings.Settings(controls=True))
+            self.assertTrue(settings.load().controls)
+            old = {"apps": {}, "quiet_s": 3.0}
+            key = settings._key_path().read_bytes()
+            settings.path().write_text(json.dumps({**old, "signature": settings._sign(old, key)}))
+            self.assertEqual((settings.load().controls, settings.load().error), (False, ""))
 
 
 class TestCopiedImage(_PointerTest):

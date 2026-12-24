@@ -21,6 +21,7 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
 from . import settings
+from .accessibility import share_controls
 from .policy import Policy
 from .safety import SafetyGuard
 
@@ -103,6 +104,16 @@ class SettingsWindow(Gtk.ApplicationWindow):
         self._quiet.connect("value-changed", self._on_quiet)
         wait.pack_start(self._quiet, False, False, 0)
         page.pack_start(wait, False, False, 0)
+
+        read = Gtk.Box(spacing=10)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        text.pack_start(_label("Knöpfe und Schalter der Programme lesen"), False, False, 0)
+        text.pack_start(_label("Der Agent trifft besser. Schaltet dafür die Barrierefreiheit für alle Programme ein.", "detail", wrap=True), False, False, 0)
+        read.pack_start(text, True, True, 0)
+        self._controls = Gtk.Switch(valign=Gtk.Align.CENTER, active=self._settings.controls)
+        self._controls.connect("notify::active", self._on_controls)
+        read.pack_start(self._controls, False, False, 0)
+        page.pack_start(read, False, False, 0)
         page.pack_start(Gtk.Separator(), False, False, 4)
 
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -236,6 +247,13 @@ class SettingsWindow(Gtk.ApplicationWindow):
     def _on_quiet(self, spin: Gtk.SpinButton) -> None:
         self._save(quiet_s=spin.get_value())
 
+    def _on_controls(self, switch: Gtk.Switch, _param: object) -> None:
+        self._save(controls=switch.get_active())
+        try:
+            share_controls(switch.get_active())
+        except GLib.Error as exc:
+            print(f"fast-cu: accessibility could not be switched: {exc}", file=sys.stderr)
+
     def _on_reset(self, _btn: Gtk.Button) -> None:
         self._save(apps={}, quiet_s=settings.QUIET_S)
         self._quiet.set_value(settings.QUIET_S)
@@ -255,6 +273,7 @@ class SettingsWindow(Gtk.ApplicationWindow):
         self._reset_btn.set_visible(bool(self._settings.error))
         self._list.set_sensitive(not self._settings.error)
         self._quiet.set_sensitive(not self._settings.error)
+        self._controls.set_sensitive(not self._settings.error)
 
     # The agent holds still while the user is in here.
 

@@ -60,6 +60,7 @@ _MAX_READ_AREA = 0.4  # part of the picture that is read after a change; a whole
 _MAX_ZOOM_PIXELS = 300_000
 _LINE_PAD = 250
 _FIELD_REACH = 40  # how far above or below a click its text cursor can be
+_SMALL_CHANGE = 0.02  # part of the picture
 _FRAME = 6  # thickest line that marks the field with the focus
 _MAX_NEW_TEXT = 160
 _CIRCLE_STEPS = 8  # how far back the same action on the same picture counts as going in circles
@@ -329,7 +330,7 @@ def _click_effect(before: np.ndarray, after: np.ndarray, x: int, y: int) -> str:
 
     A field with the focus has a thin frame, a text cursor, or both.
     """
-    if before.shape != after.shape or vision.count_changed_pixels(before, after, 12) > 0.02 * before.shape[0] * before.shape[1]:
+    if not _is_small_change(before, after):
         return ""
     boxes, _is_frame = _changed_parts(before, after)
     # The program may redraw the text around the field a little differently, so other changes do not matter here.
@@ -404,6 +405,11 @@ def _is_same_button(before: np.ndarray, now: np.ndarray, button: str) -> bool:
         return len(grounding.find_text_in_image(now, button)) <= len(grounding.find_text_in_image(before, button))
     except Exception:
         return True
+
+
+def _is_small_change(before: np.ndarray, after: np.ndarray) -> bool:
+    """True if hardly more than an entry changed, as when it is selected. A page that opened changes much more."""
+    return before.shape == after.shape and vision.count_changed_pixels(before, after, 12) <= _SMALL_CHANGE * before.shape[0] * before.shape[1]
 
 
 def _is_another_row(before: np.ndarray, button: str, beside: str, goal: str, by_text: bool) -> bool:
@@ -789,7 +795,7 @@ def run_local_goal(
                 if now is not None and now.on != pressed_control.on:
                     last_effect = f'"{now.name}" is now {"on" if now.on else "off"}'
                     history.append(last_effect)
-            if pressed_control is not None and pressed_control.is_entry and changed_since_check and controls.same(_controls(work), pressed_control):
+            if pressed_control is not None and pressed_control.is_entry and changed_since_check and _is_small_change(previous, work) and controls.same(_controls(work), pressed_control):
                 extra_warning = extra_warning or f'"{pressed_control.name}" is only selected now. key enter opens it, key f2 renames it.'
             pressed_control = None
             if effect == "field":

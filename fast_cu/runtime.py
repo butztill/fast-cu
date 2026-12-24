@@ -13,7 +13,8 @@ from typing import Any, Optional
 
 import numpy as np
 
-from . import __version__, controls, deps, grounding, kwin_bridge, look
+from . import __version__, controls, deps, grounding, kwin_bridge, look, settings
+from .accessibility import share_controls
 from .atspi_tree import AtSpiCache
 from .batch_helpers import window_hit
 from .capture import PipeWireFrameCache
@@ -55,6 +56,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         except ValueError:
             target_fps = 144
         self.capture = PipeWireFrameCache(target_fps=target_fps)
+        self._controls_shared = False
         self.atspi = AtSpiCache(self._element_bounds)
         self.uinput = UInputController()
         self.uinput.set_cursor_provider(deps.cursor_pos_kwin, deps.wait_cursor_pos_update)
@@ -518,6 +520,12 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
 
     def visible_controls(self) -> list[controls.Control]:
         """The visible buttons, boxes and fields of the active window, [] if its program does not tell them."""
+        if settings.load().controls and not self._controls_shared:
+            self._controls_shared = True  # once is enough, also if it fails
+            try:
+                share_controls(True)  # it does not outlive a logout
+            except Exception:
+                pass
         win = self._active_window()
         app = str(win.get("app_id") or "")
         if not app or not self.atspi.available:

@@ -2910,6 +2910,22 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         self.assertEqual(meant(shown, far, 'Turn on "Show popup"'), far)
         self.assertEqual(meant(shown, history, "Turn on Show popup and Show in history"), history)
 
+    def test_goal_says_that_a_file_is_only_selected(self):
+        from unittest.mock import patch
+
+        from fast_cu.controls import Control
+
+        for changed_rows, selected in ((20, True), (300, False)):  # 300: its page has opened
+            def _program(rt, _step, rows=changed_rows):
+                img = np.zeros((400, 800, 3), dtype=np.uint8)
+                img[100 : 100 + rows, 100:300] = 200
+                rt.capture.inject_frame(img)
+
+            replies = iter([{"op": "click", "x": 187, "y": 275}, {"op": "stuck"}])
+            with patch.object(FastCuRuntime, "visible_controls", return_value=[Control("list item", "Photos", (100, 100, 200, 20))]):
+                _, _, prompts, _ = self._run_goal(lambda _image, r=replies: next(r), _program, screen=(400, 800))
+            self.assertEqual("key enter opens it" in prompts[1], selected)
+
     def test_goal_clicks_the_word_in_an_open_list(self):
         from unittest.mock import patch
 
