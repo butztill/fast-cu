@@ -494,44 +494,55 @@ def _marks(
 
 
 def _saved_form(e: Entry, types_next: bool, typed: list[landmark.Box]) -> tuple[dict, str]:
+    """The step as it goes into the file, and why it cannot be repeated, if so."""
     op = _op(e.step)
     if e.trouble:
         return e.step, e.trouble
     step, why = _portable(e.step, e.rect)
     note: dict[str, Any] = {"app": e.app, **({"changes": e.changes} if e.changes >= CHANGED else {})}
     if e.element:
-        kept = {k: step[k] for k in ("button", "count", "expect") if k in step}
-        return {"op": "click_text", "text": e.element, **kept, NOTE: note}, ""
-    if e.spot is not None and op in _CLICKS | _AT_A_POINT:
-        if e.rect is None:
-            return {**step, NOTE: note}, "the position of its window was unknown"
-        note["at"] = [e.spot[0] - e.rect["x"], e.spot[1] - e.rect["y"]]
-        if op in _CLICKS:
-            if any(step.get(k) for k in _FINDS_ITSELF):
-                note["else"] = {k: v for k, v in step.items() if k != "expect"}
-            step = {"op": "click", **{k: step[k] for k in ("button", "count", "hold_ms", "delivery", "expect") if k in step}}
-        elif op == "move":
-            step = {"op": "move", **({"expect": step["expect"]} if "expect" in step else {})}
-        elif op == "stroke":
-            points = [p for p in e.step.get("points") or [] if isinstance(p, (list, tuple)) and len(p) >= 2]
-            step["points"] = [[int(p[0]) - int(points[0][0]), int(p[1]) - int(points[0][1])] for p in points]
-        elif op == "set_fields" and (step.get("label") or step.get("fields")):
-            del note["at"]  # finds its place by itself
-        if e.look is not None and (op in _CLICKS or op == "drag_relative" or op == "set_fields" and "at" in note):
-            note["look"] = {"png": pack(e.look), "spot": list(e.look_at)}
-            if e.pointer is not None:
-                note["look"]["pointer"] = list(e.pointer)
-            if e.pointer is None or not (-70 - look.POINTER < e.pointer[0] < 76 and -12 - look.POINTER < e.pointer[1] < 16):
-                label, columns, _ = grounding.read_label(e.look, e.look_at)
-                if label:
-                    note["label"] = label
-                    note["look"]["word"] = list(columns)
-            _tell_apart(e, note, types_next or op == "set_fields", typed)
-            if note.get("same") != "field":
-                note.pop("changes", None)
-                if e.beyond >= CHANGED:
-                    note["changes"] = e.beyond
+        return {"op": "click_text", "text": e.element, **_kept(step, "button", "count", "expect"), NOTE: note}, ""
+    if e.spot is None or op not in _CLICKS | _AT_A_POINT:
+        return {**step, NOTE: note}, why
+    if e.rect is None:
+        return {**step, NOTE: note}, "the position of its window was unknown"
+    note["at"] = [e.spot[0] - e.rect["x"], e.spot[1] - e.rect["y"]]
+    if op in _CLICKS:
+        if any(step.get(k) for k in _FINDS_ITSELF):
+            note["else"] = {k: v for k, v in step.items() if k != "expect"}
+        step = {"op": "click", **_kept(step, "button", "count", "hold_ms", "delivery", "expect")}
+    elif op == "move":
+        step = {"op": "move", **_kept(step, "expect")}
+    elif op == "stroke":
+        points = [p for p in e.step.get("points") or [] if isinstance(p, (list, tuple)) and len(p) >= 2]
+        step["points"] = [[int(p[0]) - int(points[0][0]), int(p[1]) - int(points[0][1])] for p in points]
+    elif op == "set_fields" and (step.get("label") or step.get("fields")):
+        del note["at"]  # finds its place by itself
+    if e.look is not None and (op in _CLICKS or op == "drag_relative" or op == "set_fields" and "at" in note):
+        _add_look(e, note, types_next or op == "set_fields", typed)
     return {**step, NOTE: note}, why
+
+
+def _kept(step: dict, *keys: str) -> dict:
+    return {k: step[k] for k in keys if k in step}
+
+
+def _add_look(e: Entry, note: dict, is_field: bool, typed: list[landmark.Box]) -> None:
+    """What the place looked like, so that a replay finds it again."""
+    assert e.look is not None
+    note["look"] = {"png": pack(e.look), "spot": list(e.look_at)}
+    if e.pointer is not None:
+        note["look"]["pointer"] = list(e.pointer)
+    if e.pointer is None or not (-70 - look.POINTER < e.pointer[0] < 76 and -12 - look.POINTER < e.pointer[1] < 16):
+        label, columns, _ = grounding.read_label(e.look, e.look_at)
+        if label:
+            note["label"] = label
+            note["look"]["word"] = list(columns)
+    _tell_apart(e, note, is_field, typed)
+    if note.get("same") != "field":
+        note.pop("changes", None)
+        if e.beyond >= CHANGED:
+            note["changes"] = e.beyond
 
 
 def _tell_apart(e: Entry, note: dict, is_field: bool, typed: list[landmark.Box]) -> None:
@@ -583,23 +594,34 @@ def _typed(step: dict) -> Iterator[tuple[dict | list, Any, str]]:
     elif _sets_clipboard(step) and step.get("value"):
         yield step, "value", str(step["value"])
     elif op == "set_fields":
-        if isinstance(values := step.get("values"), list):
-            for i, v in enumerate(values):
-                yield values, i, str(v)
-        fields = step.get("fields")
-        for item in fields if isinstance(fields, list) else []:
+        yield from _typed_into_fields(step)
+    for sub in _steps_inside(step):
+        yield from _typed(sub)
+
+
+def _typed_into_fields(step: dict) -> Iterator[tuple[dict | list, Any, str]]:
+    values, fields = step.get("values"), step.get("fields")
+    if isinstance(values, list):
+        for i, v in enumerate(values):
+            yield values, i, str(v)
+    if isinstance(fields, list):
+        for item in fields:
             if isinstance(item, dict) and item.get("value") is not None:
                 yield item, "value", str(item["value"])
-        if isinstance(fields, dict):
-            for k, v in fields.items():
-                yield fields, k, str(v)
-    for key in _BRANCHES:
-        for sub in step.get(key) or [] if isinstance(step.get(key), list) else []:
-            if isinstance(sub, dict):
-                yield from _typed(sub)
-    for case in step.get("cases") or [] if isinstance(step.get("cases"), list) else []:
-        for sub in (case.get("then") or []) if isinstance(case, dict) else []:
-            yield from _typed(sub)
+    elif isinstance(fields, dict):
+        for k, v in fields.items():
+            yield fields, k, str(v)
+
+
+def _steps_inside(step: dict) -> Iterator[dict]:
+    """The steps in the branches of a step."""
+    branches = [step.get(key) for key in _BRANCHES]
+    cases = step.get("cases")
+    if isinstance(cases, list):
+        branches += [case.get("then") for case in cases if isinstance(case, dict)]
+    for branch in branches:
+        if isinstance(branch, list):
+            yield from (sub for sub in branch if isinstance(sub, dict))
 
 
 def _types_text(step: dict) -> bool:
@@ -650,99 +672,107 @@ def _without_secrets(
     steps: list[dict], entries: list[Entry], given: dict[str, str], check: dict | None = None
 ) -> tuple[list[dict], dict[str, str], dict | None]:
     """Put parameters in place of typed text. Only a text that was seen on the screen stays as it is."""
-    steps = [_copy(s) for s in steps]
-    everything = repr(steps)
-    for name in given:
-        if not re.fullmatch(r"[A-Za-z_]\w*", name):
-            raise ValueError(f"'{name}' is not a usable parameter name (letters, digits, _)")
-        if "{" + name + "}" in everything and not any(e.done for e in entries):
-            raise ValueError(f"the task itself contains '{{{name}}}'; choose another parameter name")
-    params: dict[str, str] = {}
-    used: set[str] = set()
+    steps, check = _copy(steps), _copy(check)
+    texts = _Parameters(given, repr(steps), may_contain_them=any(e.done for e in entries))
     short = _short_runs(steps)
     clicked = ""
-
-    def place(text: str, screens: list[str], known: bool, hide_short: bool, hint: str) -> str:
-        parts: list[tuple[bool, str]] = [(True, text)]  # (still literal, text)
-        for name, value in sorted(given.items(), key=lambda kv: -len(kv[1])):
-            if value:
-                split: list[tuple[bool, str]] = []
-                for literal, part in parts:
-                    pieces = part.split(value) if literal else [part]
-                    for n, piece in enumerate(pieces):
-                        if n:
-                            split.append((False, "{" + name + "}"))
-                            used.add(name)
-                            params.setdefault(name, hint)
-                        split.append((literal, piece))
-                parts = split
-        out = ""
-        for literal, part in parts:
-            if not literal or known:
-                out += part
-                continue
-            for piece in re.split(r"([\t\r\n]+)", part):
-                if piece.strip() and (hide_short or len(piece.strip()) > 2) and not _is_shown(piece, screens):
-                    n = 1
-                    while f"text_{n}" in params or f"text_{n}" in given or f"{{text_{n}}}" in everything:
-                        n += 1
-                    params[f"text_{n}"] = hint
-                    piece = f"{{text_{n}}}"
-                out += piece
-        return out
-
-    def named(text: str) -> str:
-        for name, value in sorted(given.items(), key=lambda kv: -len(kv[1])):
-            if value and re.search(rf"(?<!\w){re.escape(value)}(?!\w)", text, re.IGNORECASE):
-                text = re.sub(rf"(?<!\w){re.escape(value)}(?!\w)", "{" + name + "}", text, flags=re.IGNORECASE)
-                used.add(name)
-                params.setdefault(name, "looked for on the screen")
-        return text
-
-    def name_texts(cond: Any) -> None:
-        for key in _TEXTS if isinstance(cond, dict) else ():
-            if isinstance(cond.get(key), str):
-                cond[key] = named(cond[key])
-
-    def looked_for(step: dict) -> None:
-        """A click on something that a parameter names has to look for the new value, not for the old picture."""
-        note = step.get(NOTE) or {}
-        name_texts(step)
-        name_texts(step.get("expect"))
-        for mark in note.get("marks") or []:  # "Berlin [Edit]": next time it is the row of the new value
-            if (text := named(mark["label"])) != mark["label"]:
-                mark["label"] = text
-                mark.pop("png", None)
-        if _op(step) != "click":
-            return
-        found = {k: named(v) if k in _TEXTS else v for k, v in (note.get("else") or {}).items()}
-        if not found:
-            value = next(
-                (
-                    v
-                    for v in sorted(given.values(), key=len, reverse=True)
-                    if v and named(str(note.get("label", ""))) != note.get("label", "") and v.lower() in note["label"].lower()
-                ),
-                "",
-            )
-            found = {"op": "click_text", "text": named(value)} if value else {}
-        if found and found != note.get("else"):
-            kept = {k: step[k] for k in ("button", "count", "expect") if k in step}
-            step.clear()
-            step.update({**found, **kept, NOTE: {k: note[k] for k in ("app", "changes") if k in note}})
-
     for i, (step, entry) in enumerate(zip(steps, entries, strict=False)):
         places = list(_typed(step))
         if places:
             screens = [read(_decode(p)) for p in entry.pics] if not entry.done else []
             hint = f"typed in step {i}" + (f", after the click on '{clicked}'" if clicked else "")
             for box, key, text in places:
-                box[key] = place(text, screens, entry.done, i in short, hint)
+                box[key] = texts.in_typed(text, screens, entry.done, i in short, hint)
         else:
-            looked_for(step)
+            texts.in_searched(step)
             if _op(step) in _CLICKS:
                 clicked = str((step.get(NOTE) or {}).get("label") or step.get("text") or "")
-    name_texts(check := _copy(check))
-    if unknown := set(given) - used:
+    texts.in_condition(check)
+    if unknown := set(given) - texts.used:
         raise ValueError(f"nothing that was typed or looked for contains the value of: {', '.join(sorted(unknown))}")
-    return steps, params, check
+    return steps, texts.params, check
+
+
+class _Parameters:
+    """Puts "{name}" in place of texts, and remembers in `params` what each stands for."""
+
+    def __init__(self, given: dict[str, str], task: str, may_contain_them: bool) -> None:
+        for name in given:
+            if not re.fullmatch(r"[A-Za-z_]\w*", name):
+                raise ValueError(f"'{name}' is not a usable parameter name (letters, digits, _)")
+            if "{" + name + "}" in task and not may_contain_them:
+                raise ValueError(f"the task itself contains '{{{name}}}'; choose another parameter name")
+        self.params: dict[str, str] = {}
+        self.used: set[str] = set()
+        self._task = task
+        self._names = set(given)
+        self._longest_first = sorted(((n, v) for n, v in given.items() if v), key=lambda kv: -len(kv[1]))
+
+    def _use(self, name: str, hint: str) -> str:
+        self.used.add(name)
+        self.params.setdefault(name, hint)
+        return "{" + name + "}"
+
+    def in_typed(self, text: str, screens: list[str], known: bool, hide_short: bool, hint: str) -> str:
+        """`known`: the text was saved before, so it is no secret. `hide_short`: it may be part of a PIN."""
+        parts: list[tuple[bool, str]] = [(True, text)]  # (still literal, text)
+        for name, value in self._longest_first:
+            split: list[tuple[bool, str]] = []
+            for literal, part in parts:
+                first, *others = part.split(value) if literal else [part]
+                split.append((literal, first))
+                for piece in others:
+                    split += [(False, self._use(name, hint)), (True, piece)]
+            parts = split
+        return "".join(p if known or not literal else self._hide_unseen(p, screens, hide_short, hint) for literal, p in parts)
+
+    def _hide_unseen(self, text: str, screens: list[str], hide_short: bool, hint: str) -> str:
+        out = ""
+        for piece in re.split(r"([\t\r\n]+)", text):
+            is_long_enough = hide_short or len(piece.strip()) > 2
+            out += self._new(hint) if piece.strip() and is_long_enough and not _is_shown(piece, screens) else piece
+        return out
+
+    def _new(self, hint: str) -> str:
+        n = 1
+        while f"text_{n}" in self.params or f"text_{n}" in self._names or f"{{text_{n}}}" in self._task:
+            n += 1
+        self.params[f"text_{n}"] = hint
+        return f"{{text_{n}}}"
+
+    def in_name(self, text: str) -> str:
+        for name, value in self._longest_first:
+            word = re.compile(rf"(?<!\w){re.escape(value)}(?!\w)", re.IGNORECASE)
+            if word.search(text):
+                text = word.sub(self._use(name, "looked for on the screen"), text)
+        return text
+
+    def in_condition(self, cond: Any) -> None:
+        for key in _TEXTS if isinstance(cond, dict) else ():
+            if isinstance(cond.get(key), str):
+                cond[key] = self.in_name(cond[key])
+
+    def in_searched(self, step: dict) -> None:
+        """A click on something that a parameter names has to look for the new value, not for the old picture."""
+        note = step.get(NOTE) or {}
+        self.in_condition(step)
+        self.in_condition(step.get("expect"))
+        for mark in note.get("marks") or []:  # "Berlin [Edit]": next time it is the row of the new value
+            if (text := self.in_name(mark["label"])) != mark["label"]:
+                mark["label"] = text
+                mark.pop("png", None)
+        if _op(step) != "click":
+            return
+        found = {k: self.in_name(v) if k in _TEXTS else v for k, v in (note.get("else") or {}).items()}
+        if not found and (text := self._in_label(str(note.get("label") or ""))):
+            found = {"op": "click_text", "text": text}
+        if found and found != note.get("else"):
+            kept = _kept(step, "button", "count", "expect")
+            step.clear()
+            step.update({**found, **kept, NOTE: _kept(note, "app", "changes")})
+
+    def _in_label(self, label: str) -> str:
+        """The parameter for the longest value in what the button says, "" if it says none."""
+        if self.in_name(label) == label:
+            return ""
+        return next((self.in_name(value) for _, value in self._longest_first if value.lower() in label.lower()), "")

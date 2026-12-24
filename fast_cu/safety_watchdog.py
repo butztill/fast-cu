@@ -17,7 +17,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .quiet import ignored, quietly
 from .safety import DEFAULT_TAKEOVER_COUNTS, PAUSE_FILE, STATUS_FILE, SafetyGuard
+
+_SCAN_EVERY_S = 2.0
 
 
 def _pid_alive(pid: int) -> bool:
@@ -36,6 +39,98 @@ def _is_user_device(caps: dict, ecodes: Any) -> bool:
     return (ecodes.REL_X in rel and ecodes.REL_Y in rel) or any(k in keys for k in (ecodes.KEY_A, ecodes.BTN_LEFT, ecodes.BTN_TOUCH))
 
 
+class _Devices:
+    """The user's mice and keyboards, also those that are plugged in later."""
+
+    def __init__(self, evdev: Any) -> None:
+        self._evdev = evdev
+        self._selector = selectors.DefaultSelector()
+        self._open: dict[str, Any] = {}
+        self._scanned_at = 0.0
+        self.scan()
+
+    def __len__(self) -> int:
+        return len(self._open)
+
+    def scan(self) -> None:
+        self._scanned_at = time.monotonic()
+        for path in sorted(self._evdev.list_devices()):
+            if path not in self._open:
+                with quietly(f"open {path}"):
+                    self._add(path, self._evdev.InputDevice(path))
+
+    def _add(self, path: str, dev: Any) -> None:
+        is_virtual = (dev.name or "").startswith("fast-cu-virtual-") or not dev.phys and os.environ.get("FAST_CU_MONITOR_ALL") != "1"
+        if is_virtual or not _is_user_device(dev.capabilities(), self._evdev.ecodes):
+            dev.close()
+            return
+        self._selector.register(dev, selectors.EVENT_READ, data=path)
+        self._open[path] = dev
+
+    def _drop(self, path: str) -> None:
+        dev = self._open.pop(path)
+        with quietly(f"stop watching {path}"):
+            self._selector.unregister(dev)
+        with quietly(f"close {path}"):
+            dev.close()
+
+    def wait(self, timeout_s: float) -> list[list[Any]]:
+        """The next events, one list for each device that has some."""
+        if time.monotonic() - self._scanned_at >= _SCAN_EVERY_S:
+            self.scan()
+        if not self._open:
+            time.sleep(timeout_s)
+            return []
+        found = []
+        for key, _mask in self._selector.select(timeout=timeout_s):
+            try:
+                found.append(list(self._open[key.data].read()))
+            except BlockingIOError:
+                continue
+            except OSError:  # unplugged
+                self._drop(key.data)
+        return found
+
+    def close(self) -> None:
+        for path in list(self._open):
+            self._drop(path)
+        self._selector.close()
+
+
+class _Takeover:
+    """Decides from the events whether the user takes over while the agent acts, and whether they are still at it."""
+
+    def __init__(self, guard: SafetyGuard, parent_pid: int, threshold: int, window_s: float, tell: Callable[[], None]) -> None:
+        self._guard = guard
+        self._parent_pid = parent_pid
+        self._threshold = threshold
+        self._window_s = window_s
+        self._tell = tell
+        self._moved = 0.0  # counts of the mouse since `_since`
+        self._since = self._asked_at = -1.0
+        self._agent_acts = self._user_acts = False
+
+    def look(self) -> None:
+        """Before the events of one moment."""
+        now = time.monotonic()
+        if now - self._since > self._window_s:
+            self._since, self._moved = now, 0.0
+        if now - self._asked_at >= 0.02:
+            self._asked_at = now
+            self._agent_acts = not self._guard.is_paused() and self._guard.acting(self._parent_pid)
+            self._user_acts = not self._agent_acts and self._guard.user_active()
+
+    def on_input(self, moved: int, pressed: bool) -> None:
+        self._moved += moved
+        if self._agent_acts and (pressed or self._moved >= self._threshold):
+            self._guard.mark_user_active()
+            self._agent_acts, self._user_acts, self._moved = False, True, 0.0
+            self._tell()
+        elif self._user_acts and (pressed or self._moved >= self._threshold / 10):  # still at it
+            self._guard.mark_user_active()
+            self._moved = 0.0
+
+
 def run_watchdog(
     parent_pid: int,
     threshold_px: int = DEFAULT_TAKEOVER_COUNTS,
@@ -47,109 +142,35 @@ def run_watchdog(
     """Watch until `parent_pid` ends. `on_takeover` replaces the signal when this runs inside the server."""
     try:
         import evdev
-        from evdev import ecodes
     except Exception:
+        ignored("load evdev, so mouse and keyboard are not watched")
         return 0
 
+    def _signal() -> None:
+        with quietly("signal the server", OSError):
+            os.kill(parent_pid, signal.SIGUSR1)
+
+    codes = evdev.ecodes
+    devices = _Devices(evdev)
+    if not len(devices):
+        devices.close()
+        return 0
     guard = SafetyGuard(pause_file=pause_file, status_file=status_file)
-    sel = selectors.DefaultSelector()
-    devices: dict[str, Any] = {}
-
-    def _scan_devices() -> None:
-        for path in sorted(evdev.list_devices()):
-            if path in devices:
-                continue
-            try:
-                dev = evdev.InputDevice(path)
-                if (dev.name and dev.name.startswith("fast-cu-virtual-")) or (
-                    not dev.phys and os.environ.get("FAST_CU_MONITOR_ALL") != "1"
-                ):
-                    dev.close()
-                    continue
-                if _is_user_device(dev.capabilities(), ecodes):
-                    sel.register(dev, selectors.EVENT_READ, data=(path, dev))
-                    devices[path] = dev
-                else:
-                    dev.close()
-            except Exception:
-                continue
-
-    _scan_devices()
-    if not devices:
-        sel.close()
-        return 0
-
-    win_start = time.monotonic()
-    last_scan_ts = win_start
-    accum = 0.0
-    last_check_ts = 0.0
-    busy = waiting = False
+    takeover = _Takeover(guard, parent_pid, threshold_px, window_s, on_takeover or _signal)
     try:
         while _pid_alive(parent_pid):
-            now = time.monotonic()
-            if now - last_scan_ts >= 2.0:
-                last_scan_ts = now
-                _scan_devices()
-            if not sel.get_map():
-                time.sleep(0.25)
-                continue
-            try:
-                events = sel.select(timeout=0.25)
-            except (OSError, ValueError):
-                break
-            if not events:
-                continue
-            now = time.monotonic()
-            if now - win_start > window_s:
-                win_start = now
-                accum = 0.0
-            if now - last_check_ts >= 0.02:
-                last_check_ts = now
-                busy = not guard.is_paused() and guard.acting(parent_pid)
-                waiting = not busy and guard.user_active()
-            for key, _mask in events:
-                dev_path, dev = key.data
-                try:
-                    for ev in dev.read():
-                        pressed = ev.type == ecodes.EV_KEY and ev.value == 1
-                        if ev.type == ecodes.EV_REL and ev.code in (ecodes.REL_X, ecodes.REL_Y):
-                            accum += abs(ev.value)
-                        elif not pressed:
-                            continue
-                        if busy and (pressed or accum >= threshold_px):
-                            guard.mark_user_active()
-                            busy, waiting, accum = False, True, 0.0
-                            if on_takeover is not None:
-                                on_takeover()
-                            else:
-                                try:
-                                    os.kill(parent_pid, signal.SIGUSR1)
-                                except OSError:
-                                    pass
-                        elif waiting and (pressed or accum >= threshold_px / 10):  # still at it
-                            guard.mark_user_active()
-                            accum = 0.0
-                except BlockingIOError:
-                    continue
-                except OSError:
-                    try:
-                        sel.unregister(dev)
-                    except Exception:
-                        pass
-                    devices.pop(dev_path, None)
-                    try:
-                        dev.close()
-                    except Exception:
-                        pass
-                except Exception:
-                    continue
+            batches = devices.wait(0.25)
+            if batches:
+                takeover.look()
+            for event in (e for batch in batches for e in batch):
+                if event.type == codes.EV_KEY and event.value == 1:
+                    takeover.on_input(0, pressed=True)
+                elif event.type == codes.EV_REL and event.code in (codes.REL_X, codes.REL_Y):
+                    takeover.on_input(abs(event.value), pressed=False)
+    except (OSError, ValueError):
+        ignored("go on watching mouse and keyboard")
     finally:
-        sel.close()
-        for d in list(devices.values()):
-            try:
-                d.close()
-            except Exception:
-                pass
+        devices.close()
     return 0
 
 
