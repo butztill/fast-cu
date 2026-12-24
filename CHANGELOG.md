@@ -16,6 +16,7 @@
 - **`cu_goal` acts first and checks afterwards**: when it is stuck, goes in circles, keeps waiting or says "done" too early, it looks at the screen again, works out what is missing and carries on, up to 3 times. Before, it gave up.
 - **`click_text` misses less**: after a small change only the changed lines are read, which could miss words that are plainly there, and every retry failed too. Before giving up, everything is read once more.
 - **`cu_goal` uses the real buttons and switches** of programs that share them through accessibility: a click just beside a button goes to the button, the model is told which switches are on or off, and a switch that is right already is left alone. Off by default, because it needs accessibility for all programs: turn on "Knöpfe und Schalter der Programme lesen" in the settings window. Other programs work as before.
+- **Clicks by name press only what is visible**: with accessibility on, `click_text` and `smart_click` could press an entry of a closed menu ("Save As..." for "Save") or a button in another window of the same program. Something scrolled out of view must now be scrolled to first.
 - `bench/goal_bench.py` runs whole `cu_goal` tasks in a hidden browser, `bench/goal_judge.py` compares ways to ask whether a goal is reached.
 
 ## 1.9.0 — Talk to the agent while it works, and a permission for each app

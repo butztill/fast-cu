@@ -113,7 +113,7 @@ class ClickMixin:
                 if isinstance(aw.get("window"), dict):
                     aw = aw["window"]
                 eff_filter = aw.get("app_id") or None
-            nodes = self.atspi.snapshot(app_filter=eff_filter, interactive_only=True) if eff_filter else []
+            nodes = self.atspi.snapshot(app_filter=eff_filter, interactive_only=True, visible_only=True) if eff_filter else []
             hits = self.atspi.find_semantic(text=query, nodes=nodes) if nodes else []
             if hits:
                 node = hits[0]
@@ -189,7 +189,7 @@ class ClickMixin:
         # 1) AT-SPI (exact, fastest, 0 pixels)
         if self.atspi.available and text and button == "left" and count == 1 and not roi and dx == 0 and dy == 0:
             eff_filter = step.get("app_filter") or (app_id if app_id and app_id != "global" else None)
-            nodes = self.atspi.snapshot(app_filter=eff_filter, interactive_only=True) if eff_filter else []
+            nodes = self.atspi.snapshot(app_filter=eff_filter, interactive_only=True, visible_only=True) if eff_filter else []
             hits = self.atspi.find_semantic(text=text, nodes=nodes) if nodes else []
             if hits:
                 node = hits[0]

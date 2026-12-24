@@ -183,6 +183,36 @@ class TestVisibleControls(_PointerTest):
         self.assertEqual([(c.name, c.box) for c in found], [("OK", (1463, 100, 100, 30))])
 
 
+class TestClickByName(_PointerTest):
+    def pressed(self, op: str, text: str, *frames) -> list[str]:
+        """The elements a click on `text` presses in a program with these windows."""
+        app = _Element("application", "Kate", children=frames)
+        coords = SimpleNamespace(CoordType=SimpleNamespace(WINDOW="window", SCREEN="screen"), StateType=_States(), get_desktop=lambda _i: _Element("desktop", "", children=[app]))
+        window = _win("kate", 0, 0, 800, 900, 1, pid=42, active=True, surface=[0, 0])
+        names: list[str] = []
+        with patch.object(self.rt.atspi, "_ensure_atspi", return_value=coords), \
+             patch.object(self.rt.atspi, "invoke_action", side_effect=lambda node: names.append(node.key) or {"ok": True}), \
+             patch("fast_cu.deps.active_window_kwin", return_value=window), patch("fast_cu.deps.window_table_kwin", return_value=([window], 0.0)), \
+             patch("fast_cu.deps.find_text_in_image", return_value=[]):
+            if op == "click_text":
+                self.rt.handle_tool("cu_click_text", {"text": text, "require_window": "kate"})
+            else:
+                self.rt.handle_tool("cu_batch", {"steps": [{"op": op, "text": text}], "require_window": "kate"})
+        return names
+
+    def test_nothing_is_pressed_that_the_user_cannot_see(self):
+        def frame(*children, **kw):
+            return _Element("frame", "Notes", children=children, **kw)
+
+        closed_menu = _Element("menu", "File", showing=False, children=[_Element("menu item", "Save As...", showing=False)])
+        ok = _Element("push button", "OK")
+        for op in ("click_text", "smart_click"):
+            with self.subTest(op=op):
+                self.assertEqual(self.pressed(op, "Save", frame(closed_menu, active=True)), [])
+                self.assertEqual(self.pressed(op, "OK", frame(ok), frame(ok, active=True)), ["0.1.0:push button:OK"])
+                self.assertEqual(self.pressed(op, "OK", frame(ok), frame(active=True)), [])
+
+
 class TestSharedControlsSetting(_PointerTest):
     def test_programs_are_asked_to_share_only_if_the_user_wants_it(self):
         with patch.object(self.rt, "_active_window", return_value={}), patch("fast_cu.runtime.share_controls", side_effect=OSError) as share:
