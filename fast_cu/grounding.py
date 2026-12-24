@@ -32,6 +32,7 @@ _CONF_FLOOR = 10.0  # the lowest limit any caller uses (read_phrases)
 # If < 35% of the frame changed, OCR ONLY the dirty ROI and merge updated word boxes.
 _INCR_STATE: "OrderedDict[tuple, tuple[np.ndarray, list[tuple[str, int, int, int, int, float]]]]" = OrderedDict()
 _INCR_STATE_MAX = 6
+_LONE_DIGITS_MAX = 80  # single characters that one read_text looks at again
 
 # Secondary cache for the morphological top-hat 0-match fallback (gradients & colored pills).
 _DARK_BELOW = 115.0  # mean brightness
@@ -65,10 +66,11 @@ def _run_tesseract_cached(
     roi_key: Optional[tuple[int, int]] = None,
     exact_lang: bool = False,
     incremental: bool = True,
+    enlarge: bool = False,
 ) -> list[tuple[str, int, int, int, int, float]]:
     """Words with at least `min_conf`. Callers want different limits, so the picture is read once with a low one."""
     floor = min(float(min_conf), _CONF_FLOOR)
-    boxes = _ocr_words(work_img, lang, floor, timeout_s=timeout_s, roi_key=roi_key, exact_lang=exact_lang, incremental=incremental)
+    boxes = _ocr_words(work_img, lang, floor, timeout_s=timeout_s, roi_key=roi_key, exact_lang=exact_lang, incremental=incremental, enlarge=enlarge)
     return [b for b in boxes if b[5] >= min_conf]
 
 
@@ -80,12 +82,17 @@ def _ocr_words(
     roi_key: Optional[tuple[int, int]] = None,
     exact_lang: bool = False,
     incremental: bool = True,  # False for unrelated pictures of one size: do not take over what the last one said
+    enlarge: bool = False,  # light pages too: about half as slow again, but small gray text is read correctly
 ) -> list[tuple[str, int, int, int, int, float]]:
     """Run dark-UI-aware Tesseract (--oem 1, --psm 11, PGM stdin) with an LRU frame-hash cache."""
     use_lang = lang if (exact_lang and lang) else (detect_default_lang() if not lang or lang == "auto" else lang)
     buf = memoryview(work_img) if work_img.flags["C_CONTIGUOUS"] else work_img.tobytes()
     digest = hashlib.blake2b(buf, digest_size=12).digest()
-    cache_key = (digest, work_img.shape, use_lang, round(min_conf, 1))
+    enlarge = enlarge and float(np.mean(cv2.cvtColor(work_img, cv2.COLOR_RGB2GRAY))) >= _DARK_BELOW  # dark ones always are
+    cache_key = (digest, work_img.shape, use_lang, round(min_conf, 1), enlarge)
+    better_key = (*cache_key[:-1], True)
+    if better_key in _OCR_CACHE and better_key not in _READ_IN_PARTS:
+        cache_key = better_key
     cached = _OCR_CACHE.get(cache_key)
     read_again = not incremental and cache_key in _READ_IN_PARTS
     if cached is not None and not read_again:
@@ -101,7 +108,7 @@ def _ocr_words(
 
         eng = get_tess_engine(use_lang)
         if eng is not None:
-            incr_key = (work_img.shape, roi_key, use_lang, round(min_conf, 1))
+            incr_key = (work_img.shape, roi_key, use_lang, round(min_conf, 1), enlarge)
             prev_entry = _INCR_STATE.get(incr_key) if incremental else None
             used_incremental = False
             if prev_entry is not None:
@@ -120,7 +127,7 @@ def _ocr_words(
                         ey1 = max(ey1, *(min(img_h, b[2] + b[4] + 4) for b in hit))
                 if rect is not None and ey1 - ey0 < 0.35 * img_h:
                     patch_rgb = work_img[ey0:ey1]
-                    patch_gray, p_scale, _ = preprocess_for_ocr(patch_rgb)
+                    patch_gray, p_scale, _ = preprocess_for_ocr(patch_rgb, enlarge)
                     p_boxes = eng.recognize_gray(patch_gray, min_conf=min_conf, coord_scale=p_scale)
                     shifted = [(t, x, y + ey0, w, h, c) for (t, x, y, w, h, c) in p_boxes]
                     # Keep Tesseract's order: phrases are searched in neighbouring words, and the words of one line
@@ -130,7 +137,7 @@ def _ocr_words(
                     boxes = prev_boxes[:cut] + shifted + [b for b, out in zip(prev_boxes[cut:], outside[cut:]) if out]
                     used_incremental = True
             if not used_incremental:
-                proc_img, scale, _is_dark = preprocess_for_ocr(work_img)
+                proc_img, scale, _is_dark = preprocess_for_ocr(work_img, enlarge)
                 boxes = eng.recognize_gray(proc_img, min_conf=min_conf, coord_scale=scale)
             if incremental or read_again:  # the next change builds on the better reading
                 _INCR_STATE[incr_key] = (work_img.copy(), list(boxes))
@@ -146,7 +153,7 @@ def _ocr_words(
     except Exception:
         pass
 
-    proc_img, scale, _is_dark = preprocess_for_ocr(work_img)
+    proc_img, scale, _is_dark = preprocess_for_ocr(work_img, enlarge)
 
     img_bytes = _encode_pgm(proc_img)
     cmd = ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", "11", "-l", use_lang, "tsv"]
@@ -278,8 +285,8 @@ def detect_fallback_lang() -> Optional[str]:
     return _FALLBACK_LANG
 
 
-def preprocess_for_ocr(image: np.ndarray) -> tuple[np.ndarray, float, bool]:
-    """Prepare RGB image for Tesseract; auto-inverts, stretches faint contrast, & 2x cubic-upscales dark UIs."""
+def preprocess_for_ocr(image: np.ndarray, enlarge: bool = False) -> tuple[np.ndarray, float, bool]:
+    """Prepare RGB image for Tesseract; auto-inverts, stretches faint contrast, & 2x cubic-upscales dark UIs (light ones with `enlarge`)."""
     gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
     mean_lum = float(np.mean(gray))
     is_dark = mean_lum < _DARK_BELOW
@@ -292,6 +299,7 @@ def preprocess_for_ocr(image: np.ndarray) -> tuple[np.ndarray, float, bool]:
         if 20.0 < (hi - lo) < 145.0:
             # Stretch faint dark-UI text and push muted button fills toward white so bordered buttons aren't dropped
             work = np.clip(((work.astype(np.float32) - lo) * (255.0 / (hi - lo)) - 20.0) * 1.3, 0, 255).astype(np.uint8)
+    if is_dark or enlarge:
         scale = 2.0
         work = cv2.resize(work, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
     return work, scale, is_dark
@@ -654,6 +662,92 @@ def extract_key_values(text: str, patterns: Optional[dict[str, str]] = None) -> 
     return {"ok": bool(fields), "fields": fields}
 
 
+def _find_lone_digits(gray: np.ndarray, known: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
+    """Where a single character of a digit's shape stands on its own, outside the `known` boxes."""
+    img_h, img_w = gray.shape
+    half = cv2.resize(gray, (max(1, img_w // 2), max(1, img_h // 2)), interpolation=cv2.INTER_AREA)
+    background = cv2.resize(cv2.medianBlur(half, 21), (img_w, img_h), interpolation=cv2.INTER_LINEAR)
+    ink = (cv2.absdiff(gray, background) > 45).astype(np.uint8)
+    taken = np.zeros_like(ink)
+    for x, y, w, h in known:
+        taken[max(0, y) : y + h, max(0, x) : x + w] = 1
+    _n, _labels, stats, _centers = cv2.connectedComponentsWithStats(ink)
+    w, h, area = stats[:, 2], stats[:, 3], stats[:, 4]
+    # digits are narrower than round icons, checkboxes and the letter O, and wider than separators and text cursors
+    shaped = (h >= 7) & (h <= 60) & (w >= 0.3 * h) & (w <= 0.92 * h) & (area >= 0.12 * w * h)
+    found = []
+    for x, y, w, h, _area in stats[shaped].tolist():
+        if taken[y : y + h, x : x + w].any():
+            continue
+        gap = h // 2 + 1
+        if np.count_nonzero(ink[y : y + h, max(0, x - gap) : x + w + gap]) == np.count_nonzero(ink[y : y + h, x : x + w]):
+            found.append((x, y, w, h))
+    return found
+
+
+def _read_three_times(gray: np.ndarray, spots: list[tuple[int, int, int, int]], size: int, gap: int, border: int) -> list[tuple[str, float]]:
+    """The digit at each of `spots` with its confidence, "" where it is none. Tesseract drops a single character as a
+    speck but reads the same one written three times in a row; only three times the same digit counts."""
+    if not spots:
+        return []
+    pitch, margin = size + 38, 20
+    sheet = np.full((margin + pitch * len(spots), margin * 2 + 3 * (size * 2 + 2 * gap)), 255, dtype=np.uint8)
+    for i, (x, y, w, h) in enumerate(spots):
+        glyph = gray[max(0, y - border) : y + h + border, max(0, x - border) : x + w + border].astype(np.float32)
+        edge = np.concatenate([glyph[0], glyph[-1], glyph[:, 0], glyph[:, -1]])
+        contrast = np.abs(glyph - np.median(edge))
+        dark_on_white = 255.0 - contrast * (255.0 / max(1.0, float(contrast.max())))
+        zoom = size / h
+        big = np.clip(cv2.resize(dark_on_white, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_CUBIC), 0, 255).astype(np.uint8)
+        row = np.hstack([cv2.copyMakeBorder(big, 0, 0, gap, gap, cv2.BORDER_CONSTANT, value=255)] * 3)
+        top = margin + pitch * i
+        sheet[top : top + row.shape[0], margin : margin + row.shape[1]] = row
+    lines: list[list[tuple[str, int, int, int, int, float]]] = [[] for _ in spots]
+    for word in _read_block(sheet):
+        middle = word[2] + word[4] / 2
+        lines[min(len(spots) - 1, max(0, int(middle - margin + (pitch - size) / 2) // pitch))].append(word)
+    texts = ["".join(word[0] for word in sorted(line, key=lambda word: word[1])) for line in lines]
+    return [(t[0], min(w[5] for w in line)) if re.fullmatch(r"([0-9])\1\1", t) else ("", 0.0) for t, line in zip(texts, lines)]
+
+
+def _lone_digits(image: np.ndarray, boxes: list[tuple[str, int, int, int, int, float]]) -> list[tuple[str, int, int, int, int, float]]:
+    """Digits that stand alone, such as a count in its own table cell, which are missing in `boxes`.
+
+    A missing number can be noticed, a wrong one cannot: one way of writing a 7 can come back as a clear 2. So a digit
+    is written in two more ways, one of which has to say the same and none something else."""
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    spots = _find_lone_digits(gray, [b[1:5] for b in boxes])
+    if len(spots) > _LONE_DIGITS_MAX:  # photos are full of specks; numbers mostly stand in a row with words
+        spots.sort(key=lambda s: not any(abs((s[1] + s[3] / 2) - (b[2] + b[4] / 2)) < 0.5 * s[3] for b in boxes))
+        spots = spots[:_LONE_DIGITS_MAX]
+    # wide shapes are bold digits, but a wide 0 is the letter O or a round icon
+    first = [(s, d, c) for s, (d, c) in zip(spots, _read_three_times(gray, spots, 20, 5, 1)) if d and not (d == "0" and s[2] > 0.8 * s[3])]
+    likely = [s for s, _digit, _conf in first]
+    others = zip(_read_three_times(gray, likely, 20, 8, 1), _read_three_times(gray, likely, 24, 6, 1))
+    found = []
+    for (spot, digit, conf), again in zip(first, others):
+        agreeing = [c for d, c in again if d == digit]
+        if agreeing and all(d in ("", digit) for d, _conf in again):
+            found.append((digit, *spot, max(conf, *agreeing)))
+    return found
+
+
+def _read_block(gray: np.ndarray, timeout_s: float = 3.0) -> list[tuple[str, int, int, int, int, float]]:
+    """Words of a clean picture with nothing but lines of text."""
+    from .tess_ffi import PSM_SINGLE_BLOCK, get_tess_engine
+
+    lang = detect_default_lang()
+    eng = get_tess_engine(lang)
+    if eng is not None:
+        return eng.recognize_gray(gray, min_conf=0.0, psm=PSM_SINGLE_BLOCK)
+    cmd = ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", str(PSM_SINGLE_BLOCK), "-l", lang, "tsv"]
+    try:
+        proc = subprocess.run(cmd, input=_encode_pgm(gray), capture_output=True, timeout=timeout_s, env=_tesseract_env(), check=False)
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+    return parse_tesseract_tsv(proc.stdout.decode("utf-8", errors="replace"), min_conf=0.0) if proc.returncode == 0 else []
+
+
 def ocr_read_text(
     image: np.ndarray,
     lang: str = "auto",
@@ -669,7 +763,8 @@ def ocr_read_text(
         work_img = image[y0:y1, x0:x1]
 
     roi_k = (x0, y0) if roi and len(roi) == 4 else (0, 0)
-    boxes = _run_tesseract_cached(work_img, lang=lang, min_conf=min_conf, timeout_s=timeout_s, roi_key=roi_k)
+    boxes = _run_tesseract_cached(work_img, lang=lang, min_conf=min_conf, timeout_s=timeout_s, roi_key=roi_k, enlarge=True)
+    boxes = boxes + [b for b in _lone_digits(work_img, boxes) if b[5] >= min_conf]
     lines = extract_text_lines(boxes, min_conf=min_conf, y_tol=y_tol)
     return {"ok": True, "text": "\n".join(lines), "lines": lines, "count": len(boxes)}
 

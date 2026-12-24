@@ -17,6 +17,7 @@ import numpy as np
 _RIL_WORD = 3
 _OEM_LSTM_ONLY = 1
 _PSM_SPARSE_TEXT = 11
+PSM_SINGLE_BLOCK = 6
 
 
 @contextlib.contextmanager
@@ -119,6 +120,7 @@ class _TessEngine:
         gray: np.ndarray,
         min_conf: float = 20.0,
         coord_scale: float = 1.0,
+        psm: int = _PSM_SPARSE_TEXT,
     ) -> list[tuple[str, int, int, int, int, float]]:
         if not self._ready:
             return []
@@ -130,6 +132,7 @@ class _TessEngine:
         with self._lock:
             lib = self._lib
             api = self._api
+            lib.TessBaseAPISetPageSegMode(api, psm)
             lib.TessBaseAPISetImage(api, arr.ctypes.data, w, h, 1, w)
             with _one_openmp_thread(lib):
                 failed = lib.TessBaseAPIRecognize(api, None) != 0
