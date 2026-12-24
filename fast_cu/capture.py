@@ -17,14 +17,18 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
 
+from .portal import CURSOR_IN_PICTURE, MONITOR_AND_WINDOW, UNTIL_REVOKED, Portal, PortalError
+from .quiet import quietly
 from .vision import roi_edges
 
 CACHE_DIR = Path.home() / ".cache" / "fast-cu"
 TOKEN_FILE = CACHE_DIR / "screencast_restore_token"
+_STOPPED = "stopped"  # by stop(), which is no error
 
 
 def _raw_to_rgb(raw: np.ndarray, fmt: str) -> np.ndarray:
@@ -188,10 +192,9 @@ class PipeWireFrameCache:
         self._running = False
         self._starting = False
         self._error: str | None = None
-        self._pipeline = None
-        self._loop = None
+        self._pipeline: Any = None
+        self._portal: Portal | None = None
         self._thread: threading.Thread | None = None
-        self._session_handle: str | None = None
         self._node_id: int | None = None
         self.stream_position: tuple[int, int] | None = None  # logical top left of the captured screen, if the portal says
         self._frame_cond = threading.Condition(self._lock)
@@ -292,277 +295,11 @@ class PipeWireFrameCache:
         if self._pipeline is not None:
             self.stop()  # leftovers of a stream that ended by itself
         self._error = None
-        ready = threading.Event()
-
-        def _worker() -> None:
-            ctx = None
-            pushed = False
-            try:
-                import gi
-
-                gi.require_version("GLib", "2.0")
-                gi.require_version("Gio", "2.0")
-                gi.require_version("Gst", "1.0")
-                from gi.repository import Gio, GLib, Gst
-
-                try:
-                    gi.require_version("GstVideo", "1.0")
-                    from gi.repository import GstVideo as _GstVideo
-                except Exception:
-                    _GstVideo = None
-
-                ctx = GLib.MainContext.new()
-                ctx.push_thread_default()
-                pushed = True
-                Gst.init(None)
-                bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-                sender = bus.get_unique_name().lstrip(":").replace(".", "_")
-
-                def _req_path(token: str) -> str:
-                    return f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
-
-                loop = GLib.MainLoop(ctx)
-                self._loop = loop
-                state: dict = {"session": None, "node_id": None, "error": None}
-
-                def _call_portal(method: str, params, token: str, on_response) -> None:
-                    req_path = _req_path(token)
-                    sub_id = [0]
-
-                    def _handler(_conn, _sender, _path, _iface, _signal, parameters):
-                        code, results = parameters.unpack()
-                        if sub_id[0]:
-                            bus.signal_unsubscribe(sub_id[0])
-                        on_response(code, results)
-
-                    sub_id[0] = bus.signal_subscribe(
-                        "org.freedesktop.portal.Desktop",
-                        "org.freedesktop.portal.Request",
-                        "Response",
-                        req_path,
-                        None,
-                        Gio.DBusSignalFlags.NONE,
-                        _handler,
-                    )
-                    try:
-                        bus.call_sync(
-                            "org.freedesktop.portal.Desktop",
-                            "/org/freedesktop/portal/desktop",
-                            "org.freedesktop.portal.ScreenCast",
-                            method,
-                            params,
-                            None,
-                            Gio.DBusCallFlags.NONE,
-                            -1,
-                            None,
-                        )
-                    except Exception as exc:
-                        if sub_id[0]:
-                            bus.signal_unsubscribe(sub_id[0])
-                        state["error"] = f"Portal {method} failed: {exc}"
-                        ready.set()
-                        loop.quit()
-
-                def _on_start(code: int, results: dict) -> None:
-                    if code != 0:
-                        state["error"] = f"ScreenCast Start rejected (code={code})"
-                        ready.set()
-                        loop.quit()
-                        return
-                    restore_token = results.get("restore_token")
-                    if restore_token:
-                        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                        try:
-                            os.chmod(CACHE_DIR, 0o700)
-                        except OSError:
-                            pass
-                        tmp = TOKEN_FILE.with_name(f"{TOKEN_FILE.name}.{os.getpid()}.tmp")
-                        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                        with os.fdopen(fd, "w", encoding="utf-8") as f:
-                            f.write(str(restore_token))
-                        os.replace(tmp, TOKEN_FILE)
-                    streams = results.get("streams") or []
-                    if not streams:
-                        state["error"] = "ScreenCast returned no streams"
-                        ready.set()
-                        loop.quit()
-                        return
-                    node_id = int(streams[0][0])
-                    position = streams[0][1].get("position")
-                    self.stream_position = (int(position[0]), int(position[1])) if position else None
-                    state["node_id"] = node_id
-                    self._node_id = node_id
-                    self._session_handle = state["session"]
-
-                    # Accept native PipeWire pixel formats directly to skip GStreamer videoconvert CPU overhead.
-                    pipe_str = (
-                        f"pipewiresrc path={node_id} do-timestamp=true ! "
-                        f"videorate drop-only=true ! "
-                        f"video/x-raw,max-framerate={self._target_fps}/1,format={{BGRx,BGRA,RGBx,RGBA,RGB}} ! "
-                        f"appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false"
-                    )
-                    pipeline = Gst.parse_launch(pipe_str)
-                    appsink = pipeline.get_by_name("sink")
-
-                    def _on_new_sample(sink):
-                        sample = sink.emit("pull-sample")
-                        if sample is None:
-                            return Gst.FlowReturn.OK
-                        buf = sample.get_buffer()
-                        caps = sample.get_caps()
-                        struct = caps.get_structure(0)
-                        w = struct.get_int("width").value
-                        h = struct.get_int("height").value
-                        fmt = struct.get_string("format") or "BGRx"
-                        bpp = 3 if fmt.upper() in ("RGB", "BGR") else 4
-                        ok, map_info = buf.map(Gst.MapFlags.READ)
-                        if not ok:
-                            return Gst.FlowReturn.OK
-                        try:
-                            arr = np.frombuffer(map_info.data, dtype=np.uint8)
-                            expected = w * h * bpp
-                            if arr.size >= expected and h > 0 and w > 0:
-                                row_bytes = w * bpp
-                                if _GstVideo is not None:
-                                    try:
-                                        vmeta = _GstVideo.buffer_get_video_meta(buf)
-                                        if vmeta is not None and vmeta.n_planes > 0 and int(vmeta.stride[0]) >= w * bpp:
-                                            row_bytes = int(vmeta.stride[0])
-                                    except Exception:
-                                        pass
-                                if row_bytes != w * bpp and arr.size >= row_bytes * h:
-                                    rows = arr[: row_bytes * h].reshape((h, row_bytes))
-                                    packed = np.ascontiguousarray(rows[:, : w * bpp]).reshape((h, w, bpp))
-                                else:
-                                    packed = arr[:expected].reshape((h, w, bpp)).copy()
-                                if bpp == 3 and fmt.upper() == "RGB":
-                                    self.inject_frame(packed)
-                                else:
-                                    self.inject_raw_frame(packed, fmt=fmt)
-                        finally:
-                            buf.unmap(map_info)
-                        return Gst.FlowReturn.OK
-
-                    appsink.connect("new-sample", _on_new_sample)
-
-                    def _ended(reason: str) -> None:
-                        state["error"] = f"screen stream ended: {reason}"
-                        loop.quit()
-
-                    # This runs on the loop's own context, so both callbacks do too.
-                    gst_bus = pipeline.get_bus()
-                    gst_bus.add_signal_watch()
-                    gst_bus.connect("message::error", lambda _b, m: _ended(m.parse_error()[0].message))
-                    gst_bus.connect("message::eos", lambda _b, _m: _ended("end of stream"))
-                    bus.signal_subscribe(
-                        "org.freedesktop.portal.Desktop",
-                        "org.freedesktop.portal.Session",
-                        "Closed",
-                        state["session"],
-                        None,
-                        Gio.DBusSignalFlags.NONE,
-                        lambda *_a: _ended("closed by the desktop"),
-                    )
-                    pipeline.set_state(Gst.State.PLAYING)
-                    self._pipeline = pipeline
-                    self._running = True
-                    ready.set()
-
-                run_tok = f"{os.getpid()}_{time.time_ns()}"
-
-                def _on_select(code: int, _results: dict) -> None:
-                    if code != 0:
-                        state["error"] = f"ScreenCast SelectSources rejected (code={code})"
-                        ready.set()
-                        loop.quit()
-                        return
-                    start_tok = f"fast_cu_start_{run_tok}"
-                    opts = {"handle_token": GLib.Variant("s", start_tok)}
-                    _call_portal(
-                        "Start",
-                        GLib.Variant("(osa{sv})", (state["session"], "", opts)),
-                        start_tok,
-                        _on_start,
-                    )
-
-                def _on_create(code: int, results: dict) -> None:
-                    if code != 0:
-                        state["error"] = f"ScreenCast CreateSession rejected (code={code})"
-                        ready.set()
-                        loop.quit()
-                        return
-                    session = results.get("session_handle")
-                    state["session"] = session
-                    select_tok = f"fast_cu_select_{run_tok}"
-                    opts = {
-                        "handle_token": GLib.Variant("s", select_tok),
-                        "types": GLib.Variant("u", 1 | 2),  # MONITOR | WINDOW
-                        "multiple": GLib.Variant("b", False),
-                        "cursor_mode": GLib.Variant("u", 2),  # EMBEDDED
-                        "persist_mode": GLib.Variant("u", 2),  # Persist until revoked
-                    }
-                    if TOKEN_FILE.exists():
-                        saved = TOKEN_FILE.read_text(encoding="utf-8").strip()
-                        if saved:
-                            opts["restore_token"] = GLib.Variant("s", saved)
-                    _call_portal(
-                        "SelectSources",
-                        GLib.Variant("(oa{sv})", (session, opts)),
-                        select_tok,
-                        _on_select,
-                    )
-
-                create_tok = f"fast_cu_create_{run_tok}"
-                create_opts = {
-                    "handle_token": GLib.Variant("s", create_tok),
-                    "session_handle_token": GLib.Variant("s", f"fast_cu_{run_tok}"),
-                }
-                _call_portal(
-                    "CreateSession",
-                    GLib.Variant("(a{sv})", (create_opts,)),
-                    create_tok,
-                    _on_create,
-                )
-                loop.run()
-                if state["error"]:
-                    self._error = state["error"]
-                    if self._pipeline is not None:
-                        self._pipeline.set_state(Gst.State.NULL)  # it may still deliver frames after an error
-                if state["session"]:  # otherwise the stream, or a question nobody answered, stays open behind a restart
-                    try:
-                        bus.call_sync(
-                            "org.freedesktop.portal.Desktop",
-                            state["session"],
-                            "org.freedesktop.portal.Session",
-                            "Close",
-                            None,
-                            None,
-                            Gio.DBusCallFlags.NONE,
-                            1000,
-                            None,
-                        )
-                    except Exception:
-                        pass  # already closed by the desktop
-            except Exception as exc:
-                self._error = str(exc)
-                ready.set()
-            finally:
-                if pushed and ctx is not None:
-                    try:
-                        ctx.pop_thread_default()
-                    except Exception:
-                        pass
-                with self._lock:
-                    self._running = False
-                    self._starting = False
-                    # Without a stream the last picture only gets older: callers must see "no frame", not a stale one.
-                    self._latest = None
-                    self._ring.clear()
-
+        ready = threading.Event()  # it runs, or it has failed
         try:
             # An appsink callback still running during interpreter shutdown segfaults.
             atexit.register(self.stop)
-            self._thread = threading.Thread(target=_worker, name="fast-cu-pipewire", daemon=True)
+            self._thread = threading.Thread(target=self._stream, args=(ready,), name="fast-cu-pipewire", daemon=True)
             self._thread.start()
             ready.wait(timeout=timeout_s)
             if not self._running and not self._error:
@@ -573,29 +310,145 @@ class PipeWireFrameCache:
             with self._lock:
                 self._starting = False
 
-    def stop(self) -> None:
-        atexit.unregister(self.stop)
-        if self._pipeline is not None:
-            try:
-                import gi
+    def _stream(self, ready: threading.Event) -> None:
+        """The thread of the stream: ask for it, then deliver its pictures until it ends."""
+        try:
+            with Portal("ScreenCast") as portal:
+                self._portal = portal
+                try:
+                    self._play(portal, self._ask_for_stream(portal))
+                    ready.set()
+                    if (reason := portal.run()) != _STOPPED:
+                        self._error = f"screen stream ended: {reason}"
+                        self._silence()  # it may still deliver frames after an error
+                finally:
+                    portal.close_session()
+        except Exception as exc:
+            if str(exc) != _STOPPED:
+                self._error = str(exc)
+        finally:
+            with self._lock:
+                self._running = False
+                self._starting = False
+                # Without a stream the last picture only gets older: callers must see "no frame", not a stale one.
+                self._latest = None
+                self._ring.clear()
+            ready.set()
 
-                gi.require_version("Gst", "1.0")
+    def _ask_for_stream(self, portal: Portal) -> int:
+        """The PipeWire node of the screen that the user has chosen, now or before."""
+        portal.open_session("fast_cu")
+        portal.ask(
+            "SelectSources",
+            TOKEN_FILE,
+            types=("u", MONITOR_AND_WINDOW),
+            multiple=("b", False),
+            cursor_mode=("u", CURSOR_IN_PICTURE),
+            persist_mode=("u", UNTIL_REVOKED),
+        )
+        streams = portal.start(TOKEN_FILE).get("streams") or []
+        if not streams:
+            raise PortalError("ScreenCast returned no streams")
+        node_id, details = streams[0]
+        position = details.get("position")
+        self.stream_position = (int(position[0]), int(position[1])) if position else None
+        return int(node_id)
+
+    def _play(self, portal: Portal, node_id: int) -> None:
+        import gi
+
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst
+
+        Gst.init(None)
+        # Accept native PipeWire pixel formats directly to skip GStreamer videoconvert CPU overhead.
+        pipeline = Gst.parse_launch(
+            f"pipewiresrc path={node_id} do-timestamp=true ! "
+            f"videorate drop-only=true ! "
+            f"video/x-raw,max-framerate={self._target_fps}/1,format={{BGRx,BGRA,RGBx,RGBA,RGB}} ! "
+            f"appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false"
+        )
+        pipeline.get_by_name("sink").connect("new-sample", self._on_sample, Gst, _video_library())
+        # This runs in the thread of the portal, so the callbacks do too.
+        bus = pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::error", lambda _b, message: portal.end(message.parse_error()[0].message))
+        bus.connect("message::eos", lambda _b, _message: portal.end("end of stream"))
+        portal.on_session_closed(lambda: portal.end("closed by the desktop"))
+        self._node_id = node_id
+        self._pipeline = pipeline
+        pipeline.set_state(Gst.State.PLAYING)
+        self._running = True
+
+    def _on_sample(self, sink: Any, gst: Any, video: Any) -> Any:
+        """Copy a picture out of GStreamer's memory. Called in one of its threads."""
+        sample = sink.emit("pull-sample")
+        if sample is None:
+            return gst.FlowReturn.OK
+        buffer, caps = sample.get_buffer(), sample.get_caps().get_structure(0)
+        width, height = caps.get_int("width").value, caps.get_int("height").value
+        fmt = str(caps.get_string("format") or "BGRx")
+        ok, mapped = buffer.map(gst.MapFlags.READ)
+        if not ok:
+            return gst.FlowReturn.OK
+        try:
+            channels = 3 if fmt.upper() in ("RGB", "BGR") else 4
+            data = np.frombuffer(mapped.data, dtype=np.uint8)
+            picture = _packed(data, width, height, channels, _row_bytes(video, buffer))
+            if picture is not None and fmt.upper() == "RGB":
+                self.inject_frame(picture)
+            elif picture is not None:
+                self.inject_raw_frame(picture, fmt=fmt)
+        finally:
+            buffer.unmap(mapped)
+        return gst.FlowReturn.OK
+
+    def _silence(self) -> None:
+        if self._pipeline is not None:
+            with quietly("stop the pipeline"):
                 from gi.repository import Gst
 
                 self._pipeline.set_state(Gst.State.NULL)
-            except Exception:
-                pass
-            self._pipeline = None
-        if self._loop is not None:
-            try:
-                self._loop.quit()
-            except Exception:
-                pass
-            self._loop = None
-        if self._thread is not None and self._thread.is_alive() and self._thread is not threading.current_thread():
-            try:
-                self._thread.join(timeout=1.5)
-            except Exception:
-                pass
+
+    def stop(self) -> None:
+        atexit.unregister(self.stop)
+        self._silence()
+        self._pipeline = None
+        if self._portal is not None:
+            self._portal.end(_STOPPED)
+            self._portal = None
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=1.5)
         self._thread = None
         self._running = False
+
+
+def _video_library() -> Any | None:
+    """GstVideo tells how many bytes a row of the picture takes. Without it, rows are taken to follow each other."""
+    with quietly("load GstVideo"):
+        import gi
+
+        gi.require_version("GstVideo", "1.0")
+        from gi.repository import GstVideo
+
+        return GstVideo
+    return None
+
+
+def _row_bytes(video: Any | None, buffer: Any) -> int:
+    """0 if the buffer does not tell."""
+    if video is not None:
+        with quietly("read the layout of a picture"):
+            layout = video.buffer_get_video_meta(buffer)
+            return int(layout.stride[0]) if layout is not None and layout.n_planes > 0 else 0
+    return 0
+
+
+def _packed(data: np.ndarray, width: int, height: int, channels: int, row_bytes: int) -> np.ndarray | None:
+    """A copy without the padding at the end of the rows. None if there is less data than the size says."""
+    wanted = width * channels
+    if min(width, height) <= 0 or data.size < wanted * height:
+        return None
+    if row_bytes > wanted and data.size >= row_bytes * height:
+        return data[: row_bytes * height].reshape((height, row_bytes))[:, :wanted].reshape((height, width, channels)).copy()
+    return data[: wanted * height].reshape((height, width, channels)).copy()

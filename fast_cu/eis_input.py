@@ -11,12 +11,15 @@ Falls back transparently to /dev/uinput whenever unavailable or not ready.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import ctypes
 import os
+import queue
 import threading
-import time
 from pathlib import Path
-from typing import Any
+
+from .portal import KEYBOARD_AND_POINTER, UNTIL_REVOKED, Portal, PortalError
+from .quiet import quietly
 
 _BTN_CODES = {
     "left": 0x110,  # BTN_LEFT
@@ -24,8 +27,7 @@ _BTN_CODES = {
     "middle": 0x112,  # BTN_MIDDLE
 }
 
-_TOKEN_DIR = Path.home() / ".cache" / "fast-cu"
-_EIS_TOKEN_FILE = _TOKEN_DIR / "eis_restore_token"
+_EIS_TOKEN_FILE = Path.home() / ".cache" / "fast-cu" / "eis_restore_token"
 _SHIM_PATH = Path(__file__).with_name("libfast_cu_eis.so")
 
 
@@ -67,17 +69,44 @@ def _load_shim() -> ctypes.CDLL | None:
         return None
 
 
-def _save_token(token: str) -> None:
+def _ask_for_socket(timeout_s: float) -> int:
+    """Ask the portal for a connection that takes input.
+
+    A thread of its own does it, because a call that the portal does not even take cannot be ended from outside."""
+    answers: queue.SimpleQueue[int | Exception] = queue.SimpleQueue()
+    given_up = threading.Event()
+
+    def _ask() -> None:
+        try:
+            with Portal("RemoteDesktop", timeout_s) as portal:
+                try:
+                    portal.open_session("fc_eis")
+                    portal.ask("SelectDevices", _EIS_TOKEN_FILE, types=("u", KEYBOARD_AND_POINTER), persist_mode=("u", UNTIL_REVOKED))
+                    portal.start(_EIS_TOKEN_FILE)
+                    answers.put(portal.eis_socket())
+                except Exception:
+                    portal.close_session()  # with the question that nobody answered; otherwise it stays open for the socket
+                    raise
+        except Exception as exc:
+            answers.put(exc)
+        if given_up.is_set():
+            _close_late_answer()
+
+    def _close_late_answer() -> None:
+        with contextlib.suppress(queue.Empty):
+            if isinstance(late := answers.get_nowait(), int):
+                os.close(late)
+
+    threading.Thread(target=_ask, name="fast-cu-eis-portal", daemon=True).start()
     try:
-        _TOKEN_DIR.mkdir(parents=True, exist_ok=True)
-        os.chmod(_TOKEN_DIR, 0o700)
-        tmp = _EIS_TOKEN_FILE.with_name(f"{_EIS_TOKEN_FILE.name}.{os.getpid()}.tmp")
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(token.strip())
-        os.replace(tmp, _EIS_TOKEN_FILE)
-    except Exception:
-        pass
+        answer = answers.get(timeout=timeout_s + 1.0)
+    except queue.Empty:
+        given_up.set()
+        _close_late_answer()
+        raise PortalError("Timed out waiting for RemoteDesktop EIS fd") from None
+    if isinstance(answer, Exception):
+        raise answer
+    return answer
 
 
 class EisPointer:
@@ -88,7 +117,6 @@ class EisPointer:
         self._handle: int | None = None
         self._lock = threading.Lock()
         self._error: str | None = None
-        self._session_handle: str | None = None
         self._starting = False
         atexit.register(self.stop)
 
@@ -141,239 +169,30 @@ class EisPointer:
             if self._starting:
                 return False
             self._starting = True
-        self._error = None
-        done = threading.Event()
-        abandoned = threading.Event()
-        fd_lock = threading.Lock()
-        result: dict[str, str | int | None] = {"fd": None, "error": None, "session": None}
-
-        def _worker() -> None:
-            ctx = None
-            pushed = False
-            try:
-                import gi
-
-                gi.require_version("Gio", "2.0")
-                from gi.repository import Gio, GLib
-
-                ctx = GLib.MainContext.new()
-                ctx.push_thread_default()
-                pushed = True
-                bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-                sender = bus.get_unique_name().lstrip(":").replace(".", "_")
-                loop = GLib.MainLoop(ctx)
-                run_tok = f"{os.getpid()}_{time.time_ns()}"
-
-                def _call_portal(method: str, params: GLib.Variant, token: str, on_resp) -> None:
-                    req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
-                    sub_id = [0]
-
-                    def _cb(_conn, _snd, _path, _iface, _sig, p, _ud):
-                        code, res = p.unpack()
-                        if sub_id[0]:
-                            bus.signal_unsubscribe(sub_id[0])
-                            sub_id[0] = 0
-                        on_resp(int(code), res)
-
-                    sub_id[0] = bus.signal_subscribe(
-                        "org.freedesktop.portal.Desktop",
-                        "org.freedesktop.portal.Request",
-                        "Response",
-                        req_path,
-                        None,
-                        Gio.DBusSignalFlags.NONE,
-                        _cb,
-                        None,
-                    )
-                    try:
-                        bus.call_sync(
-                            "org.freedesktop.portal.Desktop",
-                            "/org/freedesktop/portal/desktop",
-                            "org.freedesktop.portal.RemoteDesktop",
-                            method,
-                            params,
-                            None,
-                            Gio.DBusCallFlags.NONE,
-                            -1,
-                            None,
-                        )
-                    except Exception:
-                        if sub_id[0]:
-                            bus.signal_unsubscribe(sub_id[0])
-                            sub_id[0] = 0
-                        raise
-
-                def _on_start(code: int, res: dict) -> None:
-                    if code != 0:
-                        result["error"] = f"RemoteDesktop Start rejected (code={code})"
-                        done.set()
-                        loop.quit()
-                        return
-                    rtok = res.get("restore_token")
-                    if isinstance(rtok, str) and rtok.strip():
-                        _save_token(rtok)
-                    try:
-                        reply, fd_list = bus.call_with_unix_fd_list_sync(
-                            "org.freedesktop.portal.Desktop",
-                            "/org/freedesktop/portal/desktop",
-                            "org.freedesktop.portal.RemoteDesktop",
-                            "ConnectToEIS",
-                            GLib.Variant("(oa{sv})", (result["session"], {})),
-                            None,
-                            Gio.DBusCallFlags.NONE,
-                            -1,
-                            None,
-                            None,
-                        )
-                        fd_idx = reply.unpack()[0]
-                        got_fd = int(fd_list.get(fd_idx))
-                        close_now = False
-                        with fd_lock:
-                            if abandoned.is_set():
-                                close_now = True
-                            else:
-                                result["fd"] = got_fd
-                        if close_now:
-                            try:
-                                os.close(got_fd)
-                            except OSError:
-                                pass
-                    except Exception as exc:
-                        result["error"] = f"ConnectToEIS failed: {exc}"
-                    done.set()
-                    loop.quit()
-
-                def _on_select(code: int, _res: dict) -> None:
-                    if code != 0:
-                        result["error"] = f"RemoteDesktop SelectDevices rejected (code={code})"
-                        done.set()
-                        loop.quit()
-                        return
-                    tok = f"fc_eis_start_{run_tok}"
-                    _call_portal(
-                        "Start",
-                        GLib.Variant("(osa{sv})", (result["session"], "", {"handle_token": GLib.Variant("s", tok)})),
-                        tok,
-                        _on_start,
-                    )
-
-                def _on_create(code: int, res: dict) -> None:
-                    if code != 0:
-                        result["error"] = f"RemoteDesktop CreateSession rejected (code={code})"
-                        done.set()
-                        loop.quit()
-                        return
-                    result["session"] = res.get("session_handle")
-                    tok = f"fc_eis_sel_{run_tok}"
-                    opts = {
-                        "handle_token": GLib.Variant("s", tok),
-                        "types": GLib.Variant("u", 1 | 2),  # KEYBOARD | POINTER
-                        "persist_mode": GLib.Variant("u", 2),
-                    }
-                    if _EIS_TOKEN_FILE.exists():
-                        saved = _EIS_TOKEN_FILE.read_text(encoding="utf-8").strip()
-                        if saved:
-                            opts["restore_token"] = GLib.Variant("s", saved)
-                    _call_portal(
-                        "SelectDevices",
-                        GLib.Variant("(oa{sv})", (result["session"], opts)),
-                        tok,
-                        _on_select,
-                    )
-
-                ctok = f"fc_eis_cr_{run_tok}"
-                _call_portal(
-                    "CreateSession",
-                    GLib.Variant(
-                        "(a{sv})",
-                        (
-                            {
-                                "handle_token": GLib.Variant("s", ctok),
-                                "session_handle_token": GLib.Variant("s", f"fc_eis_{run_tok}"),
-                            },
-                        ),
-                    ),
-                    ctok,
-                    _on_create,
-                )
-                timeout_src = GLib.timeout_source_new(int(max(1.0, timeout_s) * 1000))
-
-                def _give_up(*_args: Any) -> bool:
-                    done.set()
-                    loop.quit()
-                    return False  # once
-
-                timeout_src.set_callback(_give_up)
-                timeout_src.attach(ctx)
-                loop.run()
-            except Exception as exc:
-                result["error"] = str(exc)
-                done.set()
-            finally:
-                if pushed and ctx is not None:
-                    try:
-                        ctx.pop_thread_default()
-                    except Exception:
-                        pass
-
-        t = threading.Thread(target=_worker, name="fast-cu-eis-portal", daemon=True)
-        eis_fd: int | None = None
         try:
-            t.start()
-            if not done.wait(timeout=timeout_s + 1.0):
-                with fd_lock:
-                    abandoned.set()
-                    late_fd = result.get("fd")
-                    result["fd"] = None
-                if isinstance(late_fd, int) and late_fd >= 0:
-                    try:
-                        os.close(late_fd)
-                    except OSError:
-                        pass
-            if result["error"]:
-                self._error = str(result["error"])
-                with fd_lock:
-                    raw_fd = result.get("fd")
-                    result["fd"] = None
-                if isinstance(raw_fd, int) and raw_fd >= 0:
-                    try:
-                        os.close(raw_fd)
-                    except OSError:
-                        pass
-                return False
-            with fd_lock:
-                raw_fd = result.get("fd")
-                result["fd"] = None
-            if not isinstance(raw_fd, int) or raw_fd < 0:
-                self._error = "Timed out waiting for RemoteDesktop EIS fd"
-                return False
-            eis_fd = raw_fd
+            fd = _ask_for_socket(timeout_s)
             with self._lock:
                 if self._handle:
                     self._lib.fc_eis_close(self._handle)
-                self._handle = self._lib.fc_eis_open_fd(eis_fd, 2500)
-                eis_fd = None  # ownership transferred to fc_eis_open_fd (which closes on error)
-                self._session_handle = str(result["session"]) if result["session"] else None
+                self._handle = self._lib.fc_eis_open_fd(fd, 2500)  # the socket is now its own; it closes it on an error too
             if not self.ready():
-                with self._lock:
-                    if self._handle:
-                        try:
-                            self._lib.fc_eis_close(self._handle)
-                        except Exception:
-                            pass
-                        self._handle = None
-                self._error = "EIS connected but absolute pointer device not resumed"
-                return False
+                self._close_handle()
+                raise PortalError("EIS connected but absolute pointer device not resumed")
             self._error = None
             return True
+        except Exception as exc:
+            self._error = str(exc)
+            return False
         finally:
-            if isinstance(eis_fd, int) and eis_fd >= 0:
-                try:
-                    os.close(eis_fd)
-                except OSError:
-                    pass
             with self._lock:
                 self._starting = False
+
+    def _close_handle(self) -> None:
+        with self._lock:
+            handle, self._handle = self._handle, None
+            if self._lib is not None and handle:
+                with quietly("close the EIS connection"):
+                    self._lib.fc_eis_close(handle)
 
     def move_abs(self, x: float, y: float) -> bool:
         with self._lock:
@@ -427,10 +246,4 @@ class EisPointer:
             return self._lib.fc_eis_scroll_discrete(self._handle, int(dx), int(dy)) == 0
 
     def stop(self) -> None:
-        with self._lock:
-            if self._lib is not None and self._handle:
-                try:
-                    self._lib.fc_eis_close(self._handle)
-                except Exception:
-                    pass
-            self._handle = None
+        self._close_handle()
