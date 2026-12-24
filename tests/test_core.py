@@ -4571,6 +4571,75 @@ class TestWaitAndWatch(unittest.TestCase):
         self.assertIsNotNone(img, res)
         self.assertIn("frame_age_ms", res)
 
+    def _table(self, cells, *, dark=False, size=14, ink=None):
+        """A picture of a table: `cells` are (x, y, text)."""
+        from PIL import Image, ImageDraw, ImageFont
+
+        from fast_cu import grounding
+
+        if not grounding.tesseract_available():
+            self.skipTest("tesseract is not installed")
+        try:
+            font = ImageFont.truetype("DejaVuSans.ttf", size)
+        except OSError:
+            self.skipTest("DejaVu Sans is not installed")
+        img = Image.new("RGB", (900, 600), (24, 24, 28) if dark else (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        for x, y, text in cells:
+            draw.text((x, y), text, font=font, fill=ink or ((225, 225, 225) if dark else (60, 60, 65)))
+        for cache in (grounding._OCR_CACHE, grounding._INCR_STATE, grounding._READ_IN_PARTS):
+            cache.clear()
+        return img, draw
+
+    def test_read_text_finds_single_digits_in_table_cells(self):
+        from fast_cu import grounding
+
+        names = ["Bericht", "Notizen", "Entwurf", "Rechnung", "Musik", "Projekt", "Archiv", "Backup", "Vorlage", "Kalender"]
+        cells = [cell for i, name in enumerate(names) for cell in ((20, 20 + 50 * i, name), (300, 20 + 50 * i, str(137 + i)), (500, 20 + 50 * i, str(i)))]
+        for dark in (False, True):
+            with self.subTest(dark=dark):
+                img, _draw = self._table(cells, dark=dark)
+                lines = grounding.ocr_read_text(np.array(img))["lines"]
+                self.assertEqual(lines, [f"{name} {137 + i} {i}" for i, name in enumerate(names)])
+
+    def test_read_text_does_not_take_icons_for_digits(self):
+        from fast_cu import grounding
+
+        img, draw = self._table([(20, 20, "Bericht"), (20, 70, "Notizen"), (20, 120, "Entwurf"), (20, 170, "Musik")])
+        ink = (60, 60, 65)
+        draw.ellipse((300, 21, 313, 34), outline=ink, width=2)
+        draw.rectangle((300, 71, 312, 83), outline=ink, width=2)
+        draw.line((306, 120, 306, 135), fill=ink, width=2)
+        draw.polygon([(300, 171), (300, 184), (311, 177)], fill=ink)
+        self.assertEqual(grounding.ocr_read_text(np.array(img))["lines"], ["Bericht", "Notizen", "Entwurf", "Musik"])
+
+    def test_a_lone_digit_that_is_read_in_two_ways_is_left_out(self):
+        from unittest.mock import patch
+
+        from fast_cu import grounding
+
+        image = np.full((60, 60, 3), 255, dtype=np.uint8)
+        cases = [
+            ([("7", 90.0)], [("7", 80.0)], [("", 0.0)], ["7"]),
+            ([("2", 92.0)], [("7", 60.0)], [("2", 90.0)], []),
+            ([("2", 92.0)], [("", 0.0)], [("", 0.0)], []),
+        ]
+        for *readings, expected in cases:
+            with self.subTest(readings=readings), \
+                 patch("fast_cu.grounding._find_lone_digits", return_value=[(20, 20, 8, 12)]), \
+                 patch("fast_cu.grounding._read_three_times", side_effect=readings):
+                self.assertEqual([b[0] for b in grounding._lone_digits(image, [])], expected)
+
+    def test_read_text_reads_small_gray_dates_on_a_light_page(self):
+        import cv2
+
+        from fast_cu import grounding
+
+        dates = ["17. Nov., 17:48", "3. Dez., 09:05", "21. Dez., 20:31", "9. Okt., 08:16"]
+        img, _draw = self._table([(20, 20 + 60 * i, date) for i, date in enumerate(dates)], size=11, ink=(117, 118, 123))
+        small = cv2.resize(np.array(img), None, fx=0.9, fy=0.9, interpolation=cv2.INTER_AREA)  # a scaled screen
+        self.assertEqual(grounding.ocr_read_text(small)["lines"], dates)
+
     def test_text_missed_in_a_partial_reading_is_found_by_a_full_one(self):
         from unittest.mock import MagicMock, patch
 

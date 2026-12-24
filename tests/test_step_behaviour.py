@@ -169,7 +169,19 @@ class TestFindingText(_StepTest):
              patch("fast_cu.deps.active_window_kwin", return_value=_RIGHT_HALF):
             self.rt.prefetch.start(self.rt, sync=True)
             self.assertTrue(grounding.find_text_in_image(img, "Save", roi=[800, 0, 800, 900]))
-            self.assertIn("Save", grounding.ocr_read_text(img, roi=[800, 0, 800, 900])["text"])
+            self.assertEqual(runs.call_count, 1)
+            # read_text looks at a light page more closely, once, and the others then use that reading
+            for _ in range(2):
+                self.assertIn("Save", grounding.ocr_read_text(img, roi=[800, 0, 800, 900])["text"])
+                self.assertTrue(grounding.find_text_in_image(img, "Save", roi=[800, 0, 800, 900]))
+        self.assertEqual(runs.call_count, 2)
+
+    def test_a_dark_picture_is_read_once_for_read_text_too(self):
+        img = 255 - _screen(("Save", 100, 100))
+        _clear_ocr()
+        with patch.object(grounding, "preprocess_for_ocr", wraps=grounding.preprocess_for_ocr) as runs:
+            self.assertTrue(grounding.find_text_in_image(img, "Save", allow_tophat=False))
+            self.assertIn("Save", grounding.ocr_read_text(img)["text"])
         self.assertEqual(runs.call_count, 1)
 
     def test_highlight_by_text(self):

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **`read_text` finds single digits that stand alone**, such as a count in its own table cell. Tesseract drops single characters as specks. Each is now read again in up to three ways and only reported if they do not contradict each other, so an unclear digit is left out instead of guessed. Digits on coloured badges are still missed, and a lone `l`, `I` or `Z` can look like a digit in some fonts.
+- **`read_text` reads small gray text on light pages**, for example dates under a title. Light pages are now enlarged first, as dark ones already were; reading a whole light screen takes about half as long again.
+
 ## 1.10.1 — Clicks by name hit the right control, and `cu_goal` opens and renames files
 
 - **Clicks by name press only what is visible**: with accessibility on, `click_text` and `smart_click` could press an entry of a closed menu ("Save As..." for "Save") or a button in another window of the same program. Something scrolled out of view must now be scrolled to first.
