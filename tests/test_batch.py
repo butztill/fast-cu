@@ -94,7 +94,7 @@ class TestBatch(KWinFreeTestCase):
         rt.click_text = fake_click_text
         img = np.zeros((100, 120, 3), dtype=np.uint8)
         img[20:30, 40:55] = [255, 128, 0]  # #ff8000 patch
-        rt.capture.get_latest = lambda: types.SimpleNamespace(image=img, width=120, height=100, seq=1)
+        rt.capture.get_latest = lambda: CachedFrame(width=120, height=100, timestamp=0.0, seq=1, image=img)
 
         with patch("time.sleep"), patch("fast_cu.grounding.ocr_read_text", return_value={"ok": True, "text": "1600"}):
             res = rt.execute_step(

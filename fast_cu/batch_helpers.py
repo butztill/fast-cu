@@ -78,6 +78,13 @@ def is_step_read_only(step: Any, read_only_ops: frozenset[str], *, for_pause: bo
     return op in read_only_ops
 
 
+def wrong_window(want: str, active: dict | None) -> dict[str, Any]:
+    """The refusal when input would go to another window than the agent asked for."""
+    shown = active or {}
+    error = f"window guard aborted: expected '{want}', active is '{shown.get('app_id')}' ({shown.get('caption')})"
+    return {"ok": False, "window_mismatch": True, "active": active, "error": error}
+
+
 def _subst(obj: Any, vals: dict) -> Any:
     """Replace whole-string "$name" values in a step template (nested lists/dicts included)."""
     if isinstance(obj, str) and obj.startswith("$") and obj[1:] in vals:

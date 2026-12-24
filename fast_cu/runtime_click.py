@@ -8,12 +8,21 @@ from typing import Any
 import numpy as np
 
 from . import deps, kwin_bridge
-from .batch_helpers import window_hit
+from .batch_helpers import window_hit, wrong_window
 from .grounding import SURE_SCORE
 from .runtime_base import RuntimeBase
 from .servo import servo_drag, servo_hold_until, servo_scroll_to
 
 _MENU_REACH = 200  # pixels
+
+
+_Found = tuple[tuple[int, int], dict[str, Any]]
+
+
+def _is_plain_click(args: dict) -> bool:
+    """One left click right on the text, anywhere: what an element's own action does too."""
+    is_single = str(args.get("button", "left")) == "left" and int(args.get("count", 1)) == 1
+    return is_single and not args.get("roi") and int(args.get("dx", 0)) == 0 and int(args.get("dy", 0)) == 0
 
 
 class ClickMixin(RuntimeBase):
@@ -85,81 +94,61 @@ class ClickMixin(RuntimeBase):
 
     def click_text(self, args: dict) -> dict:
         query = str(args.get("text", "")).strip()
-        button = str(args.get("button", "left"))
-        count = int(args.get("count", 1))
-        min_score = float(args.get("min_score", 0.65))
-        lang = str(args.get("lang", "auto"))
-        app_filter = args.get("app_filter")
-        roi = args.get("roi")
-        dx = int(args.get("dx", 0))
-        dy = int(args.get("dy", 0))
-
         if not query:
             return {"ok": False, "error": "text is required"}
-
+        button, count = str(args.get("button", "left")), int(args.get("count", 1))
+        dx, dy = int(args.get("dx", 0)), int(args.get("dy", 0))
         # 1) Try AT-SPI first (fastest, exact, 0 OCR/vision) when no explicit ROI/offset/disambiguation
-        if (
-            self.atspi.available
-            and button == "left"
-            and count == 1
-            and not roi
-            and dx == 0
-            and dy == 0
-            and not args.get("below")
-            and args.get("occurrence") is None
-        ):
-            nodes = self._visible_elements(app_filter)
-            hits = self.atspi.find_semantic(text=query, nodes=nodes) if nodes else []
-            if hits:
-                node = hits[0]
-                self._gate("click", label=str(node.name or ""), node=node)
-                act = self.atspi.invoke_action(node, only_preferred=True)
-                if act.get("ok"):
-                    return {"ok": True, "matched": node.name, "role": node.role, **act}
-                if node.bounds:
-                    x, y, w, h = node.bounds
-                    self._sync_screen_size()
-                    res = self.uinput.move_and_click(x + w // 2, y + h // 2, button=button, count=count)
-                    return {**res, "matched": node.name, "grounding": "atspi_bounds"}
+        may_be_any = not args.get("below") and args.get("occurrence") is None and _is_plain_click(args)
+        if may_be_any and (clicked := self._click_element(query, args.get("app_filter"))) is not None:
+            clicked.pop("place", None)
+            return clicked
 
         # 2) Fallback: dark-UI-aware local Tesseract OCR on cached RAM frame
         cached = self.capture.get_latest()
         if cached is None:
             return {"ok": False, "error": f"'{query}' not found in AT-SPI and no PipeWire frame cached"}
-        prefer_window = args.get("occurrence") is None  # saved occurrence numbers count matches on the whole screen
-        matches, roi_fallback = self._find_text_with_roi_fallback(
-            cached.image, query, lang=lang, min_score=min_score, roi=roi, prefer_window=prefer_window
-        )
-        if not matches:
-            return {"ok": False, "error": f"'{query}' not found via AT-SPI or local OCR"}
-        below = str(args.get("below") or "").strip()
-        if below:
-            below_hits, _ = self._find_text_with_roi_fallback(
-                cached.image, below, lang=lang, min_score=min_score, roi=roi, prefer_window=prefer_window
-            )
-            if not below_hits:
-                return {"ok": False, "error": f"below anchor '{below}' not found via local OCR"}
-            anchor_y = min(h.center[1] for h in below_hits)
-            matches = [m for m in matches if m.center[1] > anchor_y]
-            if not matches:
-                return {"ok": False, "error": f"'{query}' not found below '{below}'"}
-        occ = args.get("occurrence")
-        if occ is not None:
-            ordered = sorted(matches, key=lambda m: (m.center[1], m.center[0]))
-            idx = int(occ)
-            if idx < -len(ordered) or idx >= len(ordered):
-                return {"ok": False, "error": f"occurrence {idx} out of range for {len(ordered)} match(es) of '{query}'"}
-            best = ordered[idx]
-        else:
-            best = sorted(matches, key=lambda m: (-m.score, m.center[1], m.center[0]))[0] if below else matches[0]
-        tx, ty = best.center[0] + dx, best.center[1] + dy
-        self._sync_screen_size()
-        self._emit_cursor_event(tx, ty, "click")
-        res = self.uinput.move_and_click(tx, ty, button=button, count=count)
+        best, roi_fallback, error = self._choose_text(cached.image, query, args)
+        if best is None:
+            return {"ok": False, "error": error}
+        res = self._click_at(best.center[0] + dx, best.center[1] + dy, button=button, count=count)
         out = {**res, "grounding": "local_ocr", "match": best.to_dict(), "offset_applied": [dx, dy]}
         if roi_fallback:
             out["roi_fallback"] = roi_fallback
         return out
+
+    def _choose_text(self, image: np.ndarray, query: str, args: dict) -> tuple[Any | None, str | None, str]:
+        """The place of a text that `below` and `occurrence` name: (match, where it was found instead of the roi, error)."""
+
+        def _find(text: str) -> tuple[list[Any], str | None]:
+            return self._find_text_with_roi_fallback(
+                image,
+                text,
+                lang=str(args.get("lang", "auto")),
+                min_score=float(args.get("min_score", 0.65)),
+                roi=args.get("roi"),
+                prefer_window=occurrence is None,  # saved occurrence numbers count matches on the whole screen
+            )
+
+        occurrence, below = args.get("occurrence"), str(args.get("below") or "").strip()
+        matches, roi_fallback = _find(query)
+        if not matches:
+            return None, None, f"'{query}' not found via AT-SPI or local OCR"
+        if below:
+            anchors, _ = _find(below)
+            if not anchors:
+                return None, None, f"below anchor '{below}' not found via local OCR"
+            anchor_y = min(h.center[1] for h in anchors)
+            matches = [m for m in matches if m.center[1] > anchor_y]
+            if not matches:
+                return None, None, f"'{query}' not found below '{below}'"
+        if occurrence is not None:
+            ordered, i = sorted(matches, key=lambda m: (m.center[1], m.center[0])), int(occurrence)
+            if not -len(ordered) <= i < len(ordered):
+                return None, None, f"occurrence {i} out of range for {len(ordered)} match(es) of '{query}'"
+            return ordered[i], roi_fallback, ""
+        best = min(matches, key=lambda m: (-m.score, m.center[1], m.center[0])) if below else matches[0]
+        return best, roi_fallback, ""
 
     def _visible_elements(self, app_filter: Any) -> list:
         """What the named program shows, or without a name the active one, to click on by name."""
@@ -169,135 +158,130 @@ class ClickMixin(RuntimeBase):
         app = str(win.get("app_id") or "")
         return self.atspi.snapshot(app_filter=app, pid=int(win.get("pid") or 0), visible_only=True) if app else []
 
+    def _click_element(self, text: str, app_filter: Any) -> dict | None:
+        """Press the element with this name: through its own action, or in its middle (then with "place"). None if there is none."""
+        if not self.atspi.available or not (nodes := self._visible_elements(app_filter)):
+            return None
+        hits = self.atspi.find_semantic(text=text, nodes=nodes)
+        if not hits:
+            return None
+        node = hits[0]
+        self._gate("click", label=str(node.name or ""), node=node)
+        act = self.atspi.invoke_action(node, only_preferred=True)
+        if act.get("ok"):
+            return {"ok": True, "matched": node.name, "role": node.role, **act}
+        if not node.bounds:
+            return None
+        x, y, w, h = node.bounds
+        place = x + w // 2, y + h // 2
+        return {**self._click_at(*place), "matched": node.name, "grounding": "atspi_bounds", "place": place}
+
     def _smart_click(self, step: dict) -> dict:
         """Unified grounding cascade: AT-SPI -> ui_map (stable) -> OCR -> Icon -> Color -> Local VLM."""
-        button = str(step.get("button", "left"))
-        count = int(step.get("count", 1))
-        dx = int(step.get("dx", 0))
-        dy = int(step.get("dy", 0))
-        roi = step.get("roi")
-        app_id, win_rect = self._active_app_and_rect(step)
         text = str(step.get("text") or "").strip()
         query = str(step.get("query") or text).strip()
         key = str(step.get("key") or step.get("name") or query).strip()
+        button, count = str(step.get("button", "left")), int(step.get("count", 1))
+        dx, dy = int(step.get("dx", 0)), int(step.get("dy", 0))
+        if text and _is_plain_click(step):  # exact, fastest, 0 pixels
+            clicked = self._click_element(text, step.get("app_filter") or step.get("app_id"))
+            if clicked is not None:
+                place = clicked.pop("place", None)
+                if place is None:
+                    return {**clicked, "source": "atspi_action"}
+                clicked.pop("grounding")
+                return {**clicked, "source": "atspi_bounds", "cx": place[0], "cy": place[1]}
+
+        app_id, win_rect = self._active_app_and_rect(step)
         # The learned spot already includes dx/dy, so it gets a key of its own and dx/dy is not added again.
         spot_key = f"{key}@{dx},{dy}" if key and (dx or dy) else key
-        learn = bool(step.get("learn", True))
-        context = step.get("context")
         cached = self.capture.get_latest()
         img = cached.image if cached is not None else None
+        if key and (spot := self._learned_spot(step, app_id, key, spot_key, win_rect, img)) is not None:
+            cx, cy, coord_mode = spot
+            res = self._click_at(cx, cy, button=button, count=count)
+            return {**res, "source": "ui_map", "key": key, "cx": cx, "cy": cy, "coord_mode": coord_mode}
 
-        def _maybe_learn(cx: int, cy: int) -> str | None:
-            if not learn or not key:
-                return None
-            saved = self.ui_map.remember(app_id, spot_key, int(cx), int(cy), win_rect=win_rect, image=img, context=context)
-            return str(saved.get("status")) if saved.get("ok") else None
-
-        # 1) AT-SPI (exact, fastest, 0 pixels)
-        if self.atspi.available and text and button == "left" and count == 1 and not roi and dx == 0 and dy == 0:
-            nodes = self._visible_elements(step.get("app_filter") or step.get("app_id"))
-            hits = self.atspi.find_semantic(text=text, nodes=nodes) if nodes else []
-            if hits:
-                node = hits[0]
-                self._gate("click", label=str(node.name or ""), node=node)
-                act = self.atspi.invoke_action(node, only_preferred=True)
-                if act.get("ok"):
-                    return {"ok": True, "source": "atspi_action", "matched": node.name, "role": node.role, **act}
-                if node.bounds:
-                    bx, by, bw, bh = node.bounds
-                    cx, cy = bx + bw // 2, by + bh // 2
-                    self._sync_screen_size()
-                    self._emit_cursor_event(cx, cy, "click")
-                    res = self.uinput.move_and_click(cx, cy, button=button, count=count)
-                    return {**res, "source": "atspi_bounds", "cx": cx, "cy": cy, "matched": node.name}
-
-        # 2) ui_map (only stable entries, verified with median RGB + optional template NCC)
-        if key:
-            hit = self._ui_map_lookup(app_id, spot_key, win_rect, img, step, default_min_tpl=0.55)
-            add_x = add_y = 0
-            if not hit and spot_key != key and not any(step.get(k) for k in ("text", "query", "icon", "hex", "color")):
-                hit = self._ui_map_lookup(app_id, key, win_rect, img, step, default_min_tpl=0.55)  # a spot saved with remember_ui
-                add_x, add_y = dx, dy
-            if hit:
-                cx, cy = int(hit["cx"]) + add_x, int(hit["cy"]) + add_y
-                res = self._click_at(cx, cy, button=button, count=count)
-                return {**res, "source": "ui_map", "key": key, "cx": cx, "cy": cy, "coord_mode": hit["coord_mode"]}
-
-        # 3) Local OCR
-        if text and img is not None:
-            matches, roi_fallback = self._find_text_with_roi_fallback(
-                img,
-                text,
-                lang=str(step.get("lang", "auto")),
-                min_score=float(step.get("min_score", 0.65)),
-                roi=roi,
+        found = None
+        if img is not None:
+            found = (
+                self._find_by_text(step, text, img)
+                or self._find_by_icon(step, app_id, img)
+                or self._find_by_color(step)
+                or self._find_by_model(step, query, img)
             )
-            if matches:
-                best = matches[0]
-                cx, cy = best.center[0] + dx, best.center[1] + dy
-                res = self._click_at(cx, cy, button=button, count=count)
-                status = _maybe_learn(cx, cy)
-                out: dict[str, Any] = {**res, "source": "local_ocr", "cx": cx, "cy": cy, "match": best.to_dict()}
-                if status:
-                    out["ui_map_status"] = status
-                if roi_fallback:
-                    out["roi_fallback"] = roi_fallback
-                return out
+        if img is None or found is None:
+            return {"ok": False, "error": f"smart_click failed for '{key or query}' across all enabled backends"}
+        (x, y), details = found
+        cx, cy = x + dx, y + dy
+        out = {**self._click_at(cx, cy, button=button, count=count), "cx": cx, "cy": cy, **details}
+        if key and bool(step.get("learn", True)):
+            saved = self.ui_map.remember(app_id, spot_key, cx, cy, win_rect=win_rect, image=img, context=step.get("context"))
+            if saved.get("ok"):
+                out["ui_map_status"] = str(saved.get("status"))
+        return out
 
-        # 4) Icon template
-        icon_name = step.get("icon") or (step.get("name") if step.get("app") else None)
-        if icon_name and img is not None:
-            icon_app = str(step.get("app") or app_id)
-            ires = self.icons.match(
-                img,
-                icon_app,
-                str(icon_name),
-                roi=roi,
-                min_score=float(step.get("min_icon_score", 0.72)),
-                use_color=bool(step.get("use_color", False)),
-            )
-            if ires.get("ok"):
-                cx, cy = int(ires["cx"]) + dx, int(ires["cy"]) + dy
-                res = self._click_at(cx, cy, button=button, count=count)
-                status = _maybe_learn(cx, cy)
-                out = {**res, "source": "icon_template", "cx": cx, "cy": cy, "score": ires["score"]}
-                if status:
-                    out["ui_map_status"] = status
-                return out
+    def _learned_spot(
+        self, step: dict, app_id: str, key: str, spot_key: str, win_rect: dict | None, img: np.ndarray | None
+    ) -> tuple[int, int, str] | None:
+        """Where this was clicked before (only stable entries, verified with median RGB + optional template NCC)."""
+        if hit := self._ui_map_lookup(app_id, spot_key, win_rect, img, step, default_min_tpl=0.55):
+            return int(hit["cx"]), int(hit["cy"]), hit["coord_mode"]
+        if spot_key == key or any(step.get(k) for k in ("text", "query", "icon", "hex", "color")):
+            return None
+        if hit := self._ui_map_lookup(app_id, key, win_rect, img, step, default_min_tpl=0.55):  # a spot saved with remember_ui
+            return int(hit["cx"]) + int(step.get("dx", 0)), int(hit["cy"]) + int(step.get("dy", 0)), hit["coord_mode"]
+        return None
 
-        # 5) Color blob
-        if (step.get("hex") or step.get("color")) and img is not None:
-            cres = self.execute_step({**step, "op": "find_color"})
-            if cres.get("ok"):
-                cx, cy = int(cres["cx"]) + dx, int(cres["cy"]) + dy
-                res = self._click_at(cx, cy, button=button, count=count)
-                status = _maybe_learn(cx, cy)
-                out = {**res, "source": "color_blob", "cx": cx, "cy": cy, "color": cres["hex"], "count": cres["count"]}
-                if status:
-                    out["ui_map_status"] = status
-                return out
+    # Each _find_by_* returns the place and what to report about it, or None.
 
-        # 6) Optional local VLM grounding (auto normalized_1000 for Qwen3-VL)
-        if bool(step.get("allow_vlm", True)) and query and img is not None and deps.vlm_status().get("configured"):
-            vlm_roi = self._resolve_vlm_roi(step, img)
-            vres = deps.ground_with_local_vlm(
-                img,
-                query,
-                roi=vlm_roi,
-                normalized_1000=step.get("normalized_1000"),
-                zoom_pass=bool(step.get("zoom_pass", True)),
-                timeout_s=float(step.get("timeout_s", 8.0)),
-            )
-            if vres.get("ok"):
-                cx, cy = int(vres["cx"]) + dx, int(vres["cy"]) + dy
-                res = self._click_at(cx, cy, button=button, count=count)
-                status = _maybe_learn(cx, cy)
-                out = {**res, "source": "local_vlm", "cx": cx, "cy": cy, "vlm": vres}
-                if status:
-                    out["ui_map_status"] = status
-                return out
+    def _find_by_text(self, step: dict, text: str, img: np.ndarray) -> _Found | None:
+        if not text:
+            return None
+        lang, min_score = str(step.get("lang", "auto")), float(step.get("min_score", 0.65))
+        matches, roi_fallback = self._find_text_with_roi_fallback(img, text, lang=lang, min_score=min_score, roi=step.get("roi"))
+        if not matches:
+            return None
+        fallback = {"roi_fallback": roi_fallback} if roi_fallback else {}
+        return matches[0].center, {"source": "local_ocr", "match": matches[0].to_dict(), **fallback}
 
-        return {"ok": False, "error": f"smart_click failed for '{key or query}' across all enabled backends"}
+    def _find_by_icon(self, step: dict, app_id: str, img: np.ndarray) -> _Found | None:
+        name = step.get("icon") or (step.get("name") if step.get("app") else None)
+        if not name:
+            return None
+        res = self.icons.match(
+            img,
+            str(step.get("app") or app_id),
+            str(name),
+            roi=step.get("roi"),
+            min_score=float(step.get("min_icon_score", 0.72)),
+            use_color=bool(step.get("use_color", False)),
+        )
+        if not res.get("ok"):
+            return None
+        return (int(res["cx"]), int(res["cy"])), {"source": "icon_template", "score": res["score"]}
+
+    def _find_by_color(self, step: dict) -> _Found | None:
+        if not (step.get("hex") or step.get("color")):
+            return None
+        res = self.execute_step({**step, "op": "find_color"})
+        if not res.get("ok"):
+            return None
+        return (int(res["cx"]), int(res["cy"])), {"source": "color_blob", "color": res["hex"], "count": res["count"]}
+
+    def _find_by_model(self, step: dict, query: str, img: np.ndarray) -> _Found | None:
+        """Ask the local model (auto normalized_1000 for Qwen3-VL)."""
+        if not query or not bool(step.get("allow_vlm", True)) or not deps.vlm_status().get("configured"):
+            return None
+        res = deps.ground_with_local_vlm(
+            img,
+            query,
+            roi=self._resolve_vlm_roi(step, img),
+            normalized_1000=step.get("normalized_1000"),
+            zoom_pass=bool(step.get("zoom_pass", True)),
+            timeout_s=float(step.get("timeout_s", 8.0)),
+        )
+        return ((int(res["cx"]), int(res["cy"])), {"source": "local_vlm", "vlm": res}) if res.get("ok") else None
 
     def _check_cursor_in_window(self, req_win: str) -> dict | None:
         """Refuse coordinate-free clicks/holds when the desktop cursor is outside require_window."""
@@ -406,102 +390,85 @@ class ClickMixin(RuntimeBase):
         return res
 
     def click(self, args: dict) -> tuple[dict, dict | None]:
-        button = str(args.get("button", "left"))
-        count = int(args.get("count", 1))
-        hold_ms = int(args.get("hold_ms", 0))
-        delivery = str(args.get("delivery", "pointer")).lower()
         require_window = str(args.get("require_window", "") or "").strip()
         detect_dialog = bool(args.get("detect_dialog", False))
-        win_before = None
-        if require_window or detect_dialog:
-            wb = deps.active_window_kwin()
-            if isinstance(wb, dict):
-                win_before = wb.get("window") if isinstance(wb.get("window"), dict) else wb
-            if require_window and not window_hit(require_window, win_before):
-                return {
-                    "ok": False,
-                    "window_mismatch": True,
-                    "active": win_before,
-                    "error": f"window guard aborted: expected '{require_window}', active is '{(win_before or {}).get('app_id', '')}' ({(win_before or {}).get('caption', '')})",
-                }, None
+        before = self._window_or_none() if require_window or detect_dialog else None
+        if require_window and not window_hit(require_window, before):
+            return wrong_window(require_window, before), None
         self._sync_screen_size()
+        res = self._click_target(args, require_window)
+        if not res.get("ok"):
+            return res, None
+        after = self._window_or_none() if detect_dialog and before is not None else None
+        if before is not None and after is not None and any(after.get(k) != before.get(k) for k in ("caption", "app_id")):
+            res["window_changed"] = {"from": before.get("caption", ""), "to": after.get("caption", ""), "to_app": after.get("app_id", "")}
+        mode, tree = args.get("observe_after", "none"), args.get("tree_after", "none")
+        picture = None
+        if mode != "none" or tree != "none":
+            res["observation"], picture = self.observe({"mode": mode, "tree": tree, "wait_settled": bool(args.get("wait_settled", True))})
+        return res, picture
 
-        def _hold() -> dict:
-            return self.uinput.rel_button(
-                button=button,
-                count=count,
-                hold_ms=hold_ms,
-                cancel_check=self._cancel_check(self.epoch.current_epoch if self._active_epoch is None else None),
-            )
+    @staticmethod
+    def _window_or_none() -> dict | None:
+        """The active window, None if KWin does not tell it."""
+        res = deps.active_window_kwin()
+        if not isinstance(res, dict):
+            return None
+        return res["window"] if isinstance(res.get("window"), dict) else res
 
-        def _ptr_click(cx: int, cy: int) -> dict:
-            self._emit_cursor_event(cx, cy, "click")
-            if hold_ms > 0:
-                moved = self.uinput.move_to(cx, cy)
-                if not moved.get("ok"):
-                    return moved
-                time.sleep(self.uinput.timing.hover_settle)
-                return {**_hold(), "x": cx, "y": cy}
-            if delivery == "pen":
-                return self.uinput.pen_tap(cx, cy, count=count)
-            return self.uinput.move_and_click(cx, cy, button=button, count=count)
-
-        if "mark" in args and args["mark"] is not None:
-            mid = int(args["mark"])
-            m = self._last_marks.get(mid)
-            if not m:
-                return {"ok": False, "error": f"mark #{mid} not in latest SoM snapshot"}, None
-            res = _ptr_click(int(m["cx"]), int(m["cy"]))
-            res["mark"] = m
-        elif hold_ms > 0 and (args.get("text") or args.get("element_index") is not None):
-            return {"ok": False, "error": "hold_ms needs x/y, rx/ry or mark (locate_text finds the position of a text)"}, None
-        elif "element_index" in args and args["element_index"] is not None:
-            node = self.atspi.get_by_index(int(args["element_index"]))
-            if node is None:
-                return {"ok": False, "error": f"element_index {args['element_index']} not found"}, None
-            self._gate("click", label=str(node.name or ""), node=node)
-            act = self.atspi.invoke_action(node)
-            if act.get("ok"):
-                res = {"ok": True, "element": node.name, **act}
-            elif node.bounds:
-                x, y, w, h = node.bounds
-                res = _ptr_click(x + w // 2, y + h // 2)
-            else:
-                return {"ok": False, "error": "element has neither action nor bounds"}, None
-        elif "text" in args and args["text"]:
-            res = self.click_text(args)
-        elif (pt := self._resolve_point(args)) is not None:
-            res = _ptr_click(pt[0], pt[1])
-        elif "button" in args or hold_ms > 0:
+    def _click_target(self, args: dict, require_window: str) -> dict:
+        """Click what the arguments name: a mark, an element, a text, a place, or wherever the pointer is."""
+        hold_ms = int(args.get("hold_ms", 0))
+        if args.get("mark") is not None:
+            mark = self._last_marks.get(int(args["mark"]))
+            if not mark:
+                return {"ok": False, "error": f"mark #{int(args['mark'])} not in latest SoM snapshot"}
+            return {**self._click_place(args, int(mark["cx"]), int(mark["cy"])), "mark": mark}
+        if hold_ms > 0 and (args.get("text") or args.get("element_index") is not None):
+            return {"ok": False, "error": "hold_ms needs x/y, rx/ry or mark (locate_text finds the position of a text)"}
+        if args.get("element_index") is not None:
+            return self._click_listed_element(args)
+        if args.get("text"):
+            return self.click_text(args)
+        if (pt := self._resolve_point(args)) is not None:
+            return self._click_place(args, pt[0], pt[1])
+        if "button" in args or hold_ms > 0:
             # Coordinate-free click/hold on _rel_ui (zero EV_ABS warping for 3D games).
             # Guard against clicking the taskbar / another monitor when pointer-lock is lost.
-            guard_win = require_window or self._batch_require_window
-            if (cerr := self._check_cursor_in_window(guard_win)) is not None:
-                return cerr, None
-            res = _hold()
-        else:
-            return {"ok": False, "error": "provide mark, element_index, text, x+y, rx+ry, or button"}, None
+            outside = self._check_cursor_in_window(require_window or self._batch_require_window)
+            return self._hold_button(args) if outside is None else outside
+        return {"ok": False, "error": "provide mark, element_index, text, x+y, rx+ry, or button"}
 
-        if detect_dialog and res.get("ok") and win_before is not None:
-            wa = deps.active_window_kwin()
-            if isinstance(wa, dict):
-                win_after = wa["window"] if isinstance(wa.get("window"), dict) else wa
-                if win_after.get("caption") != win_before.get("caption") or win_after.get("app_id") != win_before.get("app_id"):
-                    res["window_changed"] = {
-                        "from": win_before.get("caption", ""),
-                        "to": win_after.get("caption", ""),
-                        "to_app": win_after.get("app_id", ""),
-                    }
-        obs_mode = args.get("observe_after", "none")
-        tree_after = args.get("tree_after", "none")
-        img_block = None
-        if res.get("ok") and (obs_mode != "none" or tree_after != "none"):
-            obs, img_block = self.observe(
-                {
-                    "mode": obs_mode,
-                    "tree": tree_after,
-                    "wait_settled": bool(args.get("wait_settled", True)),
-                }
-            )
-            res["observation"] = obs
-        return res, img_block
+    def _click_listed_element(self, args: dict) -> dict:
+        node = self.atspi.get_by_index(int(args["element_index"]))
+        if node is None:
+            return {"ok": False, "error": f"element_index {args['element_index']} not found"}
+        self._gate("click", label=str(node.name or ""), node=node)
+        act = self.atspi.invoke_action(node)
+        if act.get("ok"):
+            return {"ok": True, "element": node.name, **act}
+        if not node.bounds:
+            return {"ok": False, "error": "element has neither action nor bounds"}
+        x, y, w, h = node.bounds
+        return self._click_place(args, x + w // 2, y + h // 2)
+
+    def _click_place(self, args: dict, x: int, y: int) -> dict:
+        self._emit_cursor_event(x, y, "click")
+        count = int(args.get("count", 1))
+        if int(args.get("hold_ms", 0)) > 0:
+            moved = self.uinput.move_to(x, y)
+            if not moved.get("ok"):
+                return moved
+            time.sleep(self.uinput.timing.hover_settle)
+            return {**self._hold_button(args), "x": x, "y": y}
+        if str(args.get("delivery", "pointer")).lower() == "pen":
+            return self.uinput.pen_tap(x, y, count=count)
+        return self.uinput.move_and_click(x, y, button=str(args.get("button", "left")), count=count)
+
+    def _hold_button(self, args: dict) -> dict:
+        return self.uinput.rel_button(
+            button=str(args.get("button", "left")),
+            count=int(args.get("count", 1)),
+            hold_ms=int(args.get("hold_ms", 0)),
+            cancel_check=self._cancel_check(self.epoch.current_epoch if self._active_epoch is None else None),
+        )

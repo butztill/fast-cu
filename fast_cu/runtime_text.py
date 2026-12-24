@@ -5,122 +5,148 @@ from __future__ import annotations
 import os
 import re
 import time
+from collections.abc import Callable
 from typing import Any
 
 from . import deps, grounding
 from .batch_helpers import compare_read_values
+from .capture import CachedFrame
 from .input_ctrl import NUMPAD_CHAR_MAP
 from .runtime_base import RuntimeBase
+
+_LABEL_CACHE_S = 30.0
+_LABEL_CACHE_SIZE = 64
+_CLICK_ANSWER_RATIO = 0.004  # part of the pixels around a field that changes when the field gets the focus
+_FIELD_OPTIONS = (  # that one entry of "fields" may set for itself
+    "check_change",
+    "fail_on_no_change",
+    "roi",
+    "change_timeout_ms",
+    "min_diff_ratio",
+    "lang",
+    "below",
+    "occurrence",
+)
+
+
+def _around(frame: CachedFrame, x: int, y: int, *, sides: int, above: int, below: int) -> list[int]:
+    """The region [x, y, w, h] around a place, cut off at the edges of the picture."""
+    x0, y0 = max(0, x - sides), max(0, y - above)
+    x1, y1 = min(frame.width, x + sides), min(frame.height, y + below)
+    return [x0, y0, max(1, x1 - x0), max(1, y1 - y0)]
 
 
 class TextMixin(RuntimeBase):
     """Part of FastCuRuntime."""
 
+    # --- typing ---
+
     def type_text(self, args: dict) -> dict:
         text = str(args.get("text", "")).replace("\r\n", "\n").replace("\r", "\n")
         self._gate("input")  # the EIS typing path does not go through UInputController
-        if not self._approved and ("\n" in text or args.get("submit")) and self.policy.asks(*self._active_names()):
+        if not self._approved and ("\n" in text or args.get("submit")):
             app, desktop = self._active_names()
-            risk = "submit" if self.policy.confirm_app(app, desktop) else self._enter_risk(app)
-            if risk:
+            if risk := self._risk_of_enter_in(app, desktop):
                 self._confirm(f"type and {risk}: {text[:200]}", app)
                 self._approved = True
                 try:
                     return self.type_text(args)
                 finally:
                     self._approved = False
-        if ("\t" in text or "\n" in text) and str(args.get("method", "auto")).lower() not in ("paste", "clipboard"):
-            # The clipboard would turn Tab into a space; send them as real key presses instead.
-            res: dict = {"ok": True}
-            first_seg = True
-            for part in re.split(r"(\t|\n)", text):
-                if (perr := self.safety.check()) is not None:
-                    return perr
-                if part in ("\t", "\n"):
-                    res = self.uinput.press_combo("tab" if part == "\t" else "enter")
-                    first_seg = False
-                elif part:
-                    res = self.type_text({**args, "text": part, "clear": bool(args.get("clear", False)) and first_seg, "submit": False})
-                    first_seg = False
-                if not res.get("ok", False):
-                    return res
-            if bool(args.get("submit", False)):
-                res = self.uinput.press_combo("enter")
-            return res
         method = str(args.get("method", "auto")).lower()
-        clear = bool(args.get("clear", False))
-        submit = bool(args.get("submit", False))
-        paste_combo = str(args.get("paste_combo", "ctrl+v"))
+        clear, submit = bool(args.get("clear", False)), bool(args.get("submit", False))
+        if ("\t" in text or "\n" in text) and method not in ("paste", "clipboard"):
+            return self._type_with_keys_between(text, args, clear, submit)
+        typed = self._type_with_eis(text, method, clear, submit) or self._type_with_numpad(text, method, clear, submit)
+        return typed or self._paste(text, clear, submit, str(args.get("paste_combo", "ctrl+v")))
 
-        if method in ("auto", "eis") and bool(text) and self.eis.kbd_ready():
-            click_wait = self.uinput.timing.click_wait
-            since_click = time.monotonic() - float(getattr(self.uinput, "last_click_ts", 0.0) or 0.0)
-            if since_click < click_wait:
-                time.sleep(max(0.015, click_wait - since_click))
-            if clear:
-                self.uinput.press_combo("ctrl+a")
-                self.uinput.press_combo("backspace")
-            if self.eis.type_text(text):
-                if submit:
-                    self.uinput.press_combo("enter")
-                return {"ok": True, "length": len(text), "method": "eis_xkb"}
-            if method == "eis":
-                return {"ok": False, "error": "EIS XKB keymap does not contain all characters"}
+    def _risk_of_enter_in(self, app: str, desktop: str) -> str | None:
+        """What enter could set off in this program, if the user wants to be asked first."""
+        if not self.policy.asks(app, desktop):
+            return None
+        return "submit" if self.policy.confirm_app(app, desktop) else self._enter_risk(app)
 
-        # Main-row KEY_0..KEY_9 + KEY_DOT + NumLock-independent keypad operators
-        # (KEY_KPMINUS/KPPLUS/KPSLASH/KPASTERISK) emit identically on DE & US with NumLock OFF/ON,
-        # so numeric floats bypass Klipper/Wayland async clipboard completely in auto mode.
-        use_numpad = method == "numpad" or (
-            method == "auto" and bool(text) and len(text) <= 16 and all(ch in NUMPAD_CHAR_MAP for ch in text)
-        )
-        prof = self._batch_profile
-        fast_prof = prof == "fast"
-        if use_numpad:
-            # Toolkits (Blender/Qt/GTK) need ~120 ms after a click to enter edit mode in balanced mode;
-            # verified live: <=45 ms dropped typed values. fast profile uses a tighter 70 ms floor.
-            click_wait = self.uinput.timing.click_wait
-            since_click = time.monotonic() - float(getattr(self.uinput, "last_click_ts", 0.0) or 0.0)
-            if since_click < click_wait:
-                time.sleep(max(0.015, click_wait - since_click))
-            if clear:
-                self.uinput.press_combo("ctrl+a")
-                time.sleep(0.03)
-                self.uinput.press_combo("backspace")
-                time.sleep(0.03)
-            res = self.uinput.type_numpad(text, submit=submit)
-            if res.get("ok"):
+    def _type_with_keys_between(self, text: str, args: dict, clear: bool, submit: bool) -> dict:
+        """The clipboard would turn Tab into a space; send Tab and Enter as real key presses instead."""
+        res: dict = {"ok": True}
+        for i, part in enumerate(p for p in re.split(r"(\t|\n)", text) if p):
+            if (paused := self.safety.check()) is not None:
+                return paused
+            if part in ("\t", "\n"):
+                res = self.uinput.press_combo("tab" if part == "\t" else "enter")
+            else:
+                res = self.type_text({**args, "text": part, "clear": clear and i == 0, "submit": False})
+            if not res.get("ok", False):
                 return res
-            if method == "numpad":
-                return res
+        return self.uinput.press_combo("enter") if submit else res
 
-        if self._in_batch_clip:
-            if self._batch_saved_clip is None:
-                self._batch_saved_clip = deps.clipboard_save()
-            prev_clip_restore = None
-        else:
-            prev_clip_restore = deps.clipboard_save()
+    def _wait_after_click(self, wait: Callable[[float], None] | None = None) -> None:
+        """Toolkits (Blender/Qt/GTK) need a moment after a click to enter edit mode; typing earlier drops characters."""
+        click_wait = self.uinput.timing.click_wait
+        since_click = time.monotonic() - float(getattr(self.uinput, "last_click_ts", 0.0) or 0.0)
+        if since_click < click_wait:
+            (wait or (lambda left: time.sleep(max(0.015, left))))(click_wait - since_click)
+
+    def _type_with_eis(self, text: str, method: str, clear: bool, submit: bool) -> dict | None:
+        """None if this way does not work here and another one should be tried."""
+        if method not in ("auto", "eis") or not text or not self.eis.kbd_ready():
+            return None
+        self._wait_after_click()
+        if clear:
+            self.uinput.press_combo("ctrl+a")
+            self.uinput.press_combo("backspace")
+        if self.eis.type_text(text):
+            if submit:
+                self.uinput.press_combo("enter")
+            return {"ok": True, "length": len(text), "method": "eis_xkb"}
+        return {"ok": False, "error": "EIS XKB keymap does not contain all characters"} if method == "eis" else None
+
+    def _type_with_numpad(self, text: str, method: str, clear: bool, submit: bool) -> dict | None:
+        """Digits and operators. None if the text has others, or if it did not work and the clipboard should be tried.
+
+        The main-row digits and the NumLock-independent keypad operators are the same on every layout, so numbers
+        bypass the asynchronous clipboard of Klipper and Wayland.
+        """
+        is_short_number = bool(text) and len(text) <= 16 and all(ch in NUMPAD_CHAR_MAP for ch in text)
+        if method != "numpad" and not (method == "auto" and is_short_number):
+            return None
+        self._wait_after_click()
+        if clear:
+            for combo in ("ctrl+a", "backspace"):
+                self.uinput.press_combo(combo)
+                time.sleep(0.03)
+        res = self.uinput.type_numpad(text, submit=submit)
+        return res if res.get("ok") or method == "numpad" else None
+
+    def _paste(self, text: str, clear: bool, submit: bool, paste_combo: str) -> dict:
+        fast = self._batch_profile == "fast"
+        copied_before = None
+        if not self._in_batch_clip:
+            copied_before = deps.clipboard_save()
+        elif self._batch_saved_clip is None:  # the batch puts it back at its end
+            self._batch_saved_clip = deps.clipboard_save()
 
         # Set clipboard BEFORE select-all so Klipper propagates to Wayland while we focus/select.
-        set_res = deps.clipboard_set(text)
-        if not set_res.get("ok"):
-            return {"ok": False, "error": f"clipboard_set failed: {set_res.get('error')}"}
+        copied = deps.clipboard_set(text)
+        if not copied.get("ok"):
+            return {"ok": False, "error": f"clipboard_set failed: {copied.get('error')}"}
         if clear:
             self.uinput.press_combo("ctrl+a")
             time.sleep(0.03)
         else:
-            time.sleep(0.025 if fast_prof else 0.035)
-        paste_res = self.uinput.press_combo(paste_combo)
-        if fast_prof:
+            time.sleep(0.025 if fast else 0.035)
+        res = self.uinput.press_combo(paste_combo)
+        if fast:
             time.sleep(0.07 if submit else 0.05)
         else:
             time.sleep(0.12 if submit else 0.08)
-        if submit and paste_res.get("ok"):
+        if submit and res.get("ok"):
             self.uinput.press_combo("enter")
-            time.sleep(0.04 if fast_prof else 0.075)
-        if prev_clip_restore is not None:
+            time.sleep(0.04 if fast else 0.075)
+        if copied_before is not None:
             time.sleep(0.02 if submit else 0.06)
-            deps.clipboard_restore(prev_clip_restore)
-        return {**paste_res, "text_len": len(text), "submit": submit, "method": "clipboard_paste"}
+            deps.clipboard_restore(copied_before)
+        return {**res, "text_len": len(text), "submit": submit, "method": "clipboard_paste"}
 
     def command_palette(self, target: str) -> dict:
         pal = deps.resolve_palette(target)
@@ -134,255 +160,224 @@ class TextMixin(RuntimeBase):
         # Accept the aliases models commonly guess; canonical name is "combo".
         return str(step.get("combo") or step.get("keys") or step.get("key") or "")
 
-    @staticmethod
-    def _crop(frame: Any, box: list[int]) -> Any:
-        if hasattr(frame, "crop_rgb"):
-            return frame.crop_rgb(box).copy()
-        x, y, w, h = box
-        return frame.image[y : y + h, x : x + w].copy()
-
-    def _still_shows(self, frame: Any, box: list[int], seen: Any) -> bool:
-        """Is the label still where it was read? A panel that scrolled has another field there now."""
-        return frame is not None and deps.same_pixels(self._crop(frame, box), seen)
+    # --- form fields ---
 
     def set_fields(self, step: dict) -> dict:
         """Click (or locate by label + dx/dy) a field, then type values via Tab/Enter, or fill multi-label fields."""
-        count = max(1, int(step.get("count", 2)))
-        verify = bool(step.get("verify", False))
-        # Mode 1: label-keyed multi-field list/dict (no blind Tab onto unit dropdowns)
-        fields_arg = step.get("fields")
-        if fields_arg is not None:
-            items: list[dict[str, Any]] = []
-            if isinstance(fields_arg, dict):
-                items = [{"label": str(k), "value": v} for k, v in fields_arg.items()]
-            elif isinstance(fields_arg, list):
-                items = [f for f in fields_arg if isinstance(f, dict) and f.get("label") is not None]
-            if not items:
-                return {"ok": False, "error": 'set_fields "fields" must be a non-empty dict or list of {label, value}'}
-            filled: list[dict[str, Any]] = []
-            for idx, item in enumerate(items):
-                if (perr := self.safety.check()) is not None:
-                    return {**perr, "failed_field_index": idx}
-                sub_step: dict[str, Any] = {
-                    "label": str(item["label"]),
-                    "values": [item.get("value", "")],
-                    "dx": int(item.get("dx", step.get("dx", 130))),
-                    "dy": int(item.get("dy", step.get("dy", 0))),
-                    "min_score": float(item.get("min_score", step.get("min_score", 0.85))),
-                    "count": int(item.get("count", count)),
-                    "submit": bool(item.get("submit", step.get("submit", True))),
-                }
-                for opt_k in (
-                    "check_change",
-                    "fail_on_no_change",
-                    "roi",
-                    "change_timeout_ms",
-                    "min_diff_ratio",
-                    "lang",
-                    "below",
-                    "occurrence",
-                ):
-                    val = item.get(opt_k, step.get(opt_k))
-                    if val is not None:
-                        sub_step[opt_k] = bool(val) if opt_k in ("check_change", "fail_on_no_change") else val
-                r = self.set_fields(sub_step)
-                if not r.get("ok"):
-                    return {**r, "failed_field_index": idx, "failed_label": sub_step["label"]}
-                entry: dict[str, Any] = {"label": sub_step["label"], "ok": True}
-                if "anchor" in r:
-                    entry["anchor"] = r["anchor"]
-                if verify and "anchor" in r:
-                    cached = self.capture.get_latest()
-                    if cached is not None:
-                        ax, ay = r["anchor"]
-                        vroi = [max(0, ax - 80), max(0, ay - 16), 160, 32]
-                        vcrop = cached.crop_rgb(vroi) if hasattr(cached, "crop_rgb") else cached.image
-                        vroi_arg = None if hasattr(cached, "crop_rgb") else vroi
-                        read = grounding.ocr_read_text(vcrop, roi=vroi_arg, lang=str(step.get("lang", "auto")))
-                        entry["read_back"] = read.get("text", "").strip()
-                filled.append(entry)
-            return {"ok": True, "fields": len(filled), "details": filled}
-
+        if step.get("fields") is not None:
+            return self._set_labeled_fields(step)
         values = step.get("values")
         if not isinstance(values, list) or not values:
             return {"ok": False, "error": 'set_fields needs "values": [..] (with x+y/rx+ry or "label") or "fields"'}
         label = str(step.get("label", "")).strip()
-        frame_before = self.capture.get_latest()
-        label_cache_key = None
-        used_label_cache = False
+        frame = self.capture.get_latest()
+        cached_key = None
         if label:
-            dx_val = int(step.get("dx", 130))
-            dy_val = int(step.get("dy", 0))
-            roi_val = step.get("roi")
-            roi_key = tuple(int(v) for v in roi_val) if isinstance(roi_val, (list, tuple)) and len(roi_val) == 4 else None
-            app_id, win_rect = self._active_app_and_rect(step)
-            label_cache_key = (
-                app_id,
-                label.lower(),
-                roi_key,
-                dx_val,
-                dy_val,
-                step.get("occurrence"),
-                str(step.get("below", "")).strip().lower(),
-            )
-            cache = self._label_cache
-            known = cache.get(label_cache_key)
-            if (
-                known is not None
-                and step.get("use_cache", True)
-                and (time.monotonic() - known[3]) < 30.0
-                and known[2] == win_rect
-                and self._still_shows(frame_before, *known[4])
-            ):
-                res = self.execute_step({"op": "click", "x": known[0], "y": known[1], "count": count})
-                res["x"], res["y"] = known[0], known[1]
-                used_label_cache = True
-            else:
-                click_args: dict[str, Any] = {
-                    "text": label,
-                    "count": count,
-                    "dx": dx_val,
-                    "dy": dy_val,
-                    "min_score": float(step.get("min_score", 0.85)),
-                }
-                for opt_k in ("roi", "lang", "below", "occurrence"):
-                    if step.get(opt_k) is not None:
-                        click_args[opt_k] = step[opt_k]
-                res = self.click_text(click_args)
-                box = (res.get("match") or {}).get("box")
-                if res.get("ok") and "x" in res and "y" in res and box and frame_before is not None:
-                    if len(cache) >= 64:
-                        cache.pop(next(iter(cache)))
-                    seen = (box, self._crop(frame_before, box))
-                    cache[label_cache_key] = (int(res["x"]), int(res["y"]), win_rect, time.monotonic(), seen)
+            clicked, cached_key = self._click_label(step, label, frame)
+        elif (pt := self._resolve_point(step)) is not None:
+            clicked = self.execute_step({"op": "click", "x": pt[0], "y": pt[1], "count": self._clicks(step)})
         else:
-            pt = self._resolve_point(step)
-            if pt is None:
-                return {"ok": False, "error": 'set_fields needs "values": [..] and either x+y/rx+ry or "label"'}
-            res = self.execute_step({"op": "click", "x": pt[0], "y": pt[1], "count": count})
-        if not res.get("ok"):
-            return res
-        click_wait = self.uinput.timing.click_wait
-        enter_wait = self.uinput.timing.enter_wait
-        tab_wait = self.uinput.timing.tab_wait
-        since_click = time.monotonic() - float(getattr(self.uinput, "last_click_ts", 0.0) or 0.0)
-        if since_click < click_wait:
-            rem = click_wait - since_click
-            if frame_before is not None and "x" in res and "y" in res and bool(step.get("dynamic_click_wait", True)):
-                # Event-driven click wait: return as soon as the clicked field visibly responds (highlight/caret)
-                # inside a tight ROI, capped safely at `click_wait` when no visual change is seen.
-                fb_w = getattr(frame_before, "width", None) or frame_before.image.shape[1]
-                fb_h = getattr(frame_before, "height", None) or frame_before.image.shape[0]
-                cx0 = max(0, int(res["x"]) - 90)
-                cy0 = max(0, int(res["y"]) - 16)
-                cx1 = min(fb_w, int(res["x"]) + 90)
-                cy1 = min(fb_h, int(res["y"]) + 16)
-                c_roi = [cx0, cy0, max(1, cx1 - cx0), max(1, cy1 - cy0)]
-                c_before = frame_before.crop_rgb(c_roi) if hasattr(frame_before, "crop_rgb") else frame_before.image[cy0:cy1, cx0:cx1]
-                c_seq = frame_before.seq
-                c_deadline = time.monotonic() + rem
-                c_min_wait = time.monotonic() + 0.012  # tiny floor so focus settles before ctrl+a
-                while time.monotonic() < c_deadline:
-                    c_fr = self.capture.get_latest()
-                    if c_fr is not None and c_fr.seq != c_seq:
-                        c_seq = c_fr.seq
-                        if time.monotonic() >= c_min_wait:
-                            cf_w = getattr(c_fr, "width", None) or c_fr.image.shape[1]
-                            cf_h = getattr(c_fr, "height", None) or c_fr.image.shape[0]
-                            if cf_w == fb_w and cf_h == fb_h:
-                                c_after = c_fr.crop_rgb(c_roi) if hasattr(c_fr, "crop_rgb") else c_fr.image[cy0:cy1, cx0:cx1]
-                                if deps.compute_frame_diff_ratio(c_before, c_after) >= 0.004:
-                                    break
-                    time.sleep(0.003)
-            else:
-                time.sleep(max(0.015, rem))
-        frame_before = self.capture.get_latest() or frame_before  # after the click: its own highlight must not count
-        last = len(values) - 1
-        select_all_on_tab = bool(step.get("select_all_on_tab", True))
-        for i, v in enumerate(values):
-            if (perr := self.safety.check()) is not None:
-                return {**perr, "failed_value_index": i}
-            end = "enter" if i == last else "tab"
-            if i == last and not step.get("submit", True):
-                end = ""
-            if i == 0 or select_all_on_tab:
-                r = self.uinput.press_combo("ctrl+a")
-            else:
-                r = {"ok": True}
-            if r.get("ok", False):
-                r = self.type_text({"text": str(v)})
-            if r.get("ok", False) and end:
-                r = self.uinput.press_combo(end)
-                if r.get("ok", False):
-                    time.sleep(enter_wait if end == "enter" else tab_wait)
-            if not r.get("ok", False):
-                return {**r, "failed_value_index": i}
+            return {"ok": False, "error": 'set_fields needs "values": [..] and either x+y/rx+ry or "label"'}
+        if not clicked.get("ok"):
+            return clicked
+        place = (int(clicked["x"]), int(clicked["y"])) if "x" in clicked and "y" in clicked else None
+
+        if frame is not None and place and bool(step.get("dynamic_click_wait", True)):
+            before = frame
+            self._wait_after_click(lambda left: self._wait_for_focus(before, *place, left))
+        else:
+            self._wait_after_click()
+        frame = self.capture.get_latest() or frame  # after the click: its own highlight must not count
+        if (failed := self._type_values(values, step)) is not None:
+            return failed
+
         out: dict[str, Any] = {"ok": True, "fields": len(values)}
+        if place is None:
+            return out
         check_change = bool(step.get("check_change", os.environ.get("FAST_CU_SET_FIELDS_CHECK", "1") != "0"))
-        if check_change and "x" in res and "y" in res and frame_before is not None:
-            # Typing into a field nobody hit changes only hover/cursor specks: check a tight band around the fields
-            # with a real pixel-fraction floor so a blinking caret or outline flicker cannot mask a missed click.
-            min_ratio = float(step.get("min_diff_ratio", 0.0005))
-            fb_w = getattr(frame_before, "width", None) or frame_before.image.shape[1]
-            fb_h = getattr(frame_before, "height", None) or frame_before.image.shape[0]
-            bx0 = max(0, int(res["x"]) - 180)
-            by0 = max(0, int(res["y"]) - 24)
-            bx1 = min(fb_w, int(res["x"]) + 180)
-            by1 = min(fb_h, int(res["y"]) + max(60, 26 * len(values) + 24))
-            band_roi = [bx0, by0, max(1, bx1 - bx0), max(1, by1 - by0)]
-            before_band = frame_before.crop_rgb(band_roi) if hasattr(frame_before, "crop_rgb") else frame_before.image[by0:by1, bx0:bx1]
-            last_seq = frame_before.seq
-            frame_after = None
-            changed, deadline = False, time.monotonic() + float(step.get("change_timeout_ms", 80)) / 1000.0
-            while True:  # poll so a normal edit returns at the first changed frame instead of waiting a fixed time
-                frame_after = self.capture.get_latest()
-                fa_w = (getattr(frame_after, "width", None) or frame_after.image.shape[1]) if frame_after is not None else -1
-                fa_h = (getattr(frame_after, "height", None) or frame_after.image.shape[0]) if frame_after is not None else -1
-                if frame_after is not None and frame_after.seq != last_seq and fa_w == fb_w and fa_h == fb_h:
-                    last_seq = frame_after.seq
-                    after_band = frame_after.crop_rgb(band_roi) if hasattr(frame_after, "crop_rgb") else frame_after.image[by0:by1, bx0:bx1]
-                    if deps.compute_frame_diff_ratio(before_band, after_band) >= min_ratio:
-                        changed = True
-                        break
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.005)
-            if not changed and frame_after is not None:
-                if used_label_cache and label_cache_key is not None:
-                    self._label_cache.pop(label_cache_key, None)
-                out["no_visible_change"] = True
-                out["hint"] = "clicked field may be collapsed or missed; check panel state or use expect/check_values"
-                if step.get("fail_on_no_change"):
-                    out["ok"] = False
-                    out["error"] = "set_fields produced no visible change in field band"
-        if step.get("check_values") and "x" in res and "y" in res and not label:
-            self.uinput.move_to(int(res["x"]), max(0, int(res["y"]) - 110))  # the pointer hides the hovered field's value
-            latest = self.capture.get_latest() or frame_before
-            seq0 = latest.seq if latest is not None else 0
-            fr = self.capture.wait_for_next(seq0, timeout_s=0.15) or self.capture.get_latest()  # let the committed value render
-            if fr is not None:
-                vroi = [max(0, int(res["x"]) - 170), max(0, int(res["y"]) - 25), 340, 25 + 22 * max(len(values), 1) + 40]
-                x0, y0, rw, rh = vroi
-                crop = fr.crop_rgb(vroi) if hasattr(fr, "crop_rgb") else fr.image[y0 : y0 + rh, x0 : x0 + rw]
-                read = grounding.ocr_read_text(crop, lang="eng", y_tol=12)
-                bad = compare_read_values(values, read.get("lines", []))
-                # OCR of small UI text misses rows (hover hides one, signs get dropped): report, never abort on it.
-                out["verified"] = f"{len(values) - len(bad)}/{len(values)}"
-                if bad:
-                    out["unverified"] = [b["i"] for b in bad]
-        if label and "x" in res and "y" in res:
-            out["anchor"] = [res["x"], res["y"]]
-            if used_label_cache:
-                out["label_cache_hit"] = True
-            if res.get("grounding"):
-                out["grounding"] = res["grounding"]
-        if verify and "anchor" in out:
-            cached = self.capture.get_latest()
-            if cached is not None:
-                ax, ay = out["anchor"]
-                vroi = [max(0, ax - 80), max(0, ay - 16), 160, 32]
-                vcrop = cached.crop_rgb(vroi) if hasattr(cached, "crop_rgb") else cached.image
-                vroi_arg = None if hasattr(cached, "crop_rgb") else vroi
-                read = grounding.ocr_read_text(vcrop, roi=vroi_arg, lang=str(step.get("lang", "auto")))
-                out["read_back"] = read.get("text", "").strip()
+        if check_change and frame is not None and self._has_changed(frame, *place, len(values), step) is False:
+            if cached_key is not None:
+                self._label_cache.pop(cached_key, None)
+            out["no_visible_change"] = True
+            out["hint"] = "clicked field may be collapsed or missed; check panel state or use expect/check_values"
+            if step.get("fail_on_no_change"):
+                out["ok"] = False
+                out["error"] = "set_fields produced no visible change in field band"
+        if not label:
+            if step.get("check_values"):
+                out.update(self._check_values(values, *place, frame))
+            return out
+        out["anchor"] = [clicked["x"], clicked["y"]]
+        if cached_key is not None:
+            out["label_cache_hit"] = True
+        if clicked.get("grounding"):
+            out["grounding"] = clicked["grounding"]
+        if step.get("verify"):
+            out.update(self._read_back(out["anchor"], step))
         return out
+
+    @staticmethod
+    def _clicks(step: dict) -> int:
+        return max(1, int(step.get("count", 2)))
+
+    def _set_labeled_fields(self, step: dict) -> dict:
+        """One field per label, so no blind Tab onto a unit dropdown."""
+        fields = step["fields"]
+        items: list[dict[str, Any]] = []
+        if isinstance(fields, dict):
+            items = [{"label": str(k), "value": v} for k, v in fields.items()]
+        elif isinstance(fields, list):
+            items = [f for f in fields if isinstance(f, dict) and f.get("label") is not None]
+        if not items:
+            return {"ok": False, "error": 'set_fields "fields" must be a non-empty dict or list of {label, value}'}
+        filled: list[dict[str, Any]] = []
+        for i, item in enumerate(items):
+            if (paused := self.safety.check()) is not None:
+                return {**paused, "failed_field_index": i}
+            one = self._step_for_field(item, step)
+            res = self.set_fields(one)
+            if not res.get("ok"):
+                return {**res, "failed_field_index": i, "failed_label": one["label"]}
+            entry: dict[str, Any] = {"label": one["label"], "ok": True}
+            if "anchor" in res:
+                entry["anchor"] = res["anchor"]
+                if step.get("verify"):
+                    entry.update(self._read_back(res["anchor"], step))
+            filled.append(entry)
+        return {"ok": True, "fields": len(filled), "details": filled}
+
+    def _step_for_field(self, item: dict, step: dict) -> dict[str, Any]:
+        """The set_fields step for one entry of "fields": its own options, else those of the whole step."""
+
+        def _option(key: str, default: Any = None) -> Any:
+            return item.get(key, step.get(key, default))
+
+        one: dict[str, Any] = {
+            "label": str(item["label"]),
+            "values": [item.get("value", "")],
+            "dx": int(_option("dx", 130)),
+            "dy": int(_option("dy", 0)),
+            "min_score": float(_option("min_score", 0.85)),
+            "count": int(item.get("count", self._clicks(step))),
+            "submit": bool(_option("submit", True)),
+        }
+        for key in _FIELD_OPTIONS:
+            if (value := _option(key)) is not None:
+                one[key] = bool(value) if key in ("check_change", "fail_on_no_change") else value
+        return one
+
+    def _click_label(self, step: dict, label: str, frame: CachedFrame | None) -> tuple[dict, tuple | None]:
+        """Click the field beside this label. Returns the click, and the cache key if the place was still known."""
+        dx, dy, roi = int(step.get("dx", 130)), int(step.get("dy", 0)), step.get("roi")
+        roi_key = tuple(int(v) for v in roi) if isinstance(roi, (list, tuple)) and len(roi) == 4 else None
+        app_id, win_rect = self._active_app_and_rect(step)
+        below = str(step.get("below", "")).strip().lower()
+        key = (app_id, label.lower(), roi_key, dx, dy, step.get("occurrence"), below)
+        known = self._label_cache.get(key) if step.get("use_cache", True) else None
+        if known is not None:
+            x, y, known_rect, found_at, seen = known
+            if time.monotonic() - found_at < _LABEL_CACHE_S and known_rect == win_rect and self._still_shows(frame, *seen):
+                res = self.execute_step({"op": "click", "x": x, "y": y, "count": self._clicks(step)})
+                return {**res, "x": x, "y": y}, key
+        click_args: dict[str, Any] = {
+            "text": label,
+            "count": self._clicks(step),
+            "dx": dx,
+            "dy": dy,
+            "min_score": float(step.get("min_score", 0.85)),
+            **{k: step[k] for k in ("roi", "lang", "below", "occurrence") if step.get(k) is not None},
+        }
+        res = self.click_text(click_args)
+        box = (res.get("match") or {}).get("box")
+        if res.get("ok") and "x" in res and "y" in res and box and frame is not None:
+            if len(self._label_cache) >= _LABEL_CACHE_SIZE:
+                self._label_cache.pop(next(iter(self._label_cache)))
+            seen = (box, frame.crop_rgb(box).copy())
+            self._label_cache[key] = (int(res["x"]), int(res["y"]), win_rect, time.monotonic(), seen)
+        return res, None
+
+    @staticmethod
+    def _still_shows(frame: CachedFrame | None, box: list[int], seen: Any) -> bool:
+        """Is the label still where it was read? A panel that scrolled has another field there now."""
+        return frame is not None and deps.same_pixels(frame.crop_rgb(box), seen)
+
+    def _wait_for_focus(self, before: CachedFrame, x: int, y: int, left_s: float) -> None:
+        """Wait until the clicked field shows a highlight or caret, at most `left_s`."""
+        roi = _around(before, x, y, sides=90, above=16, below=16)
+        old, seq = before.crop_rgb(roi), before.seq
+        started = time.monotonic()
+        while time.monotonic() < started + left_s:
+            now = self.capture.get_latest()
+            if now is not None and now.seq != seq:
+                seq = now.seq
+                is_settled = time.monotonic() >= started + 0.012  # tiny floor so focus settles before ctrl+a
+                same_size = (now.width, now.height) == (before.width, before.height)
+                if is_settled and same_size and deps.compute_frame_diff_ratio(old, now.crop_rgb(roi)) >= _CLICK_ANSWER_RATIO:
+                    return
+            time.sleep(0.003)
+
+    def _type_values(self, values: list, step: dict) -> dict | None:
+        """Type the values with Tab between them. Returns the error, if any."""
+        timing = self.uinput.timing
+        select_all = bool(step.get("select_all_on_tab", True))
+        for i, value in enumerate(values):
+            if (paused := self.safety.check()) is not None:
+                return {**paused, "failed_value_index": i}
+            is_last = i == len(values) - 1
+            end = "tab" if not is_last else "enter" if step.get("submit", True) else ""
+            res = self.uinput.press_combo("ctrl+a") if i == 0 or select_all else {"ok": True}
+            if res.get("ok", False):
+                res = self.type_text({"text": str(value)})
+            if res.get("ok", False) and end:
+                res = self.uinput.press_combo(end)
+                if res.get("ok", False):
+                    time.sleep(timing.enter_wait if end == "enter" else timing.tab_wait)
+            if not res.get("ok", False):
+                return {**res, "failed_value_index": i}
+        return None
+
+    def _has_changed(self, before: CachedFrame, x: int, y: int, count: int, step: dict) -> bool | None:
+        """Whether typing changed the picture around the fields. None if there is no picture to tell.
+
+        Typing into a field nobody hit changes only hover/cursor specks: check a tight band around the fields
+        with a real pixel-fraction floor so a blinking caret or outline flicker cannot mask a missed click.
+        """
+        min_ratio = float(step.get("min_diff_ratio", 0.0005))
+        deadline = time.monotonic() + float(step.get("change_timeout_ms", 80)) / 1000.0
+        roi = _around(before, x, y, sides=180, above=24, below=max(60, 26 * count + 24))
+        old, seq = before.crop_rgb(roi), before.seq
+        while True:  # poll so a normal edit returns at the first changed frame instead of waiting a fixed time
+            now = self.capture.get_latest()
+            if now is not None and now.seq != seq and (now.width, now.height) == (before.width, before.height):
+                seq = now.seq
+                if deps.compute_frame_diff_ratio(old, now.crop_rgb(roi)) >= min_ratio:
+                    return True
+            if time.monotonic() >= deadline:
+                return None if now is None else False
+            time.sleep(0.005)
+
+    def _check_values(self, values: list, x: int, y: int, before: CachedFrame | None) -> dict[str, Any]:
+        """Read the fields again. OCR of small UI text misses rows (hover hides one, signs get dropped): report, never abort on it."""
+        self.uinput.move_to(x, max(0, y - 110))  # the pointer hides the hovered field's value
+        latest = self.capture.get_latest() or before
+        seq = latest.seq if latest is not None else 0
+        frame = self.capture.wait_for_next(seq, timeout_s=0.15) or self.capture.get_latest()  # let the committed value render
+        if frame is None:
+            return {}
+        band = [max(0, x - 170), max(0, y - 25), 340, 25 + 22 * len(values) + 40]
+        read = grounding.ocr_read_text(frame.crop_rgb(band), lang="eng", y_tol=12)
+        bad = compare_read_values(values, read.get("lines", []))
+        out: dict[str, Any] = {"verified": f"{len(values) - len(bad)}/{len(values)}"}
+        if bad:
+            out["unverified"] = [b["i"] for b in bad]
+        return out
+
+    def _read_back(self, anchor: list[int], step: dict) -> dict[str, str]:
+        """The text that the field shows now."""
+        frame = self.capture.get_latest()
+        if frame is None:
+            return {}
+        x, y = anchor
+        crop = frame.crop_rgb([max(0, x - 80), max(0, y - 16), 160, 32])
+        read = grounding.ocr_read_text(crop, lang=str(step.get("lang", "auto")))
+        return {"read_back": str(read.get("text", "")).strip()}

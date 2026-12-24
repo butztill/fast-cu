@@ -132,6 +132,20 @@ def _normalize_combo(combo: str) -> str:
     return "+".join(parts)
 
 
+def _steps_inside(step: dict, op: str) -> tuple[str, list[tuple[str, list]]] | None:
+    """The steps that a step may run, by the name of the branch, with what the step itself is. None if it runs no others."""
+    if op == "repeat":
+        return "reversible repeat", [("repeat", step.get("steps") or [])]
+    if op == "repeat_until":
+        return "reversible repeat_until", [("repeat_until.do", step.get("do") or [])]
+    if op in {"if_text", "vlm_check", "vlm_compare"}:
+        return f"read-only branch {op}", [(f"{op}.{name}", step.get(name) or []) for name in ("then", "else")]
+    if op == "wait_any":
+        cases = [case for case in step.get("cases") or [] if isinstance(case, dict)]
+        return "read-only wait_any", [("wait_any.then", case.get("then") or []) for case in cases]
+    return None
+
+
 def is_optimistic_safe(step: Any) -> tuple[bool, str]:
     """Check whether a single step (incl. nested branches) is safe for optimistic execution.
 
@@ -143,59 +157,31 @@ def is_optimistic_safe(step: Any) -> tuple[bool, str]:
     op = str(step.get("op", "")).strip().lower()
     if not op:
         return False, "missing op"
-
-    if op == "repeat":
-        for sub in step.get("steps") or []:
-            ok, why = is_optimistic_safe(sub)
-            if not ok:
-                return False, f"repeat: {why}"
-        return True, "reversible repeat"
-
-    if op in {"if_text", "vlm_check", "vlm_compare"}:
-        for branch_name in ("then", "else"):
-            for sub in step.get(branch_name) or []:
+    if (inside := _steps_inside(step, op)) is not None:
+        kind, branches = inside
+        for name, steps in branches:
+            for sub in steps:
                 ok, why = is_optimistic_safe(sub)
                 if not ok:
-                    return False, f"{op}.{branch_name}: {why}"
-        return True, f"read-only branch {op}"
-
-    if op == "wait_any":
-        for case in step.get("cases") or []:
-            for sub in (case.get("then") or []) if isinstance(case, dict) else []:
-                ok, why = is_optimistic_safe(sub)
-                if not ok:
-                    return False, f"wait_any.then: {why}"
-        return True, "read-only wait_any"
-
-    if op == "repeat_until":
-        for sub in step.get("do") or []:
-            ok, why = is_optimistic_safe(sub)
-            if not ok:
-                return False, f"repeat_until.do: {why}"
-        return True, "reversible repeat_until"
-
+                    return False, f"{name}: {why}"
+        return True, kind
     if op in _OPTIMISTIC_BLOCKED_OPS:
         return False, f"op '{op}' is mutating/irreversible and blocked in optimistic mode"
-
     if op == "dbus":
-        act = str(step.get("action", "")).strip().lower()
-        if act == "clipboard_set":
+        action = str(step.get("action", "")).strip().lower()
+        if action == "clipboard_set":
             return False, "dbus clipboard_set is blocked in optimistic mode"
-        return True, f"read-only dbus '{act}'"
-
+        return True, f"read-only dbus '{action}'"
     if op in _OPTIMISTIC_SAFE_OPS:
         return True, f"read-only '{op}'"
-
     if op in _OPTIMISTIC_REVERSIBLE_OPS:
         return True, f"reversible '{op}'"
-
     if op in {"key", "key_hold"}:
         # same alias order as FastCuRuntime._combo_of: the guard must judge the combo that will be pressed
         combo = _normalize_combo(str(step.get("combo") or step.get("keys") or step.get("key") or ""))
         if combo in _OPTIMISTIC_SAFE_KEYS:
             return True, f"reversible navigation key '{combo}'"
         return False, f"key combo '{combo}' is not in optimistic allowlist"
-
     return False, f"op '{op}' is not allowlisted for optimistic execution"
 
 
