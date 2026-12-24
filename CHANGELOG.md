@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.10.2 — Shortcuts press the right key on every keyboard layout, and small numbers are read
 
+- **Shortcuts follow your keyboard layout**: fast-cu pressed the keys where a US keyboard has them. On a German layout `ctrl+plus` and `ctrl+minus` therefore did not zoom, and `ctrl+z` and `ctrl+y` were swapped, so undo became redo. It now asks the desktop which key carries the character, also after you switch layouts. If the layout cannot be read, plus and minus use the number pad, which is the same everywhere.
+- **`ctrl++` and signs such as `ctrl+/` work**: `ctrl++` pressed only Ctrl and still reported success, and most signs were refused as unknown keys.
+- **`list_windows` names the minimized programs it leaves out** (`minimized: ["firefox"]`), so that a minimized window no longer looks closed. `all: true` still lists them in full.
 - **`read_text` finds single digits that stand alone**, such as a count in its own table cell. Tesseract drops single characters as specks. Each is now read again in up to three ways and only reported if they do not contradict each other, so an unclear digit is left out instead of guessed. Digits on coloured badges are still missed, and a lone `l`, `I` or `Z` can look like a digit in some fonts.
 - **`read_text` reads small gray text on light pages**, for example dates under a title. Light pages are now enlarged first, as dark ones already were; reading a whole light screen takes about half as long again.
 

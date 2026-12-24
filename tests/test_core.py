@@ -374,12 +374,12 @@ class TestServerJsonRpc(unittest.TestCase):
 
     def test_v02_rx_ry_roi_grid_and_dark_ocr(self):
         from fast_cu.grounding import parse_tesseract_tsv, preprocess_for_ocr
-        from fast_cu.input_ctrl import KEY_ALIASES, NUMPAD_CHAR_MAP
+        from fast_cu.input_ctrl import CHAR_NAMES, KEY_ALIASES, NUMPAD_CHAR_MAP
         from fast_cu.vision import render_coord_grid
 
         # Key aliases & numpad
         for k in ("dot", "comma", "minus", "kpdot", "kpminus", "kpenter"):
-            self.assertIn(k, KEY_ALIASES)
+            self.assertIn(k, {**CHAR_NAMES, **KEY_ALIASES})
         for ch in "0123456789.-+":
             self.assertIn(ch, NUMPAD_CHAR_MAP)
 
@@ -1533,7 +1533,7 @@ class TestServerJsonRpc(unittest.TestCase):
         from fast_cu import __version__
         from fast_cu.ui_map import UiMapStore
 
-        self.assertEqual(__version__, "1.10.1")
+        self.assertEqual(__version__, "1.10.2")
         with tempfile.TemporaryDirectory() as td:
             store = UiMapStore(Path(td) / "ui_map.json")
             # Textured icon patch (checkerboard) -> stores tpl & verifies NCC
@@ -1705,6 +1705,7 @@ class TestServerJsonRpc(unittest.TestCase):
         with patch("fast_cu.deps.list_windows_kwin", return_value=wins):
             r = rt.execute_step({"op": "list_windows"})
             self.assertEqual([len(w["caption"]) for w in r["windows"]], [60])
+            self.assertEqual(r["minimized"], ["gone"], "a window left out has to be named, or it looks closed")
             self.assertEqual(len(rt.execute_step({"op": "list_windows", "all": True, "max_title": 5})["windows"]), 3)
 
     def test_v073_fast_profile_halves_key_pauses_and_resets(self):

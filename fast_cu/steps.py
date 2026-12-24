@@ -855,15 +855,14 @@ def _op_click_vlm(rt: Any, step: dict, deps: Any) -> dict:
 
 def _op_list_windows(rt: Any, step: dict, deps: Any) -> dict:
     wins = deps.list_windows_kwin()
-    if not step.get("all", False):  # minimized windows and fast-cu's own overlay pills are noise
-        wins = [
-            w for w in wins
-            if not w.get("minimized")
-            and not (str(w.get("app_id", "")).startswith("python") and not w.get("caption"))
-        ]
+    hidden: list[str] = []
+    if not step.get("all", False):  # fast-cu's own overlay pills are noise
+        wins = [w for w in wins if not (str(w.get("app_id", "")).startswith("python") and not w.get("caption"))]
+        hidden = [str(w.get("app_id") or w.get("caption", "")) for w in wins if w.get("minimized")]
+        wins = [w for w in wins if not w.get("minimized")]
     limit = int(step.get("max_title", 60))
     wins = [{**w, "caption": str(w.get("caption", ""))[:limit]} for w in wins]
-    return {"ok": True, "windows": wins}
+    return {"ok": True, "windows": wins, **({"minimized": hidden} if hidden else {})}
 
 
 def _op_active_window(rt: Any, step: dict, deps: Any) -> dict:

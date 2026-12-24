@@ -465,6 +465,14 @@ def screen_locked() -> bool:
         return False
 
 
+def active_keyboard_layout() -> int:
+    """Number of the keyboard layout in use, in the order of the user's list. KDE answers only if there are several."""
+    bus, _iface, Gio, _GLib = _get_bus_and_iface()
+    res = bus.call_sync("org.kde.keyboard", "/Layouts", "org.kde.KeyboardLayouts", "getLayout",
+                        None, None, Gio.DBusCallFlags.NONE, 300, None)
+    return int(res.unpack()[0])
+
+
 def window_rect_in_capture(
     win: dict,
     capture_w: int,

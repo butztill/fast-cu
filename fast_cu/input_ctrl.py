@@ -14,6 +14,7 @@ import threading
 import time
 from typing import Optional
 
+from . import keymap
 from .timing import PROFILES, Timing
 
 UINPUT_MAX = 65535
@@ -49,11 +50,6 @@ KEY_ALIASES = {
     "end": "KEY_END",
     "pageup": "KEY_PAGEUP",
     "pagedown": "KEY_PAGEDOWN",
-    "dot": "KEY_DOT",
-    "period": "KEY_DOT",
-    "comma": "KEY_COMMA",
-    "minus": "KEY_MINUS",
-    "plus": "KEY_EQUAL",
     "kpdot": "KEY_KPDOT",
     "kpminus": "KEY_KPMINUS",
     "kpplus": "KEY_KPPLUS",
@@ -70,6 +66,37 @@ KEY_ALIASES = {
     "kp7": "KEY_KP7",
     "kp8": "KEY_KP8",
     "kp9": "KEY_KP9",
+}
+
+CHAR_NAMES = {
+    "plus": "+",
+    "minus": "-",
+    "dot": ".",
+    "period": ".",
+    "comma": ",",
+    "slash": "/",
+    "backslash": "\\",
+    "equal": "=",
+    "semicolon": ";",
+    "apostrophe": "'",
+    "grave": "`",
+}
+
+# For a layout that cannot be read. The keypad signs are the same on every layout, the rest are the US positions.
+_CHAR_FALLBACK = {
+    "+": "KEY_KPPLUS",
+    "-": "KEY_KPMINUS",
+    "*": "KEY_KPASTERISK",
+    "/": "KEY_KPSLASH",
+    ".": "KEY_DOT",
+    ",": "KEY_COMMA",
+    "\\": "KEY_BACKSLASH",
+    "=": "KEY_EQUAL",
+    ";": "KEY_SEMICOLON",
+    "'": "KEY_APOSTROPHE",
+    "`": "KEY_GRAVE",
+    "[": "KEY_LEFTBRACE",
+    "]": "KEY_RIGHTBRACE",
 }
 
 NUMPAD_CHAR_MAP = {
@@ -89,6 +116,14 @@ NUMPAD_CHAR_MAP = {
     "/": "KEY_KPSLASH",
     "*": "KEY_KPASTERISK",
 }
+
+
+def split_combo(combo: str) -> list[str]:
+    """The keys of a chord in lower case. A "+" with nothing before it is the plus key: "ctrl++", "+"."""
+    parts = [p.strip().lower() for p in combo.split("+")]
+    if len(parts) > 1 and not parts[-1] and not parts[-2]:
+        parts[-1] = "+"
+    return [p for p in parts if p]
 
 
 def _interpolate_polyline(
@@ -1073,24 +1108,24 @@ class UInputController:
 
     def _resolve_combo_codes(self, combo: str) -> tuple[Optional[list[int]], Optional[str]]:
         e = self._ecodes
-        parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
+        parts = split_combo(combo)
         if not parts:
             return None, "empty key combo"
         codes: list[int] = []
         for p in parts:
-            if p in KEY_ALIASES:
-                key_name = KEY_ALIASES[p]
-            elif len(p) == 1 and p.isalnum():
-                key_name = f"KEY_{p.upper()}"
-            elif p.startswith("f") and p[1:].isdigit():
-                key_name = f"KEY_{p.upper()}"
-            else:
-                key_name = f"KEY_{p.upper()}"
+            char = CHAR_NAMES.get(p, p)
+            key = keymap.find(char) if len(char) == 1 else None
+            if key and char.isalnum() and (key.shift or key.altgr):
+                key = None  # French digits: programs expect the bare key, as on other layouts
+            if key:
+                codes += [e.KEY_LEFTSHIFT] * key.shift + [e.KEY_RIGHTALT] * key.altgr + [key.code]
+                continue
+            key_name = KEY_ALIASES.get(p) or _CHAR_FALLBACK.get(char) or f"KEY_{p.upper()}"
             code = getattr(e, key_name, None)
             if code is None:
                 return None, f"unknown key: {p} ({key_name})"
             codes.append(code)
-        return codes, None
+        return list(dict.fromkeys(codes)), None
 
     @_gated("key")
     def key_down(self, combo: str) -> dict:
