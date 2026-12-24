@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.0 — Save a finished task and repeat it, and a more reliable `cu_goal`
 
 - **Save a finished task and repeat it**: `cu_skill_save` with only a name keeps what was just done, and `cu_skill_run` repeats it without the model. Before each click it compares the place on the screen with the recorded picture: it waits for slow programs, finds buttons and windows that moved, and stops if a button says something else. Empty fields, checkboxes and repeated buttons are recognised by the text next to them. A step that no longer fits is reported with its number; after repairing it, continue with `from_step` and save again under the same name. `params` names what differs next time, `check` how the finished task looks, `drop` leaves out steps. Works with any MCP client.
   - **Passwords are not stored.** Typed text goes into the file only if it could be read on the screen afterwards; anything else becomes a parameter. Until you save, the recording exists in memory only.
