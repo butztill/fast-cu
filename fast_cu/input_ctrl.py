@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Callable
+from typing import Any
 
 from . import keymap
 from .timing import PROFILES, Timing
@@ -212,9 +214,9 @@ def _gated(kind: str):
 
 
 class UInputController:
-    gate = None
-
     """Keeps a single virtual absolute pointer + keyboard open for zero-overhead input."""
+
+    gate: Callable[..., None] | None = None  # asked before every input, see _gated
 
     def __init__(self, screen_width: int = 1920, screen_height: int = 1080) -> None:
         self._open_lock = threading.RLock()
@@ -229,10 +231,10 @@ class UInputController:
         self._layout_detected = False
         self.layout_ambiguous = False
         self._layout_miss: tuple[int, int, float] | None = None  # capture size no monitor matched, and when
-        self._ui = None
-        self._rel_ui = None
-        self._pen_ui = None
-        self._ecodes = None
+        self._ui: Any = None
+        self._rel_ui: Any = None
+        self._pen_ui: Any = None
+        self._ecodes: Any = None
         self._error: str | None = None
         self._held_ui_keys: set[int] = set()
         self._held_rel_btns: set[int] = set()
@@ -240,8 +242,8 @@ class UInputController:
         self.timing: Timing = PROFILES["balanced"]  # set per batch from the profile; see timing.py
         self._get_cursor_pos = None
         self._wait_cursor_pos = None
-        self._get_cursor_seq = None
-        self._eis = None
+        self._get_cursor_seq: Callable[[], int] | None = None
+        self._eis: Any = None
         self._gated_in: int | None = None  # thread inside a gated method
         self._last_move: tuple[int, int, float] | None = None  # logical target and time of the last pointer move
 
@@ -327,7 +329,7 @@ class UInputController:
             if (capture_w, capture_h) in ((phys_w, phys_h), (lw, lh)):
                 matches.append((ox, oy, lw, lh, capture_w, capture_h))
         matched = next((m for m in matches if m[:2] == position), matches[0] if matches else None)
-        self.layout_ambiguous = len(matches) > 1 and matched[:2] != position
+        self.layout_ambiguous = matched is not None and len(matches) > 1 and matched[:2] != position
 
         if (
             matched is None
@@ -422,7 +424,7 @@ class UInputController:
 
     def _kbd(self):
         """Keyboard sink: prefer the active EIS keyboard (same FIFO as eis_xkb/clicks), else relmouse/abs uinput."""
-        if self._eis is not None and getattr(self._eis, "kbd_ready", None) and self._eis.kbd_ready():
+        if self._eis is not None and self._eis.kbd_ready():
             return _EisKbd(self._eis)
         return self._rel_ui if self._rel_ui is not None else self._ui
 
@@ -1306,7 +1308,7 @@ class UInputController:
     def release_all(self) -> None:
         """Safety release for every currently held key (EIS + uinput) and button on _rel_ui."""
         held = list(self._held_ui_keys)
-        if held and self._eis is not None and getattr(self._eis, "kbd_ready", None) and self._eis.kbd_ready():
+        if held and self._eis is not None and self._eis.kbd_ready():
             for c in held:
                 try:
                     self._eis.key(c, False)

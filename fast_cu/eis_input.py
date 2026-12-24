@@ -16,6 +16,7 @@ import os
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 _BTN_CODES = {
     "left": 0x110,  # BTN_LEFT
@@ -296,7 +297,13 @@ class EisPointer:
                     _on_create,
                 )
                 timeout_src = GLib.timeout_source_new(int(max(1.0, timeout_s) * 1000))
-                timeout_src.set_callback(lambda *_a: (done.set(), loop.quit(), False)[-1])
+
+                def _give_up(*_args: Any) -> bool:
+                    done.set()
+                    loop.quit()
+                    return False  # once
+
+                timeout_src.set_callback(_give_up)
                 timeout_src.attach(ctx)
                 loop.run()
             except Exception as exc:

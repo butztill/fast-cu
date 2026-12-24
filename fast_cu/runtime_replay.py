@@ -332,7 +332,8 @@ class ReplayMixin(RuntimeBase):
         label = str(note.get("label") or "")
         marks = _unpacked(note.get("marks") or [])
         same = note.get("same")  # why its own picture does not say which place it is, if it does not
-        around = (unpack(note["around"]["png"]), tuple(note["around"]["spot"])) if "around" in note else None
+        if "around" in note:  # always there if `same` is set
+            look_around, around_at = unpack(note["around"]["png"]), tuple(note["around"]["spot"])
         else_at = time.monotonic() + _ELSE_AFTER_S
         point = other = moved_to = None
         uncovered = cleared = False
@@ -362,15 +363,19 @@ class ReplayMixin(RuntimeBase):
             if not (rect["x"] <= x < rect["x"] + rect["w"] and rect["y"] <= y < rect["y"] + rect["h"]):
                 return False
             if same == "field":  # what is written in it may differ
-                if not (_is_it(image, x, y) or look.is_there(image, *around, x, y, field=True) or look.alike(image, picture, spot, x, y)):
+                if not (
+                    _is_it(image, x, y)
+                    or look.is_there(image, look_around, around_at, x, y, field=True)
+                    or look.alike(image, picture, spot, x, y)
+                ):
                     return False
             elif not (_is_it(image, x, y) or not label and _similar(image, x, y)):
                 return False
             if marks:
                 return self._marks_there(image, marks, x, y)
-            if look.is_blank(around[0]) and [rect["w"], rect["h"]] != note["around"]["window"]:
+            if look.is_blank(look_around) and [rect["w"], rect["h"]] != note["around"]["window"]:
                 return False
-            return look.is_there(image, *around, x, y, field=same == "field")
+            return look.is_there(image, look_around, around_at, x, y, field=same == "field")
 
         def _elsewhere(image: Any, rect: dict, by_reading: bool) -> tuple[tuple[int, int] | None, str]:
             window = (rect["x"], rect["y"], rect["x"] + rect["w"], rect["y"] + rect["h"])

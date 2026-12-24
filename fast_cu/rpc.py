@@ -12,7 +12,7 @@ from typing import Any
 try:
     import orjson as _orjson
 except Exception:
-    _orjson = None
+    _orjson = None  # type: ignore[assignment]
 
 from . import __version__, local_vlm
 from .batch_helpers import expand_repeat, is_step_read_only

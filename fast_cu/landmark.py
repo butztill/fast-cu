@@ -60,7 +60,7 @@ def _borders(gray: np.ndarray, start: int, end: int, y: int) -> int:
     edge = np.abs(np.diff(rows, axis=1)) > 5
     heights: list[int] = []
     last = -10
-    for x in np.flatnonzero(edge[max(0, middle - half) : middle + half + 1].mean(0) > 0.9):
+    for x in np.flatnonzero(edge[max(0, middle - half) : middle + half + 1].mean(0) > 0.9).tolist():
         gaps = np.flatnonzero(~edge[:, x])
         above, below = gaps[gaps < middle - half], gaps[gaps > middle + half]
         height = int((below[0] if below.size else edge.shape[0]) - (above[-1] if above.size else -1) - 1)
@@ -90,7 +90,7 @@ def _mark(gray: np.ndarray, spot: look.Spot, box: Box) -> dict | None:
     x, y = (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
     picture, at = look.cut(gray, x, y)
     label, columns, _ = grounding.read_label(picture, at)
-    if sum(ch.isalnum() for ch in label) < 2:
+    if picture is None or sum(ch.isalnum() for ch in label) < 2:
         return None
     word, word_at = look.word_of(picture, at, columns)
     return {"at": [x - spot[0], y - spot[1]], "label": label, "picture": word, "spot": list(word_at)}

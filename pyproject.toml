@@ -56,3 +56,14 @@ ignore = [
 "tests/*" = ["B023"]  # functions made in a loop are only called in the same round
 "fast_cu/overlay.py" = ["E402"]  # gi needs the versions before the import
 "fast_cu/settings_window.py" = ["E402"]
+
+[tool.mypy]
+packages = ["fast_cu"]
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+[[tool.mypy.overrides]]
+module = ["gi.*", "cairo", "evdev.*", "orjson", "sherpa_onnx.*"]
+ignore_missing_imports = true
+follow_imports = "skip"

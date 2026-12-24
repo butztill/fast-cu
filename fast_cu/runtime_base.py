@@ -85,7 +85,7 @@ class RuntimeBase:
         self._vlm_batch_frame: CachedFrame | None = None  # one picture for all questions until the next input
         self._prev_action_frame: CachedFrame | None = None  # as it was before the last input
         self._in_repeat_until = False
-        self._label_cache: dict[tuple, dict] = {}  # where set_fields found its labels
+        self._label_cache: dict[tuple, tuple] = {}  # where set_fields found its labels
         self._last_focus_ts = 0.0
         self._last_autostart_try = -math.inf
         self._vlm_tip_shown = False

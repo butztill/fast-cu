@@ -330,7 +330,7 @@ def _changed_parts(before: np.ndarray, after: np.ndarray) -> tuple[list[tuple[in
         inside = changed[top + _FRAME : top + h - _FRAME, left + _FRAME : left + w - _FRAME]
         return w >= 60 and inside.size > 0 and cv2.countNonZero(inside) <= 4 * h  # nothing in it but a text cursor
 
-    return [tuple(int(v) for v in part[:4]) for part in parts[1:]], _is_frame
+    return [(int(x), int(y), int(w), int(h)) for x, y, w, h, _area in parts[1:]], _is_frame
 
 
 def _click_effect(before: np.ndarray, after: np.ndarray, x: int, y: int) -> str:

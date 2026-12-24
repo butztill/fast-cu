@@ -1,7 +1,6 @@
 """Step handlers dispatched from FastCuRuntime._execute_step_core.
 
-Handlers receive (rt, step, deps); deps is the fast_cu.deps module, so tests patching functions there
-intercept every external dependency without circular imports.
+Handlers receive the runtime and the step.
 """
 
 from __future__ import annotations
@@ -10,18 +9,22 @@ import re
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from . import deps
 from .vision import roi_edges
+
+if TYPE_CHECKING:
+    from .runtime import FastCuRuntime
 
 
 def _no_frame(msg: str = "no PipeWire frame cached") -> dict:
     return {"ok": False, "error": msg}
 
 
-def _run_vlm_branch(rt: Any, step: dict, vr: dict, matched: bool, expect: bool) -> dict:
+def _run_vlm_branch(rt: FastCuRuntime, step: dict, vr: dict, matched: bool, expect: bool) -> dict:
     if "then" in step or "else" in step:
         branch = step.get("then") if matched else step.get("else")
         sub_results = []
@@ -38,12 +41,12 @@ def _run_vlm_branch(rt: Any, step: dict, vr: dict, matched: bool, expect: bool) 
 # --- Input actions ---
 
 
-def _op_click(rt: Any, step: dict, deps: Any) -> dict:
+def _op_click(rt: FastCuRuntime, step: dict) -> dict:
     res, _ = rt.click(step)
     return res
 
 
-def _op_mouse_hold(rt: Any, step: dict, deps: Any) -> dict:
+def _op_mouse_hold(rt: FastCuRuntime, step: dict) -> dict:
     guard_win = str(step.get("require_window") or rt._batch_require_window or "").strip()
     if (cerr := rt._check_cursor_in_window(guard_win)) is not None:
         return cerr
@@ -52,50 +55,50 @@ def _op_mouse_hold(rt: Any, step: dict, deps: Any) -> dict:
         button=str(step.get("button", "right")),
         count=int(step.get("count", 1)),
         hold_ms=int(step.get("hold_ms", 0)),
-        cancel_check=rt._cancel_check() if hasattr(rt, "_cancel_check") else rt.safety.is_paused,
+        cancel_check=rt._cancel_check(),
     )
 
 
-def _op_click_text(rt: Any, step: dict, deps: Any) -> dict:
+def _op_click_text(rt: FastCuRuntime, step: dict) -> dict:
     return rt.click_text(step)
 
 
-def _op_key_hold(rt: Any, step: dict, deps: Any) -> dict:
+def _op_key_hold(rt: FastCuRuntime, step: dict) -> dict:
     return rt.uinput.hold_keys(
         rt._combo_of(step),
         duration_ms=int(step.get("hold_ms", step.get("ms", 0))),
-        cancel_check=rt._cancel_check() if hasattr(rt, "_cancel_check") else rt.safety.is_paused,
+        cancel_check=rt._cancel_check(),
     )
 
 
-def _op_key_down(rt: Any, step: dict, deps: Any) -> dict:
+def _op_key_down(rt: FastCuRuntime, step: dict) -> dict:
     return rt.uinput.key_down(rt._combo_of(step))
 
 
-def _op_key_up(rt: Any, step: dict, deps: Any) -> dict:
+def _op_key_up(rt: FastCuRuntime, step: dict) -> dict:
     return rt.uinput.key_up(rt._combo_of(step))
 
 
-def _op_move_rel(rt: Any, step: dict, deps: Any) -> dict:
+def _op_move_rel(rt: FastCuRuntime, step: dict) -> dict:
     rt._sync_screen_size()
     return rt.uinput.move_relative(
         dx=int(step.get("dx", 0)),
         dy=int(step.get("dy", 0)),
         steps=int(step.get("steps", 12)),
         step_delay_ms=float(step.get("step_delay_ms", 4.0)),
-        cancel_check=rt._cancel_check() if hasattr(rt, "_cancel_check") else rt.safety.is_paused,
+        cancel_check=rt._cancel_check(),
     )
 
 
-def _op_type(rt: Any, step: dict, deps: Any) -> dict:
+def _op_type(rt: FastCuRuntime, step: dict) -> dict:
     return rt.type_text(step)
 
 
-def _op_set_fields(rt: Any, step: dict, deps: Any) -> dict:
+def _op_set_fields(rt: FastCuRuntime, step: dict) -> dict:
     return rt.set_fields(step)
 
 
-def _op_move(rt: Any, step: dict, deps: Any) -> dict:
+def _op_move(rt: FastCuRuntime, step: dict) -> dict:
     pt = rt._resolve_point(step)
     if pt is None:
         return {"ok": False, "error": "provide x+y or rx+ry"}
@@ -103,7 +106,7 @@ def _op_move(rt: Any, step: dict, deps: Any) -> dict:
     return rt.uinput.move_to(pt[0], pt[1])
 
 
-def _op_scroll(rt: Any, step: dict, deps: Any) -> dict:
+def _op_scroll(rt: FastCuRuntime, step: dict) -> dict:
     pt = rt._resolve_point(step)
     if pt is None:
         guard_win = str(step.get("require_window") or rt._batch_require_window or "").strip()
@@ -131,7 +134,7 @@ def _op_scroll(rt: Any, step: dict, deps: Any) -> dict:
     )
 
 
-def _op_drag_relative(rt: Any, step: dict, deps: Any) -> dict:
+def _op_drag_relative(rt: FastCuRuntime, step: dict) -> dict:
     if step.get("start_x") is None or step.get("start_y") is None:
         guard_win = str(step.get("require_window") or rt._batch_require_window or "").strip()
         if (cerr := rt._check_cursor_in_window(guard_win)) is not None:
@@ -145,11 +148,11 @@ def _op_drag_relative(rt: Any, step: dict, deps: Any) -> dict:
         start_x=int(step["start_x"]) if step.get("start_x") is not None else None,
         start_y=int(step["start_y"]) if step.get("start_y") is not None else None,
         step_delay_ms=float(step.get("step_delay_ms", 4.0)),
-        cancel_check=rt._cancel_check() if hasattr(rt, "_cancel_check") else rt.safety.is_paused,
+        cancel_check=rt._cancel_check(),
     )
 
 
-def _op_stroke(rt: Any, step: dict, deps: Any) -> dict:
+def _op_stroke(rt: FastCuRuntime, step: dict) -> dict:
     rt._sync_screen_size()
     prof = rt._batch_profile
     def_step_delay = 0.8 if prof == "fast" else (2.5 if prof == "safe" else 1.5)
@@ -163,21 +166,21 @@ def _op_stroke(rt: Any, step: dict, deps: Any) -> dict:
         "corner_dwell_ms": float(step.get("corner_dwell_ms", 0.0)),
         "end_dwell_ms": float(step.get("end_dwell_ms", def_end_dwell)),
         "post_release_ms": float(step.get("post_release_ms", def_post_release)),
-        "cancel_check": rt._cancel_check() if hasattr(rt, "_cancel_check") else rt.safety.is_paused,
+        "cancel_check": rt._cancel_check(),
     }
     if str(step.get("delivery", "pointer")).lower() == "pen":
         return rt.uinput.pen_stroke(pts, **stroke_kw)
     return rt.uinput.stroke(pts, button=str(step.get("button", "left")), **stroke_kw)
 
 
-def _op_command_palette(rt: Any, step: dict, deps: Any) -> dict:
+def _op_command_palette(rt: FastCuRuntime, step: dict) -> dict:
     return rt.command_palette(str(step.get("target", "kde")))
 
 
 # --- Vision / OCR / Color / Icon actions ---
 
 
-def _op_read_text(rt: Any, step: dict, deps: Any) -> dict:
+def _op_read_text(rt: FastCuRuntime, step: dict) -> dict:
     cached = rt.capture.get_latest()
     if cached is None:
         return _no_frame()
@@ -205,7 +208,7 @@ def _op_read_text(rt: Any, step: dict, deps: Any) -> dict:
     return out
 
 
-def _op_sample_pixel(rt: Any, step: dict, deps: Any) -> dict:
+def _op_sample_pixel(rt: FastCuRuntime, step: dict) -> dict:
     cached = rt.capture.get_latest()
     if cached is None:
         return _no_frame()
@@ -224,7 +227,7 @@ def _op_sample_pixel(rt: Any, step: dict, deps: Any) -> dict:
     return {"ok": True, "x": px, "y": py, "rgb": rgb, "hex": f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"}
 
 
-def _op_find_color(rt: Any, step: dict, deps: Any) -> dict:
+def _op_find_color(rt: FastCuRuntime, step: dict) -> dict:
     cached = rt.capture.get_latest()
     if cached is None:
         return _no_frame()
@@ -277,7 +280,7 @@ def _op_find_color(rt: Any, step: dict, deps: Any) -> dict:
     }
 
 
-def _op_click_color(rt: Any, step: dict, deps: Any) -> dict:
+def _op_click_color(rt: FastCuRuntime, step: dict) -> dict:
     res = rt.execute_step({**step, "op": "find_color"})
     if not res.get("ok"):
         return res
@@ -290,7 +293,7 @@ def _op_click_color(rt: Any, step: dict, deps: Any) -> dict:
     return {**click_res, "color": res["hex"], "cx": res["cx"], "cy": res["cy"], "count": res["count"]}
 
 
-def _op_save_icon(rt: Any, step: dict, deps: Any) -> dict:
+def _op_save_icon(rt: FastCuRuntime, step: dict) -> dict:
     cached = rt.capture.get_latest()
     if cached is None:
         return _no_frame()
@@ -307,7 +310,7 @@ def _op_save_icon(rt: Any, step: dict, deps: Any) -> dict:
     )
 
 
-def _op_locate_icon(rt: Any, step: dict, deps: Any) -> dict:
+def _op_locate_icon(rt: FastCuRuntime, step: dict) -> dict:
     cached = rt.capture.get_latest()
     if cached is None:
         return _no_frame()
@@ -326,8 +329,8 @@ def _op_locate_icon(rt: Any, step: dict, deps: Any) -> dict:
     return res
 
 
-def _op_click_icon(rt: Any, step: dict, deps: Any) -> dict:
-    res = _op_locate_icon(rt, step, deps)
+def _op_click_icon(rt: FastCuRuntime, step: dict) -> dict:
+    res = _op_locate_icon(rt, step)
     if not res.get("ok"):
         return res
     click_res = rt._click_at(
@@ -339,7 +342,7 @@ def _op_click_icon(rt: Any, step: dict, deps: Any) -> dict:
     return {**click_res, "grounding": "icon_template", "score": res["score"]}
 
 
-def _op_locate_text(rt: Any, step: dict, deps: Any) -> dict:
+def _op_locate_text(rt: FastCuRuntime, step: dict) -> dict:
     cached = rt.capture.get_latest()
     if cached is None:
         return _no_frame("no PipeWire frame cached for locate_text")
@@ -362,7 +365,7 @@ def _op_locate_text(rt: Any, step: dict, deps: Any) -> dict:
     return out
 
 
-def _op_assert_text(rt: Any, step: dict, deps: Any) -> dict:
+def _op_assert_text(rt: FastCuRuntime, step: dict) -> dict:
     cached = rt.capture.get_latest()
     if cached is None:
         return _no_frame("no PipeWire frame cached for assert_text")
@@ -379,7 +382,7 @@ def _op_assert_text(rt: Any, step: dict, deps: Any) -> dict:
     return {"ok": True, "matched": matches[0].to_dict()}
 
 
-def _op_assert_changed(rt: Any, step: dict, deps: Any) -> dict:
+def _op_assert_changed(rt: FastCuRuntime, step: dict) -> dict:
     cached = rt.capture.get_latest()
     if cached is None or rt._last_sent_frame is None:
         return {"ok": False, "error": "missing baseline or current frame for assert_changed"}
@@ -393,7 +396,7 @@ def _op_assert_changed(rt: Any, step: dict, deps: Any) -> dict:
     }
 
 
-def _op_locate_any(rt: Any, step: dict, deps: Any) -> dict:
+def _op_locate_any(rt: FastCuRuntime, step: dict) -> dict:
     cached = rt.capture.get_latest()
     if cached is None:
         return _no_frame()
@@ -427,7 +430,7 @@ def _op_locate_any(rt: Any, step: dict, deps: Any) -> dict:
     return {"ok": False, "error": f"locate_any found no match for text='{query}' icon='{app}/{icon_name}'"}
 
 
-def _op_if_text(rt: Any, step: dict, deps: Any) -> dict:
+def _op_if_text(rt: FastCuRuntime, step: dict) -> dict:
     cached = rt.capture.get_latest()
     if cached is None:
         return _no_frame()
@@ -451,7 +454,7 @@ def _op_if_text(rt: Any, step: dict, deps: Any) -> dict:
     return {"ok": all_ok, "matched": bool(hits), "branch": "then" if hits else "else", "results": sub_results}
 
 
-def _op_wait_any(rt: Any, step: dict, deps: Any) -> dict:
+def _op_wait_any(rt: FastCuRuntime, step: dict) -> dict:
     """Wait for whichever of several conditions comes true first, then run that case's `then` steps."""
     from .watch import CONDITION_KEYS
 
@@ -463,8 +466,8 @@ def _op_wait_any(rt: Any, step: dict, deps: Any) -> dict:
     ):
         return {"ok": False, "error": f"wait_any needs 1-8 cases, each with one of {', '.join(CONDITION_KEYS)}"}
     timeout_ms = max(100, min(60000, int(step.get("timeout_ms", 10000))))
-    base = frame = rt.capture.get_latest()
-    if base is None:
+    frame = base = rt.capture.get_latest()
+    if frame is None:
         return _no_frame()
     t0 = time.monotonic()
     last_img = None
@@ -498,7 +501,7 @@ def _op_wait_any(rt: Any, step: dict, deps: Any) -> dict:
 # --- UI Map & Smart Click ---
 
 
-def _op_remember_ui(rt: Any, step: dict, deps: Any) -> dict:
+def _op_remember_ui(rt: FastCuRuntime, step: dict) -> dict:
     app_id, win_rect = rt._active_app_and_rect(step)
     key = str(step.get("key") or step.get("name") or "").strip()
     pt = rt._resolve_point(step)
@@ -518,7 +521,7 @@ def _op_remember_ui(rt: Any, step: dict, deps: Any) -> dict:
     )
 
 
-def _op_recall_ui(rt: Any, step: dict, deps: Any) -> dict:
+def _op_recall_ui(rt: FastCuRuntime, step: dict) -> dict:
     app_id, win_rect = rt._active_app_and_rect(step)
     key = str(step.get("key") or step.get("name") or "").strip()
     cached = rt.capture.get_latest()
@@ -532,7 +535,7 @@ def _op_recall_ui(rt: Any, step: dict, deps: Any) -> dict:
     return hit
 
 
-def _op_click_ui(rt: Any, step: dict, deps: Any) -> dict:
+def _op_click_ui(rt: FastCuRuntime, step: dict) -> dict:
     app_id, win_rect = rt._active_app_and_rect(step)
     key = str(step.get("key") or step.get("name") or step.get("text") or "").strip()
     cached = rt.capture.get_latest()
@@ -573,14 +576,14 @@ def _op_click_ui(rt: Any, step: dict, deps: Any) -> dict:
     return fb
 
 
-def _op_smart_click(rt: Any, step: dict, deps: Any) -> dict:
+def _op_smart_click(rt: FastCuRuntime, step: dict) -> dict:
     return rt._smart_click(step)
 
 
 # --- Waits & Control Flow ---
 
 
-def _op_sleep_ms(rt: Any, step: dict, deps: Any) -> dict:
+def _op_sleep_ms(rt: FastCuRuntime, step: dict) -> dict:
     ms = max(0, min(5000, int(step.get("ms", 50))))
     if bool(step.get("until_dirty", False)) and ms > 0:
         cached = rt.capture.get_latest()
@@ -591,7 +594,7 @@ def _op_sleep_ms(rt: Any, step: dict, deps: Any) -> dict:
             t0 = time.monotonic()
             deadline = t0 + ms / 1000.0
             while time.monotonic() < deadline:
-                if hasattr(rt, "_cancel_check") and rt._cancel_check()():
+                if rt._cancel_check()():
                     return {"ok": False, "cancelled": True, "aborted": True, "error": "sleep_ms cancelled"}
                 rem = max(0.005, min(0.03, deadline - time.monotonic()))
                 curr = rt.capture.wait_for_next(after_seq=last_seq, timeout_s=rem)
@@ -602,13 +605,13 @@ def _op_sleep_ms(rt: Any, step: dict, deps: Any) -> dict:
             return {"ok": True, "slept_ms": ms, "woke_dirty": False}
     deadline = time.monotonic() + ms / 1000.0
     while (rem := deadline - time.monotonic()) > 0:
-        if hasattr(rt, "_cancel_check") and rt._cancel_check()():
+        if rt._cancel_check()():
             return {"ok": False, "cancelled": True, "aborted": True, "error": "sleep_ms cancelled"}
         time.sleep(min(0.03, rem))
     return {"ok": True, "slept_ms": ms}
 
 
-def _op_wait_settled(rt: Any, step: dict, deps: Any) -> dict:
+def _op_wait_settled(rt: FastCuRuntime, step: dict) -> dict:
     cached = rt.capture.get_latest()
     if cached is None:
         return _no_frame()
@@ -620,14 +623,14 @@ def _op_wait_settled(rt: Any, step: dict, deps: Any) -> dict:
     return {"ok": st["settled"], "elapsed_ms": st["elapsed_ms"], "changed": st["changed"]}
 
 
-def _op_wait_for_text(rt: Any, step: dict, deps: Any) -> dict:
+def _op_wait_for_text(rt: FastCuRuntime, step: dict) -> dict:
     query = str(step.get("text", "")).strip()
     timeout_ms = int(step.get("timeout_ms", 2000))
     poll_ms = max(25, int(step.get("poll_ms", 60)))
     deadline = time.monotonic() + max(0.05, timeout_ms / 1000.0)
     read = None  # the last frame searched; nothing new can be on it
     while time.monotonic() < deadline:
-        if hasattr(rt, "_cancel_check") and rt._cancel_check()():
+        if rt._cancel_check()():
             return {"ok": False, "cancelled": True, "aborted": True, "error": f"wait_for_text cancelled for '{query}'"}
         cached = rt.capture.get_latest()
         if cached is not None and cached is not read:
@@ -650,7 +653,7 @@ def _op_wait_for_text(rt: Any, step: dict, deps: Any) -> dict:
     return {"ok": False, "error": f"wait_for_text timed out for '{query}'"}
 
 
-def _op_wait_for_dirty(rt: Any, step: dict, deps: Any) -> dict:
+def _op_wait_for_dirty(rt: FastCuRuntime, step: dict) -> dict:
     cached = rt.capture.get_latest()
     if cached is None:
         return _no_frame()
@@ -669,7 +672,7 @@ def _op_wait_for_dirty(rt: Any, step: dict, deps: Any) -> dict:
     t0 = time.monotonic()
     deadline = t0 + max(0.05, timeout_ms / 1000.0)
     while time.monotonic() < deadline:
-        if hasattr(rt, "_cancel_check") and rt._cancel_check()():
+        if rt._cancel_check()():
             return {"ok": False, "cancelled": True, "aborted": True, "error": "wait_for_dirty cancelled"}
         rem = max(0.01, min(0.05, deadline - time.monotonic()))
         curr = rt.capture.wait_for_next(after_seq=last_seq, timeout_s=rem)
@@ -687,7 +690,7 @@ def _op_wait_for_dirty(rt: Any, step: dict, deps: Any) -> dict:
     return {"ok": False, "error": "wait_for_dirty timed out"}
 
 
-def _op_repeat_until(rt: Any, step: dict, deps: Any) -> dict:
+def _op_repeat_until(rt: FastCuRuntime, step: dict) -> dict:
     if rt._in_repeat_until:
         return {"ok": False, "error": "nested repeat_until is not allowed"}
     until = step.get("until")
@@ -767,7 +770,7 @@ def _op_repeat_until(rt: Any, step: dict, deps: Any) -> dict:
 # --- Local VLM ---
 
 
-def _op_vlm_query(rt: Any, step: dict, deps: Any) -> dict:
+def _op_vlm_query(rt: FastCuRuntime, step: dict) -> dict:
     cached = rt._vlm_batch_frame or rt.capture.get_latest()
     if cached is None:
         return _no_frame()
@@ -785,7 +788,7 @@ def _op_vlm_query(rt: Any, step: dict, deps: Any) -> dict:
     )
 
 
-def _op_vlm_check(rt: Any, step: dict, deps: Any) -> dict:
+def _op_vlm_check(rt: FastCuRuntime, step: dict) -> dict:
     cached = rt._vlm_batch_frame or rt.capture.get_latest()
     if cached is None:
         return _no_frame()
@@ -806,12 +809,12 @@ def _op_vlm_check(rt: Any, step: dict, deps: Any) -> dict:
     return _run_vlm_branch(rt, step, vr, matched, expect)
 
 
-def _op_vlm_compare(rt: Any, step: dict, deps: Any) -> dict:
+def _op_vlm_compare(rt: FastCuRuntime, step: dict) -> dict:
     cached = rt.capture.get_latest()
     if cached is None:
         return _no_frame()
     prev = rt._prev_action_frame
-    if prev is None and hasattr(rt.capture, "get_recent_frames"):
+    if prev is None:
         recent = rt.capture.get_recent_frames(0)
         if len(recent) >= 2:
             prev = recent[0]
@@ -833,7 +836,7 @@ def _op_vlm_compare(rt: Any, step: dict, deps: Any) -> dict:
     return _run_vlm_branch(rt, step, vr, matched, expect)
 
 
-def _op_click_vlm(rt: Any, step: dict, deps: Any) -> dict:
+def _op_click_vlm(rt: FastCuRuntime, step: dict) -> dict:
     cached = rt.capture.get_latest()
     if cached is None:
         return _no_frame()
@@ -862,7 +865,7 @@ def _op_click_vlm(rt: Any, step: dict, deps: Any) -> dict:
 # --- Windows & D-Bus ---
 
 
-def _op_list_windows(rt: Any, step: dict, deps: Any) -> dict:
+def _op_list_windows(rt: FastCuRuntime, step: dict) -> dict:
     wins = deps.list_windows_kwin()
     hidden: list[str] = []
     if not step.get("all", False):  # fast-cu's own overlay pills are noise
@@ -874,12 +877,12 @@ def _op_list_windows(rt: Any, step: dict, deps: Any) -> dict:
     return {"ok": True, "windows": wins, **({"minimized": hidden} if hidden else {})}
 
 
-def _op_active_window(rt: Any, step: dict, deps: Any) -> dict:
+def _op_active_window(rt: FastCuRuntime, step: dict) -> dict:
     w = deps.active_window_kwin()
     return {"ok": w is not None, "window": w}
 
 
-def _op_focus_window(rt: Any, step: dict, deps: Any) -> dict:
+def _op_focus_window(rt: FastCuRuntime, step: dict) -> dict:
     from .batch_helpers import window_hit
 
     blocked = rt.safety.check()
@@ -918,7 +921,7 @@ def _op_focus_window(rt: Any, step: dict, deps: Any) -> dict:
     return res
 
 
-def _op_assert_window(rt: Any, step: dict, deps: Any) -> dict:
+def _op_assert_window(rt: FastCuRuntime, step: dict) -> dict:
     from .batch_helpers import window_hit
 
     expected = str(step.get("window") or step.get("app_id") or step.get("query") or step.get("caption") or step.get("title") or "").strip()
@@ -937,7 +940,7 @@ def _op_assert_window(rt: Any, step: dict, deps: Any) -> dict:
     return {"ok": True, "window": w}
 
 
-def _op_highlight(rt: Any, step: dict, deps: Any) -> dict:
+def _op_highlight(rt: FastCuRuntime, step: dict) -> dict:
     from .fast_start import write_highlight
 
     rect = step.get("roi") or step.get("rect")
@@ -954,7 +957,7 @@ def _op_highlight(rt: Any, step: dict, deps: Any) -> dict:
     return write_highlight(rect, label=label, ttl_ms=ttl_ms)
 
 
-def _op_dbus(rt: Any, step: dict, deps: Any) -> dict:
+def _op_dbus(rt: FastCuRuntime, step: dict) -> dict:
     action = str(step.get("action", ""))
     if action.strip().lower() == "clipboard_set":
         blocked = rt.safety.check()
@@ -963,10 +966,10 @@ def _op_dbus(rt: Any, step: dict, deps: Any) -> dict:
     return deps.dbus_action(action, step.get("value"))
 
 
-StepHandler = Callable[[Any, dict, Any], dict]
+StepHandler = Callable[["FastCuRuntime", dict], dict]
 
 
-def _op_servo_drag(rt: Any, step: dict, deps: Any) -> dict:
+def _op_servo_drag(rt: FastCuRuntime, step: dict) -> dict:
     guard_win = str(step.get("require_window") or rt._batch_require_window or "").strip()
     if (cerr := rt._check_cursor_in_window(guard_win)) is not None:
         return cerr
@@ -986,7 +989,7 @@ def _op_servo_drag(rt: Any, step: dict, deps: Any) -> dict:
     )
 
 
-def _op_servo_scroll_to(rt: Any, step: dict, deps: Any) -> dict:
+def _op_servo_scroll_to(rt: FastCuRuntime, step: dict) -> dict:
     guard_win = str(step.get("require_window") or rt._batch_require_window or "").strip()
     if (cerr := rt._check_cursor_in_window(guard_win)) is not None:
         return cerr
@@ -1004,7 +1007,7 @@ def _op_servo_scroll_to(rt: Any, step: dict, deps: Any) -> dict:
     )
 
 
-def _op_servo_hold_until(rt: Any, step: dict, deps: Any) -> dict:
+def _op_servo_hold_until(rt: FastCuRuntime, step: dict) -> dict:
     rt._sync_screen_size()
     return rt.servo_hold_until(
         combo=rt._combo_of(step),
@@ -1074,8 +1077,8 @@ STEP_HANDLERS: dict[str, StepHandler] = {
 }
 
 
-def dispatch_step(rt: Any, op: str, step: dict, deps: Any) -> dict:
+def dispatch_step(rt: FastCuRuntime, op: str, step: dict) -> dict:
     handler = STEP_HANDLERS.get(op)
     if handler is None:
         return {"ok": False, "error": f"unsupported step op '{op}'"}
-    return handler(rt, step, deps)
+    return handler(rt, step)

@@ -70,7 +70,7 @@ _FLOW_TLS = threading.local()
 def _get_dis_flow() -> Any:
     dis = getattr(_FLOW_TLS, "dis", None)
     if dis is None:
-        dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
+        dis = cv2.DISOpticalFlow.create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
         _FLOW_TLS.dis = dis
     return dis
 

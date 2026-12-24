@@ -114,7 +114,7 @@ class BatchMixin(RuntimeBase):
                             "active": aw,
                             "error": f"window guard aborted: expected '{require_window}', active is '{(aw or {}).get('app_id')}' ({(aw or {}).get('caption')})",
                         }
-                        entry: dict[str, Any] = {"step": i, "op": s.get("op"), "result": r}
+                        entry = {"step": i, "op": s.get("op"), "result": r}
                         if timing:
                             entry["ms"] = round((time.monotonic() - t_step) * 1000.0, 2)
                         results.append(entry)

@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from collections.abc import Sequence
 from typing import Any
 
 from . import deps
@@ -33,7 +34,7 @@ class Watchers:
         self._active_window = active_window
         self._items: dict[str, dict] = {}
         self._stop = threading.Event()
-        self._thread = None
+        self._thread: threading.Thread | None = None
         self.events: list[dict] = []
         self._dropped = 0
 
@@ -56,7 +57,7 @@ class Watchers:
             return {"ok": False, "error": "no PipeWire frame cached; call cu_start_stream first"}
         ttl = float(args.get("ttl_s", 60))
         ttl = max(1.0, ttl) if ttl > 0 else math.inf
-        fires = int(args.get("max_fires", 1))
+        fires: float = int(args.get("max_fires", 1))
         if then:
             fires = max(1, min(10, fires))
         elif fires <= 0:
@@ -108,7 +109,7 @@ class Watchers:
             for n, w in list(self._items.items())
         ]
 
-    def pop_events(self) -> list[dict]:
+    def pop_events(self) -> Sequence[dict]:
         out, self.events = self.events, []
         dropped, self._dropped = self._dropped, 0
         now = time.monotonic()
@@ -181,7 +182,7 @@ class Watchers:
         self._publish()
         self._event(name, **event)
 
-    def _find_window(self, w: dict, table: list[dict]) -> dict | None:
+    def _find_window(self, w: dict, table: Sequence[dict]) -> dict | None:
         """The window a background watcher looks at. It stays with one window: two may match, and their order changes."""
         hits = [t for t in table if t.get("target", True) and window_hit(w["window"], t)]
         win = next((t for t in hits if t["id"] == w["win_id"]), None)
@@ -190,10 +191,9 @@ class Watchers:
             w["win_id"], w["seen"], w["base"] = win["id"], None, None
         return win
 
-    def _background_view(self, w: dict, frame: Any) -> tuple[dict | None, str]:
+    def _background_view(self, w: dict, table: Sequence[dict], frame: Any) -> tuple[dict | None, str]:
         """The condition placed on its window, or (None, why it cannot be read now)."""
         rt = self._rt
-        table, _ = deps.window_table_kwin()
         win = self._find_window(w, table)
         if win is None:
             return None, "window not open"
@@ -260,7 +260,7 @@ class Watchers:
         if layout is not None:
             if started - layout[1] < _LAYOUT_SETTLE_S:
                 return
-            when, w["state"] = self._background_view(w, frame)
+            when, w["state"] = self._background_view(w, layout[0], frame)
             if when is None:
                 w["disturbed"] = started
                 return

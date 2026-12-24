@@ -14,12 +14,8 @@ import threading
 import time
 from pathlib import Path
 
+import cv2
 import numpy as np
-
-try:
-    import cv2  # type: ignore
-except Exception:
-    cv2 = None
 
 from .capture import CACHE_DIR
 
@@ -93,17 +89,7 @@ def _template_score(image: np.ndarray, cx: int, cy: int, ref: np.ndarray, margin
         return -1.0
     crop = image[y0:y1, x0:x1, :3]
     gray = np.round(0.299 * crop[..., 0] + 0.587 * crop[..., 1] + 0.114 * crop[..., 2]).astype(np.uint8)
-    if cv2 is not None:
-        res = cv2.matchTemplate(gray, ref, cv2.TM_CCOEFF_NORMED)
-        return float(np.max(res))
-    # Pure numpy fallback (center crop Pearson correlation)
-    cur = _patch_gray(image, cx, cy, half=half)
-    if cur is None or float(np.std(cur)) < 1e-6:
-        return -1.0
-    a = cur.astype(np.float32) - float(np.mean(cur))
-    b = ref.astype(np.float32) - float(np.mean(ref))
-    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
-    return float(np.sum(a * b) / denom) if denom > 1e-6 else -1.0
+    return float(np.max(cv2.matchTemplate(gray, ref, cv2.TM_CCOEFF_NORMED)))
 
 
 def _norm_context(context: str | None) -> str:
@@ -175,7 +161,7 @@ class UiMapStore:
             hits = _MIN_STABLE_HITS
         elif prev is not None:
             px, py = int(prev.get("x", x)), int(prev.get("y", y))
-            if "rx" in prev and rx is not None and ww > 0 and wh > 0:
+            if win_rect and "rx" in prev and rx is not None:
                 px = int(round(int(win_rect["x"]) + float(prev["rx"]) * ww))
                 py = int(round(int(win_rect["y"]) + float(prev["ry"]) * wh))
             dist = ((int(x) - px) ** 2 + (int(y) - py) ** 2) ** 0.5

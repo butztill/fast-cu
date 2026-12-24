@@ -76,8 +76,8 @@ class ClickMixin(RuntimeBase):
             return in_window, None
         if matches:
             return matches, None
-        win_roi = self._resolve_vlm_roi({}, image) if roi else None
-        if win_roi and list(win_roi) != list(roi):
+        win_roi = self._resolve_vlm_roi({}, image)
+        if roi and win_roi and list(win_roi) != list(roi):
             matches = deps.find_text_in_image(image, query, lang=lang, min_score=min_score, roi=win_roi)
             if matches:
                 return matches, "active_window"
@@ -364,7 +364,9 @@ class ClickMixin(RuntimeBase):
         """The window under the pointer, which is the one the wheel scrolls. Reading only that is faster than every
         monitor, and nothing else on the screen passes for the text or for the page still moving."""
         frame, spot = self.capture.get_latest(), self.uinput.cursor()
-        wins = self._windows_at(spot) if frame is not None and spot is not None else []
+        if frame is None or spot is None:
+            return None
+        wins = self._windows_at(spot)
         if len(wins) != 1:  # the desktop, or the stacking order is unknown
             return None
         ui = self.uinput
@@ -483,7 +485,7 @@ class ClickMixin(RuntimeBase):
         if detect_dialog and res.get("ok") and win_before is not None:
             wa = deps.active_window_kwin()
             if isinstance(wa, dict):
-                win_after = wa.get("window") if isinstance(wa.get("window"), dict) else wa
+                win_after = wa["window"] if isinstance(wa.get("window"), dict) else wa
                 if win_after.get("caption") != win_before.get("caption") or win_after.get("app_id") != win_before.get("app_id"):
                     res["window_changed"] = {
                         "from": win_before.get("caption", ""),

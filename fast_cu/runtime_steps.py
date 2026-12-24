@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -12,6 +12,9 @@ from .batch_helpers import window_hit
 from .runtime_base import RuntimeBase
 from .schema import _READ_ONLY_OPS
 from .steps import dispatch_step
+
+if TYPE_CHECKING:
+    from .runtime import FastCuRuntime
 
 
 class StepMixin(RuntimeBase):
@@ -94,7 +97,7 @@ class StepMixin(RuntimeBase):
             return step, None
         _app, rect = self._active_app_and_rect(step)
         raw = deps.active_window_kwin() or {}
-        raw = raw.get("window") if isinstance(raw.get("window"), dict) else raw
+        raw = raw["window"] if isinstance(raw.get("window"), dict) else raw
         cap = self.capture.get_latest()
         ui = self.uinput
         left, top = int(raw.get("x", 0)) - ui._offset_x, int(raw.get("y", 0)) - ui._offset_y
@@ -311,4 +314,4 @@ class StepMixin(RuntimeBase):
             self._vlm_batch_frame = None
         elif op in {"sleep_ms", "wait_settled", "wait_for_dirty", "wait_for_text"}:
             self._vlm_batch_frame = None
-        return dispatch_step(self, op, step, deps)
+        return dispatch_step(cast("FastCuRuntime", self), op, step)

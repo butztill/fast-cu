@@ -80,7 +80,7 @@ def is_there(
 
     def _off(dx: float, dy: float) -> np.ndarray:
         moved = (
-            cv2.warpAffine(now, np.float32([[1, 0, dx], [0, 1, dy]]), (w, h))
+            cv2.warpAffine(now, np.array([[1, 0, dx], [0, 1, dy]], dtype=np.float32), (w, h))
             if dx % 1 or dy % 1
             else np.roll(now, (int(dy), int(dx)), (0, 1))
         )

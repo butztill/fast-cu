@@ -131,7 +131,7 @@ class SettingsWindow(Gtk.ApplicationWindow):
         self._search = Gtk.SearchEntry(placeholder_text="App suchen")
         self._search.connect("search-changed", lambda _w: self._list.invalidate_filter())
         page.pack_start(self._search, False, False, 0)
-        self._list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self._list: Gtk.ListBox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self._list.set_filter_func(self._visible_row)
         self._list.set_sort_func(self._order)
         self._list.set_placeholder(self._placeholder())

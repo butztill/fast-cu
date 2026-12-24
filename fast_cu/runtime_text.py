@@ -226,16 +226,16 @@ class TextMixin(RuntimeBase):
                 str(step.get("below", "")).strip().lower(),
             )
             cache = self._label_cache
-            entry = cache.get(label_cache_key)
+            known = cache.get(label_cache_key)
             if (
-                entry is not None
+                known is not None
                 and step.get("use_cache", True)
-                and (time.monotonic() - entry[3]) < 30.0
-                and entry[2] == win_rect
-                and self._still_shows(frame_before, *entry[4])
+                and (time.monotonic() - known[3]) < 30.0
+                and known[2] == win_rect
+                and self._still_shows(frame_before, *known[4])
             ):
-                res = self.execute_step({"op": "click", "x": entry[0], "y": entry[1], "count": count})
-                res["x"], res["y"] = entry[0], entry[1]
+                res = self.execute_step({"op": "click", "x": known[0], "y": known[1], "count": count})
+                res["x"], res["y"] = known[0], known[1]
                 used_label_cache = True
             else:
                 click_args: dict[str, Any] = {
@@ -357,7 +357,8 @@ class TextMixin(RuntimeBase):
                     out["error"] = "set_fields produced no visible change in field band"
         if step.get("check_values") and "x" in res and "y" in res and not label:
             self.uinput.move_to(int(res["x"]), max(0, int(res["y"]) - 110))  # the pointer hides the hovered field's value
-            seq0 = (self.capture.get_latest() or frame_before).seq if (self.capture.get_latest() or frame_before) else 0
+            latest = self.capture.get_latest() or frame_before
+            seq0 = latest.seq if latest is not None else 0
             fr = self.capture.wait_for_next(seq0, timeout_s=0.15) or self.capture.get_latest()  # let the committed value render
             if fr is not None:
                 vroi = [max(0, int(res["x"]) - 170), max(0, int(res["y"]) - 25), 340, 25 + 22 * max(len(values), 1) + 40]

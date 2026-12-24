@@ -11,6 +11,7 @@ import contextlib
 import ctypes
 import threading
 from collections.abc import Iterator
+from typing import Any
 
 import numpy as np
 
@@ -47,8 +48,8 @@ class _TessEngine:
     def __init__(self, lang: str = "deu") -> None:
         self._lang = lang
         self._lock = threading.Lock()
-        self._lib = None
-        self._api = None
+        self._lib: Any = None
+        self._api: Any = None
         self._ready = False
         self._init_error: str | None = None
         self._load()

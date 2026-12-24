@@ -104,6 +104,8 @@ class GateMixin(RuntimeBase):
 
     def _read_under_pointer(self, x: int, y: int) -> str:
         """The text that the pointer hides at (x, y), from the picture before it came."""
+        if self._under_pointer is None:
+            return ""
         _, _, picture, at = self._under_pointer
         return f"{read(picture)}\n{grounding.read_label(picture, at)[2]}"
 
@@ -118,13 +120,13 @@ class GateMixin(RuntimeBase):
             self.uinput.move_to(tip[0], down)
             try:
                 deadline = time.monotonic() + 0.25
-                while (now := self.capture.get_latest()) is cached and time.monotonic() < deadline:
+                while self.capture.get_latest() is cached and time.monotonic() < deadline:
                     time.sleep(0.01)
                 time.sleep(0.05)  # the button may light up
-                now = self.capture.get_latest() or now
-                picture, at = look.cut(now.image, x, y)
+                picture, at = look.cut((self.capture.get_latest() or cached).image, x, y)
                 text = f"{self._read_at(x, y)}\n{grounding.read_label(picture, at)[2]}"
-                self._under_pointer = (x, y, picture, at)
+                if picture is not None:
+                    self._under_pointer = (x, y, picture, at)
             finally:
                 self.uinput.move_to(*tip)
         return text
@@ -201,7 +203,8 @@ class GateMixin(RuntimeBase):
             if spot is None:
                 self._confirm(risk, app)
                 return
-            at = tuple(int(v) for v in ((x, y) if x is not None and y is not None else self.uinput.to_capture(*spot)))
+            px, py = (x, y) if x is not None and y is not None else self.uinput.to_capture(*spot)
+            at = int(px), int(py)
             asked_about = self._picture_of(*at)
             self._confirm(risk, app)
             self._still_there(spot, dx, dy, app)

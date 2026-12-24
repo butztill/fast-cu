@@ -87,7 +87,7 @@ _HOT_MODULES = (grounding, hybrid, local_vlm, vision)
 _MODULE_MTIMES: dict[str, float] = {}
 _HOT_NAMES = {name: mod for mod in _HOT_MODULES for name in __all__ if getattr(mod, name, None) is globals()[name]}
 
-_HOT_MODULE_FILES = {Path(m.__file__).resolve() for m in _HOT_MODULES if getattr(m, "__file__", None)}
+_HOT_MODULE_FILES = {Path(m.__file__).resolve() for m in _HOT_MODULES if m.__file__}
 _CORE_FILES = [p for p in sorted(Path(__file__).parent.glob("*.py")) if p.resolve() not in _HOT_MODULE_FILES]
 _CORE_MTIMES = {f: f.stat().st_mtime for f in _CORE_FILES if f.exists()}
 

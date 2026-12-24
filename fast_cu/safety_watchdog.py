@@ -15,6 +15,7 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from .safety import DEFAULT_TAKEOVER_COUNTS, PAUSE_FILE, STATUS_FILE, SafetyGuard
 
@@ -29,7 +30,7 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def _is_user_device(caps: dict, ecodes: object) -> bool:
+def _is_user_device(caps: dict, ecodes: Any) -> bool:
     """Mice, keyboards and touchpads; not power buttons, lid switches and the like."""
     rel, keys = caps.get(ecodes.EV_REL, []), caps.get(ecodes.EV_KEY, [])
     return (ecodes.REL_X in rel and ecodes.REL_Y in rel) or any(k in keys for k in (ecodes.KEY_A, ecodes.BTN_LEFT, ecodes.BTN_TOUCH))
@@ -52,7 +53,7 @@ def run_watchdog(
 
     guard = SafetyGuard(pause_file=pause_file, status_file=status_file)
     sel = selectors.DefaultSelector()
-    devices: dict[str, object] = {}
+    devices: dict[str, Any] = {}
 
     def _scan_devices() -> None:
         for path in sorted(evdev.list_devices()):

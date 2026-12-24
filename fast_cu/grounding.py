@@ -352,7 +352,7 @@ def _areas_for_tophat(image: np.ndarray) -> np.ndarray | None:
     if float(np.mean(half)) < _DARK_BELOW:
         return image
     # the median is the color behind the text: dark on a button, light in a paragraph, and thin lines vanish in it
-    behind = (cv2.medianBlur(half, 7) < 200).astype(np.uint8)
+    behind: np.ndarray = (cv2.medianBlur(half, 7) < 200).astype(np.uint8)
     behind = cv2.morphologyEx(behind, cv2.MORPH_OPEN, np.ones((3, 12), np.uint8))  # single letters of large text
     behind = cv2.dilate(behind, np.ones((7, 7), np.uint8))
     if not behind.any():
@@ -670,8 +670,8 @@ def _find_lone_digits(gray: np.ndarray, known: list[tuple[int, int, int, int]]) 
     background = cv2.resize(cv2.medianBlur(half, 21), (img_w, img_h), interpolation=cv2.INTER_LINEAR)
     ink = (cv2.absdiff(gray, background) > 45).astype(np.uint8)
     taken = np.zeros_like(ink)
-    for x, y, w, h in known:
-        taken[max(0, y) : y + h, max(0, x) : x + w] = 1
+    for left, top, width, height in known:
+        taken[max(0, top) : top + height, max(0, left) : left + width] = 1
     _n, _labels, stats, _centers = cv2.connectedComponentsWithStats(ink)
     w, h, area = stats[:, 2], stats[:, 3], stats[:, 4]
     # digits are narrower than round icons, checkboxes and the letter O, and wider than separators and text cursors
@@ -776,11 +776,13 @@ def ocr_read_text(
     return {"ok": True, "text": "\n".join(lines), "lines": lines, "count": len(boxes)}
 
 
-def read_label(gray: np.ndarray, spot: tuple[int, int]) -> tuple[str, tuple[int, int], str]:
+def read_label(gray: np.ndarray | None, spot: tuple[int, int]) -> tuple[str, tuple[int, int], str]:
     """The text on the button or line at `spot`: (the words that belong together there, from which column to which, all words).
 
     Tesseract takes the frame of a button for part of the letters and reads nothing, so this reads a narrow, enlarged
-    strip that leaves the frame out."""
+    strip that leaves the frame out. `gray` is None for a place outside the screen, see look.cut."""
+    if gray is None:
+        return "", (0, 0), ""
     x, y = spot
     top, left, zoom = max(0, y - 12), max(0, x - 70), 3
     strip = gray[top : y + 12, left : x + 70]

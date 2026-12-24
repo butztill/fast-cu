@@ -68,7 +68,7 @@ class Entry:
     pointer: tuple[int, int] | None = None  # its tip, counted from `spot`, if it is in the picture
     tip: tuple[int, int] | None = None  # its tip, counted from `spot`, wherever it is
     typed: list[landmark.Box] = field(default_factory=list)  # in the window: where the screen changed when text was typed
-    beside: list[tuple[np.ndarray, tuple[int, int]]] = field(default_factory=list)  # the wide picture for each of them
+    beside: list[tuple[np.ndarray | None, tuple[int, int]]] = field(default_factory=list)  # the wide picture for each of them
     changes: int = 0  # how many pixels changed after it
     beyond: int = 0  # and how many of them outside the button that was clicked
     pics: list[np.ndarray] = field(default_factory=list)  # what changed on the screen after typing, as JPEG
@@ -327,8 +327,15 @@ def pack(gray: np.ndarray) -> str:
     return base64.b64encode(cv2.imencode(".png", gray)[1].tobytes()).decode("ascii")
 
 
+def _decode(data: np.ndarray) -> np.ndarray:
+    gray = cv2.imdecode(data, cv2.IMREAD_GRAYSCALE)
+    if gray is None:
+        raise ValueError("a saved picture is damaged")
+    return gray
+
+
 def unpack(text: str) -> np.ndarray:
-    return cv2.imdecode(np.frombuffer(base64.b64decode(text), np.uint8), cv2.IMREAD_GRAYSCALE)
+    return _decode(np.frombuffer(base64.b64decode(text), np.uint8))
 
 
 def read(gray: np.ndarray) -> str:
@@ -529,21 +536,24 @@ def _saved_form(e: Entry, types_next: bool, typed: list[landmark.Box]) -> tuple[
 
 def _tell_apart(e: Entry, note: dict, is_field: bool, typed: list[landmark.Box]) -> None:
     """What distinguishes the place from others that look the same."""
-    if e.wide is None:
+    if e.wide is None or e.look is None or e.rect is None:
         return
-    around, around_at = look.cut(e.wide, *e.wide_at, look.AROUND)
+    wide = e.wide
+    around, around_at = look.cut(wide, *e.wide_at, look.AROUND)
+    if around is None:
+        return
     label = "word" in note["look"]
     picture, spot = look.word_of(e.look, e.look_at, note["look"]["word"]) if label else (e.look, e.look_at)
-    h, w = e.wide.shape
+    h, w = wide.shape
 
     def _could_be(px: int, py: int) -> bool:  # rather one too many: the same thing is not always drawn the same
         return (
-            look.is_there(e.wide, picture, spot, px, py)
-            or look.alike(e.wide, picture, spot, px, py)
-            and (not label or landmark.reads(e.wide, note["label"], px, py))
+            look.is_there(wide, picture, spot, px, py)
+            or look.alike(wide, picture, spot, px, py)
+            and (not label or landmark.reads(wide, note["label"], px, py))
         )
 
-    repeated = look.find(e.wide, picture, spot, (0, 0, w, h), _could_be)[1] == look.SEVERAL
+    repeated = look.find(wide, picture, spot, (0, 0, w, h), _could_be)[1] == look.SEVERAL
     if label and not repeated and not is_field:
         return
     if is_field or repeated or look.is_blank(e.look):
@@ -557,13 +567,13 @@ def _tell_apart(e: Entry, note: dict, is_field: bool, typed: list[landmark.Box])
     if label and not is_field:  # the button itself
         left, right = (c - e.look_at[0] + x for c in note["look"]["word"])
         avoid.append((left, y - _READ_HALF, right, y + _READ_HALF))
-    note["marks"] = _marks(e.wide, e.wide_at, tuple(note["at"]), typed, tuple(avoid))
+    note["marks"] = _marks(wide, e.wide_at, tuple(note["at"]), typed, tuple(avoid))
 
 
 # --- typed text ---
 
 
-def _typed(step: dict) -> Iterator[tuple[dict, Any, str]]:
+def _typed(step: dict) -> Iterator[tuple[dict | list, Any, str]]:
     """Every place in a step that holds typed text: (container, key, text)."""
     op = _op(step)
     if op == "type" and step.get("text"):
@@ -598,7 +608,7 @@ def _types_text(step: dict) -> bool:
 
 def _plain(text: str) -> str:
     """For comparing with OCR, which confuses these letters and loses spaces."""
-    return re.sub(r"\s+", "", text.lower()).translate(str.maketrans({"|": "l", "i": "l", "1": "l", "0": "o"}))
+    return re.sub(r"\s+", "", text.lower()).translate(str.maketrans("|i10", "lllo"))
 
 
 def _is_shown(text: str, screens: list[str]) -> bool:
@@ -724,7 +734,7 @@ def _without_secrets(
     for i, (step, entry) in enumerate(zip(steps, entries, strict=False)):
         places = list(_typed(step))
         if places:
-            screens = [read(cv2.imdecode(p, cv2.IMREAD_GRAYSCALE)) for p in entry.pics] if not entry.done else []
+            screens = [read(_decode(p)) for p in entry.pics] if not entry.done else []
             hint = f"typed in step {i}" + (f", after the click on '{clicked}'" if clicked else "")
             for box, key, text in places:
                 box[key] = place(text, screens, entry.done, i in short, hint)

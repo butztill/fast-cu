@@ -44,7 +44,7 @@ def _sign(data: dict, key: bytes) -> str:
 
 
 def _stamp() -> tuple:
-    out = []
+    out: list[tuple] = []
     for p in (path(), _key_path()):
         try:
             st = p.stat()

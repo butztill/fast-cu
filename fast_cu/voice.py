@@ -22,6 +22,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 VOICE_DIR = Path.home() / ".local" / "share" / "fast-cu" / "voice"
 RATE = 16000
@@ -53,7 +54,7 @@ class Microphone:
     """Records from the default input between open() and close(), and at no other time."""
 
     def __init__(self) -> None:
-        self._pipeline = None
+        self._pipeline: Any = None
         self._chunks: list[bytes] = []
 
     def open(self) -> None:
@@ -97,7 +98,7 @@ class Recognizer:
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()  # a cancelled recording may still be in work when the next one is done
 
-    def start(self) -> None:
+    def start(self) -> subprocess.Popen:
         if self._proc is None or self._proc.poll() is not None:
             self._proc = subprocess.Popen(
                 [str(_python()), str(Path(__file__).resolve()), "serve"],
@@ -105,12 +106,13 @@ class Recognizer:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
+        return self._proc
 
     def transcribe(self, audio: bytes) -> str:
         """Blocks; raises OSError or ValueError if the process is broken or takes too long."""
         with self._lock:
-            self.start()
-            proc = self._proc
+            proc = self.start()
+            assert proc.stdin is not None and proc.stdout is not None  # both are pipes
             watchdog = threading.Timer(ANSWER_TIMEOUT_S, proc.kill)
             watchdog.start()
             try:
