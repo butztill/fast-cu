@@ -12,9 +12,11 @@ import cv2
 import numpy as np
 
 from fast_cu import agent_loop, local_vlm
-from fast_cu.agent_loop import _map_action_to_step, parse_agent_action, parse_plan_steps, parse_review, run_local_goal, run_local_plan
+from fast_cu.agent_loop import run_local_goal
+from fast_cu.agent_plan import parse_plan_steps, run_local_plan
 from fast_cu.atspi_tree import AtSpiCache, TreeNode
 from fast_cu.controls import Control, asks_to_open, at, awaited_text, field_beside, meant, named, new_name
+from fast_cu.goal_commands import map_action_to_step, parse_agent_action, parse_review
 from fast_cu.grounding import OcrMatch, tesseract_available
 from fast_cu.server import FastCuRuntime
 
@@ -197,7 +199,7 @@ class TestGoal(unittest.TestCase):
             rt.capture.inject_frame(_files())
 
         click = {"op": "click", "x": 290, "y": 232}
-        with patch("fast_cu.agent_loop._label_at", return_value=("Delete", "")):
+        with patch("fast_cu.goal_screen.label_at", return_value=("Delete", "")):
             res, steps, _, _ = self._run_goal(lambda _image: click, _delete, first=_files(), goal_reached=lambda _image: True)
             self.assertEqual((res["status"], len(steps)), ("done", 1))
             rows[0] = 3
@@ -225,7 +227,7 @@ class TestGoal(unittest.TestCase):
 
         # The second row is right. After that the model goes on with the first one.
         actions = iter([{"op": "click", "x": 500, "y": 420}, *[{"op": "click", "x": 500, "y": 220}] * 3])
-        with patch("fast_cu.agent_loop._label_at", side_effect=_label):
+        with patch("fast_cu.goal_screen.label_at", side_effect=_label):
             res, steps, _, _ = self._run_goal(lambda _image: next(actions), _delete, first=_list(), goal="Delete the report")
         self.assertEqual((res["status"], len(steps), rows), ("stuck", 1, ["Milk", "Stamps"]))
         self.assertIn('beside "Milk"', res["reason"])
@@ -300,7 +302,7 @@ class TestGoal(unittest.TestCase):
 
         clicks = iter([{"op": "click_text", "text": "Stop sharing", "beside": name} for name in ("plan.pdf", "song.mp3", "song.mp3")])
         # Text recognition may have missed the other file before.
-        with patch("fast_cu.agent_loop._is_another_row", return_value=False):
+        with patch("fast_cu.goal_screen.is_another_row", return_value=False):
             res, _, _, _ = self._run_goal(lambda _image: next(clicks), _program, first=_list(), goal='Stop sharing "plan.pdf"')
         self.assertEqual((res["status"], files), ("stuck", ["song.mp3", "photo.png", "list.txt"]))
 
@@ -532,7 +534,7 @@ class TestGoal(unittest.TestCase):
             ({"op": "type", "text": "56"}, "stuck"),
         ):  # typed, it proves nothing
             replies = iter([{"op": "scroll", "direction": "down"}, last] + [{"op": "stuck"}] * 5)
-            with patch("fast_cu.agent_loop._read_words", side_effect=_words):
+            with patch("fast_cu.goal_screen.read_words", side_effect=_words):
                 res, steps, _, _ = self._run_goal(lambda _image, r=replies: next(r), _program, screen=(400, 800), goal=goal)
             self.assertEqual((res["status"], len(steps)), (status, 2))
 
@@ -635,8 +637,8 @@ class TestGoal(unittest.TestCase):
 
         clicks = iter([{"op": "click", "x": 100, "y": 300 + 60 * k} for k in range(9)])
         with (
-            patch("fast_cu.agent_loop._label_at", return_value=("Send", "")),
-            patch("fast_cu.agent_loop._is_same_button", return_value=True),
+            patch("fast_cu.goal_screen.label_at", return_value=("Send", "")),
+            patch("fast_cu.goal_screen.is_same_button", return_value=True),
         ):
             res, _, _, _ = self._run_goal(lambda _image: next(clicks), _chat, screen=(800, 800))
         self.assertEqual((res["status"], len(sent)), ("stuck", 1))
@@ -679,7 +681,7 @@ class TestGoal(unittest.TestCase):
             replies = iter(
                 [{"op": "key", "combo": "a"}, {"op": "click_text", "text": "Oke"}, {"op": "click", "x": 1, "y": 1}, {"op": "done"}]
             )
-            with patch("fast_cu.agent_loop._ocr_labels_hint", return_value="OK") as ocr:
+            with patch("fast_cu.goal_screen.ocr_labels_hint", return_value="OK") as ocr:
                 _, _, prompts, _ = self._run_goal(lambda _image: next(replies), lambda _rt, step: {"ok": step["op"] != "click_text"})
             return ocr.call_count, ["OCR" in p for p in prompts]
 
@@ -734,7 +736,7 @@ class TestGoal(unittest.TestCase):
         self.assertIsNone(parse_agent_action('{"op":"rm_rf"}'))
         self.assertIsNone(parse_agent_action("not json"))
 
-        step = _map_action_to_step({"op": "click", "x": 500, "y": 500}, 100, 50, 800, 600)
+        step = map_action_to_step({"op": "click", "x": 500, "y": 500}, 100, 50, 800, 600)
         self.assertEqual((step["x"], step["y"]), (500, 350))
 
         rt = FastCuRuntime()

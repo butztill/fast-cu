@@ -10,7 +10,8 @@ import importlib
 from pathlib import Path
 
 from . import grounding, hybrid, local_vlm, vision
-from .agent_loop import run_local_goal, run_local_plan
+from .agent_loop import run_local_goal
+from .agent_plan import run_local_plan
 from .grounding import find_text_in_image, ocr_extract_marks, tesseract_available
 from .hybrid import clipboard_restore, clipboard_save, clipboard_set, dbus_action, resolve_palette
 from .kwin_bridge import (

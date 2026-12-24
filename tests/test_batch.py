@@ -16,9 +16,10 @@ import numpy as np
 from helpers import KWinFreeTestCase
 
 from fast_cu import deps, grounding, local_vlm, safety_watchdog, server, ui_map, vision
-from fast_cu.agent_loop import parse_agent_action, parse_plan_steps
+from fast_cu.agent_plan import parse_plan_steps
 from fast_cu.batch_helpers import compare_read_values, expand_repeat, is_step_read_only
 from fast_cu.capture import CachedFrame, PipeWireFrameCache
+from fast_cu.goal_commands import parse_agent_action
 from fast_cu.safety import SafetyGuard
 from fast_cu.schema import _READ_ONLY_OPS
 from fast_cu.server import FastCuRuntime, handle_jsonrpc

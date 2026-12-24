@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-from fast_cu import agent_loop, deps, safety, server
+from fast_cu import agent_loop, agent_plan, deps, safety, server
 from fast_cu.fast_start import check_batch_optimistic, is_optimistic_safe
 from fast_cu.skills import SkillStore
 
@@ -112,7 +112,7 @@ class TestFastStart(unittest.TestCase):
             rt.epoch.advance("new input during plan")
             return {"choices": [{"message": {"content": '[{"op":"click","x":10,"y":10}]'}}]}, 15.0
 
-        pres = agent_loop.run_local_plan(
+        pres = agent_plan.run_local_plan(
             rt,
             goal="do something",
             require_window="blender",

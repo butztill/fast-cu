@@ -122,6 +122,7 @@ def main() -> None:
 
     from fast_cu import local_vlm
     from fast_cu.agent_loop import run_local_goal
+    from fast_cu.fast_start import EpochController
 
     results = []
     with sync_playwright() as pw:
@@ -132,7 +133,7 @@ def main() -> None:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.set_content(build(body))
             screen = Screen(page)
-            rt = MagicMock(epoch=None, capture=screen, user_wants_stop=lambda: False)
+            rt = MagicMock(epoch=EpochController(lambda: False), capture=screen, user_wants_stop=lambda: False)
             rt.safety.check.return_value = None
             rt.execute_step = lambda step, page=page, screen=screen: execute(page, screen, step)
             if args.controls:
