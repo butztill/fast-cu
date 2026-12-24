@@ -14,11 +14,11 @@ import re
 import threading
 import time
 import urllib.parse
-from typing import Optional
 
 import cv2
 import numpy as np
 
+from .quiet import ignored, quietly
 from .vision import compute_frame_diff_ratio, count_changed_pixels, encode_jpeg_base64, roi_edges
 
 _COORD_RE = re.compile(r"\(?\s*(\d{1,4})\s*[,; ]\s*(\d{1,4})\s*\)?")
@@ -43,7 +43,7 @@ def _snap_dim(val: int, align: int, max_val: int) -> int:
 
 def _encode_aligned_cached(
     work: np.ndarray,
-    roi: Optional[list[int]],
+    roi: list[int] | None,
     max_side: int = 504,
     align: int = 28,
     quality: int = 75,
@@ -51,8 +51,8 @@ def _encode_aligned_cached(
 ) -> dict:
     """Resize to 28-px-aligned dimensions and reuse the cached JPEG if at most a few pixels changed."""
     h, w = work.shape[:2]
-    roi_key = (int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])) if roi and len(roi) == 4 else (0, 0, w, h)
-    key = (*roi_key, int(max_side), int(align))
+    left, top, width, height = roi if roi and len(roi) == 4 else (0, 0, w, h)
+    key = int(left), int(top), int(width), int(height), int(max_side), int(align)
 
     if use_cache:
         with _ENC_LOCK:
@@ -105,82 +105,74 @@ def vlm_status() -> dict:
     return info
 
 
-def _crop_roi(image: np.ndarray, roi: Optional[list[int]]) -> tuple[np.ndarray, int, int]:
+def _crop_roi(image: np.ndarray, roi: list[int] | None) -> tuple[np.ndarray, int, int]:
     if not roi or len(roi) != 4:
         return image, 0, 0
     x0, y0, x1, y1 = roi_edges(image.shape[1], image.shape[0], roi)
     return image[y0:y1, x0:x1], x0, y0
 
 
+class _Refused(RuntimeError):
+    """The server says the request itself is wrong, such as an unknown model. Asking again would not help."""
+
+
 def _post_chat(base_url: str, payload: dict, timeout_s: float = 8.0) -> tuple[dict, float]:
     """POST /chat/completions reusing a thread-safe HTTP keep-alive connection."""
     parsed = urllib.parse.urlparse(base_url)
     scheme = (parsed.scheme or "http").lower()
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or (443 if scheme == "https" else 80)
+    key = (scheme, parsed.hostname or "127.0.0.1", parsed.port or (443 if scheme == "https" else 80))
     path = f"{parsed.path.rstrip('/')}/chat/completions"
     body = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
-    key = (scheme, host, port)
 
     t0 = time.monotonic()
     with _CONN_LOCKS_GUARD:
-        lock = _CONN_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _CONN_LOCKS[key] = lock
+        lock = _CONN_LOCKS.setdefault(key, threading.Lock())
     with lock:
-        last_exc: Optional[Exception] = None
-        for _attempt in range(2):
-            conn = _CONNS.get(key)
-            if conn is None:
-                cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-                conn = cls(host, port, timeout=timeout_s)
-                _CONNS[key] = conn
-            else:
-                conn.timeout = timeout_s
-                if getattr(conn, "sock", None) is not None:
-                    try:
-                        conn.sock.settimeout(timeout_s)
-                    except OSError:
-                        pass
+        try:
+            answer = _post(_connection(key, timeout_s), path, body)
+        except (_Refused, TimeoutError):  # the caller's time is used up
+            _drop_connection(key)
+            raise
+        except Exception:  # most likely the server has closed the connection meanwhile, or it is still loading
+            ignored("ask the local model at the first try")
+            _drop_connection(key)
             try:
-                conn.request("POST", path, body=body, headers=headers)
-                resp = conn.getresponse()
-                raw = resp.read().decode("utf-8")
-                if resp.status >= 400:
-                    err = RuntimeError(f"VLM HTTP {resp.status}: {raw[:200]}")
-                    if 400 <= resp.status < 500:
-                        # Client error (bad model/payload): retrying won't help.
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
-                        _CONNS.pop(key, None)
-                        raise err
-                    if resp.status == 503 and _attempt == 0:
-                        time.sleep(0.08)
-                    raise err
-                return json.loads(raw), round((time.monotonic() - t0) * 1000.0, 1)
-            except RuntimeError as exc:
-                if "VLM HTTP 4" in str(exc):
-                    raise
-                last_exc = exc
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                _CONNS.pop(key, None)
-            except Exception as exc:
-                last_exc = exc
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                _CONNS.pop(key, None)
-                if isinstance(exc, TimeoutError):
-                    break  # the caller's time is used up; the retry is for connections the server closed meanwhile
-        raise last_exc or RuntimeError("VLM request failed")
+                answer = _post(_connection(key, timeout_s), path, body)
+            except Exception:
+                _drop_connection(key)
+                raise
+    return answer, round((time.monotonic() - t0) * 1000.0, 1)
+
+
+def _connection(key: tuple[str, str, int], timeout_s: float) -> http.client.HTTPConnection:
+    scheme, host, port = key
+    conn = _CONNS.get(key)
+    if conn is None:
+        cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        conn = _CONNS[key] = cls(host, port, timeout=timeout_s)
+    conn.timeout = timeout_s
+    if conn.sock is not None:
+        with quietly("set the timeout of the connection", OSError):
+            conn.sock.settimeout(timeout_s)
+    return conn
+
+
+def _drop_connection(key: tuple[str, str, int]) -> None:
+    conn = _CONNS.pop(key, None)
+    if conn is not None:
+        with quietly("close the connection to the model"):
+            conn.close()
+
+
+def _post(conn: http.client.HTTPConnection, path: str, body: bytes) -> dict:
+    conn.request("POST", path, body=body, headers={"Content-Type": "application/json", "Connection": "keep-alive"})
+    response = conn.getresponse()
+    text = response.read().decode("utf-8")
+    if response.status >= 400:
+        if response.status == 503:
+            time.sleep(0.08)  # it is busy or still loading
+        raise (_Refused if response.status < 500 else RuntimeError)(f"VLM HTTP {response.status}: {text[:200]}")
+    return json.loads(text)
 
 
 def _make_payload(
@@ -223,7 +215,7 @@ def _make_payload(
     return payload
 
 
-def _extract_p_yes(choice: dict, temperature: Optional[float] = None) -> Optional[float]:
+def _extract_p_yes(choice: dict, temperature: float | None = None) -> float | None:
     """Extract normalized P(YES) in [0, 1] from OpenAI/llama-server top_logprobs with temperature scaling."""
     lp_root = choice.get("logprobs")
     if not isinstance(lp_root, dict):
@@ -264,8 +256,8 @@ def _extract_p_yes(choice: dict, temperature: Optional[float] = None) -> Optiona
 def ground_with_local_vlm(
     image: np.ndarray,
     query: str,
-    roi: Optional[list[int]] = None,
-    normalized_1000: Optional[bool] = None,
+    roi: list[int] | None = None,
+    normalized_1000: bool | None = None,
     zoom_pass: bool = False,
     timeout_s: float = 8.0,
 ) -> dict:
@@ -285,21 +277,15 @@ def ground_with_local_vlm(
     else:
         use_norm1000 = bool(normalized_1000)
 
-    def _run_pass(sub_img: np.ndarray, sub_roi: Optional[list[int]], ox: int, oy: int) -> dict:
+    def _run_pass(sub_img: np.ndarray, sub_roi: list[int] | None, ox: int, oy: int) -> dict:
         enc = _encode_aligned_cached(sub_img, sub_roi, max_side=1008, align=28, quality=75)
         w, h = enc["width"], enc["height"]
         scale_x = enc.get("scale_x") or enc["scale"] or 1.0
         scale_y = enc.get("scale_y") or enc["scale"] or 1.0
         if use_norm1000:
-            prompt = (
-                f"Locate the UI element: '{query}'. "
-                "Reply ONLY with the center coordinates normalized to 0-1000 as: x,y"
-            )
+            prompt = f"Locate the UI element: '{query}'. Reply ONLY with the center coordinates normalized to 0-1000 as: x,y"
         else:
-            prompt = (
-                f"Locate the UI element: '{query}'. Image size is {w}x{h}. "
-                "Reply ONLY with the center pixel coordinates as: x,y"
-            )
+            prompt = f"Locate the UI element: '{query}'. Image size is {w}x{h}. Reply ONLY with the center pixel coordinates as: x,y"
         payload = _make_payload(model, prompt, enc["data_base64"], max_tokens=24)
         data, latency_ms = _post_chat(base_url, payload, timeout_s=timeout_s)
         msg = data["choices"][0]["message"]
@@ -316,7 +302,15 @@ def ground_with_local_vlm(
         else:
             cx = ox + min(sub_img.shape[1] - 1, max(0, int(round(raw_x / scale_x))))
             cy = oy + min(sub_img.shape[0] - 1, max(0, int(round(raw_y / scale_y))))
-        return {"ok": True, "cx": cx, "cy": cy, "raw": text, "latency_ms": latency_ms, "method": "local_vlm", "normalized_1000": use_norm1000}
+        return {
+            "ok": True,
+            "cx": cx,
+            "cy": cy,
+            "raw": text,
+            "latency_ms": latency_ms,
+            "method": "local_vlm",
+            "normalized_1000": use_norm1000,
+        }
 
     work, ox, oy = _crop_roi(image, roi)
     try:
@@ -347,7 +341,7 @@ def ground_with_local_vlm(
 def query_local_vlm(
     image: np.ndarray,
     prompt: str,
-    roi: Optional[list[int]] = None,
+    roi: list[int] | None = None,
     max_tokens: int = 96,
     timeout_s: float = 12.0,
 ) -> dict:
@@ -372,8 +366,8 @@ def query_local_vlm(
 def check_with_local_vlm(
     image: np.ndarray,
     question: str,
-    roi: Optional[list[int]] = None,
-    max_side: Optional[int] = None,
+    roi: list[int] | None = None,
+    max_side: int | None = None,
     timeout_s: float = 4.0,
 ) -> dict:
     """Binary YES/NO visual predicate via local VLM using 1-token logprobs when supported.
@@ -381,10 +375,7 @@ def check_with_local_vlm(
     Supports optional dual-model routing via FAST_CU_VLM_FAST_URL / FAST_CU_VLM_FAST_MODEL
     so fast 4B reflexes stay ~34 ms while cu_goal/cu_plan use a stronger model.
     """
-    base_url = (
-        os.environ.get("FAST_CU_VLM_FAST_URL", "").strip()
-        or os.environ.get("FAST_CU_VLM_URL", "").strip()
-    ).rstrip("/")
+    base_url = (os.environ.get("FAST_CU_VLM_FAST_URL", "").strip() or os.environ.get("FAST_CU_VLM_URL", "").strip()).rstrip("/")
     if not base_url:
         return {"ok": False, "passed": False, "error": "FAST_CU_VLM_URL is not set"}
     if os.environ.get("FAST_CU_VLM_FAST_URL", "").strip():
@@ -431,7 +422,7 @@ def check_with_local_vlm(
 
 def build_filmstrip(
     frames: list[np.ndarray],
-    roi: Optional[list[int]] = None,
+    roi: list[int] | None = None,
     max_side: int = 1008,
     gap: int = 6,
 ) -> np.ndarray:
@@ -446,10 +437,7 @@ def build_filmstrip(
         return crops[0]
     th = max(c.shape[0] for c in crops)
     tw = max(c.shape[1] for c in crops)
-    norm = [
-        c if (c.shape[0] == th and c.shape[1] == tw) else cv2.resize(c, (tw, th), interpolation=cv2.INTER_AREA)
-        for c in crops
-    ]
+    norm = [c if (c.shape[0] == th and c.shape[1] == tw) else cv2.resize(c, (tw, th), interpolation=cv2.INTER_AREA) for c in crops]
     divider = (255, 220, 40)  # high-contrast amber divider between frames
     if len(norm) == 2:
         canvas = np.full((th, tw * 2 + gap, 3), divider, dtype=np.uint8)
@@ -474,7 +462,7 @@ def compare_with_local_vlm(
     before: np.ndarray,
     after: np.ndarray,
     question: str,
-    roi: Optional[list[int]] = None,
+    roi: list[int] | None = None,
     timeout_s: float = 6.0,
 ) -> dict:
     """Compare BEFORE (left) and AFTER (right) frames in a single fast YES/NO VLM call."""
@@ -489,8 +477,7 @@ def compare_with_local_vlm(
     strip = build_filmstrip([b_crop, a_crop], roi=None, max_side=1008, gap=6)
     enc = _encode_aligned_cached(strip, None, max_side=1008, align=28, quality=75, use_cache=False)
     prompt = (
-        "Left half is BEFORE an action, right half is AFTER the action (separated by a yellow line). "
-        f"Answer ONLY YES or NO: {question}"
+        f"Left half is BEFORE an action, right half is AFTER the action (separated by a yellow line). Answer ONLY YES or NO: {question}"
     )
     payload = _make_payload(model, prompt, enc["data_base64"], max_tokens=4)
     try:

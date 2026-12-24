@@ -5,11 +5,13 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any
 
 from . import controls
 from .grounding import contains_text, numbers_present
+from .quiet import ignored, quietly
 from .vision import Mark
 
 INTERACTIVE_ROLES = {
@@ -40,15 +42,21 @@ INTERACTIVE_ROLES = {
 }
 
 _TOPLEVEL_ROLES = {"frame", "window", "dialog"}
+_STATES = ("focused", "checked", "expanded", "selected", "pressed", "busy", "editable", "enabled", "showing")
+_MAX_CHILDREN = 80  # of one element, for example the rows of a long list
+_MAX_ACTIONS = 8
+_MAX_TEXT = 120
+
+_Box = tuple[int, int, int, int]
+_PlaceFn = Callable[[int, str, _Box], _Box | None]
 
 
 def _toolkit(app: Any) -> tuple[int, str]:
     """Process id and toolkit of an application: "qt", "gtk3", "gtk4", "gecko" (Firefox) or whatever it says."""
-    try:
+    with quietly("read the toolkit of a program"):
         name, version = str(app.get_toolkit_name() or "").lower(), str(app.get_toolkit_version() or "")
         return int(app.get_process_id()), f"gtk{version[:1]}" if name == "gtk" else name
-    except Exception:
-        return 0, ""
+    return 0, ""
 
 
 @dataclass
@@ -62,7 +70,7 @@ class TreeNode:
     text: str = ""
     states: list[str] = field(default_factory=list)
     actions: list[str] = field(default_factory=list)
-    bounds: Optional[tuple[int, int, int, int]] = None  # x, y, w, h
+    bounds: tuple[int, int, int, int] | None = None  # x, y, w, h
     raw_obj: Any = field(default=None, repr=False, compare=False)
 
     def sig(self) -> tuple:
@@ -76,9 +84,7 @@ class TreeNode:
             d["t"] = self.text[:80]
         if self.states:
             interesting = [
-                s
-                for s in self.states
-                if s in {"focused", "checked", "expanded", "selected", "pressed", "busy", "editable", "enabled"}
+                s for s in self.states if s in {"focused", "checked", "expanded", "selected", "pressed", "busy", "editable", "enabled"}
             ]
             if interesting:
                 d["s"] = interesting
@@ -155,14 +161,14 @@ def _reachable_bus(gio: Any) -> str:
 class AtSpiCache:
     """Reads and caches scoped AT-SPI2 trees with diff & semantic action support."""
 
-    def __init__(self, place: Optional[Callable[[int, str, tuple[int, int, int, int]], Optional[tuple[int, int, int, int]]]] = None) -> None:
+    def __init__(self, place: _PlaceFn | None = None) -> None:
         self._place = place  # (process id, window title, box in the window) -> box in the captured picture
         self._last_nodes: list[TreeNode] = []
         self._last_by_index: dict[int, TreeNode] = {}
         self._last_snapshot_id = 0
         self._atspi = None
         self._init_lock = threading.Lock()
-        self._init_error: Optional[str] = None
+        self._init_error: str | None = None
         self._retry_at = 0.0
 
     def _ensure_atspi(self):
@@ -193,7 +199,7 @@ class AtSpiCache:
             return self._atspi
 
     @property
-    def error(self) -> Optional[str]:
+    def error(self) -> str | None:
         return self._init_error
 
     @property
@@ -208,14 +214,14 @@ class AtSpiCache:
     def last_nodes(self) -> list[TreeNode]:
         return self._last_nodes
 
-    def get_by_index(self, index: int) -> Optional[TreeNode]:
+    def get_by_index(self, index: int) -> TreeNode | None:
         return self._last_by_index.get(index)
 
     def find_semantic(
         self,
-        text: Optional[str] = None,
-        role: Optional[str] = None,
-        nodes: Optional[list[TreeNode]] = None,
+        text: str | None = None,
+        role: str | None = None,
+        nodes: list[TreeNode] | None = None,
     ) -> list[TreeNode]:
         """Find matching nodes by role/name/text substring (case-insensitive)."""
         pool = nodes if nodes is not None else self._last_nodes
@@ -232,7 +238,7 @@ class AtSpiCache:
             hay_text = n.text.casefold()
             if not t:
                 partial.append(n)
-            elif t == hay_name or t == hay_text:
+            elif t in (hay_name, hay_text):
                 exact.append(n)
             elif key and controls.is_key(n.role.casefold(), n.name, key):
                 keys.append(n)
@@ -241,42 +247,28 @@ class AtSpiCache:
         return exact + keys + partial
 
     def is_any_busy(self) -> bool:
-        for n in self._last_nodes:
-            if "busy" not in n.states:
-                continue
-            obj = n.raw_obj
-            if obj is not None:
-                try:
-                    st = obj.get_state_set()
-                    if st is not None:
-                        import gi
+        """Whether an element of the last snapshot is still busy. One that cannot be asked any more is gone, so it is not."""
+        return any("busy" in n.states and (n.raw_obj is None or self._is_busy(n.raw_obj)) for n in self._last_nodes)
 
-                        gi.require_version("Atspi", "2.0")
-                        from gi.repository import Atspi
-
-                        if st.contains(Atspi.StateType.BUSY):
-                            return True
-                        continue
-                except Exception:
-                    continue
-            return True
+    def _is_busy(self, obj: Any) -> bool:
+        with quietly("ask whether an element is busy"):
+            atspi, states = self._ensure_atspi(), obj.get_state_set()
+            return atspi is None or states is None or bool(states.contains(atspi.StateType.BUSY))
         return False
 
     @staticmethod
     def owner(node: TreeNode) -> tuple[int, str]:
         """Process id and name of the application an element belongs to, as far as it tells."""
         pid, name = 0, ""
-        try:
+        with quietly("read the process of an element"):
             pid = int(node.raw_obj.get_process_id())
-        except Exception:
-            pass
-        try:
+        with quietly("read the program of an element"):
             name = str(node.raw_obj.get_application().get_name() or "")
-        except Exception:
-            pass
         return pid, name
 
-    def invoke_action(self, node: TreeNode, preferred: tuple[str, ...] = ("click", "press", "toggle", "activate"), only_preferred: bool = False) -> dict:
+    def invoke_action(
+        self, node: TreeNode, preferred: tuple[str, ...] = ("click", "press", "toggle", "activate"), only_preferred: bool = False
+    ) -> dict:
         """Invoke a native AT-SPI action on a cached node.
 
         `only_preferred` leaves out others, such as "SetFocus" or "Increase", which do not do what a click does.
@@ -305,7 +297,7 @@ class AtSpiCache:
 
     def snapshot(
         self,
-        app_filter: Optional[str] = None,
+        app_filter: str | None = None,
         interactive_only: bool = True,
         max_nodes: int = 400,
         max_depth: int = 20,
@@ -318,161 +310,150 @@ class AtSpiCache:
         `pid` picks one process: it may call itself something else than its window does, and several may have the same name.
         Only if none has this id (as in a sandbox) does the name decide. After `max_s` seconds the rest is left out.
         `visible_only` reads just what is showing in the active window, so that big programs do not reach `max_nodes`.
+        Without it the active window still comes first, so that a dialog is not left out for a big window behind it.
         """
-        Atspi = self._ensure_atspi()
-        if Atspi is None:
-            return []
-
-        desktop = Atspi.get_desktop(0)
+        atspi = self._ensure_atspi()
+        desktop = atspi.get_desktop(0) if atspi is not None else None
         if desktop is None:
             return []
-
-        nodes: list[TreeNode] = []
-        filt = app_filter.casefold().strip() if app_filter else ""
-        wanted_pid = pid
         until = time.monotonic() + max_s if max_s else float("inf")
+        walk = _Walk(atspi, self._place, interactive_only, visible_only, max_nodes, max_depth, until)
+        apps = [(i, app, _toolkit(app)) for i, app in _children(desktop)]
+        wanted = [a for a in apps if pid and a[2][0] == pid]
+        if not wanted:
+            name = app_filter.casefold().strip() if app_filter else ""
+            wanted = [a for a in apps if name in _name_of(a[1]).casefold()]
+        for i, app, owner in wanted:
+            walk.visit(app, f"{i}", 0, *owner)
+        self._last_nodes = walk.nodes
+        self._last_by_index = {n.index: n for n in walk.nodes}
+        self._last_snapshot_id += 1
+        return walk.nodes
 
-        def _bounds(obj, role: str, states: list[str], pid: int, toolkit: str, title: str) -> Optional[tuple[int, int, int, int]]:
-            """On Wayland a program does not know where its window is, so SCREEN coordinates are wrong for every window
-            away from 0,0. The position in the window is right, except where a toolkit counts from somewhere else:
-            GTK 4 leaves out the shadow, and GTK 3 counts menu entries from the menu. Those are left to OCR."""
-            if self._place is None or toolkit not in ("qt", "gtk3", "gecko") or (toolkit != "qt" and "menu item" in role):
-                return None
-            if "showing" not in states:  # e.g. the entries of a closed menu, which keep some old position
-                return None
-            ext = obj.get_component_iface().get_extents(Atspi.CoordType.WINDOW)
-            if ext.width <= 0 or ext.height <= 0 or toolkit == "gtk3" and (ext.x, ext.y) == (0, 0) and role not in _TOPLEVEL_ROLES:
-                return None
-            return self._place(pid, title, (int(ext.x), int(ext.y), int(ext.width), int(ext.height)))
 
-        def _windows_behind(app, count: int) -> set[int]:
-            """The windows of a program that are not the active one; empty if it does not tell. Open menus are no windows."""
-            others, active = set(), False
-            for i in range(count):
-                try:
-                    child = app.get_child_at_index(i)
-                    if (child.get_role_name() or "").strip().lower() not in _TOPLEVEL_ROLES:
-                        continue
-                    if child.get_state_set().contains(Atspi.StateType.ACTIVE):
-                        active = True
-                    else:
-                        others.add(i)
-                except Exception:
-                    continue
-            return others if active else set()
+def _children(obj: Any, limit: int | None = None) -> list[tuple[int, Any]]:
+    """The elements inside another one, with their position. Those that cannot be read are left out."""
+    found = []
+    with quietly("count the elements"):
+        for i in range(obj.get_child_count() if limit is None else min(obj.get_child_count(), limit)):
+            with quietly("read an element"):
+                if (child := obj.get_child_at_index(i)) is not None:
+                    found.append((i, child))
+    return found
 
-        def _visit(obj, path: str, depth: int, pid: int, toolkit: str, title: str = "") -> None:
-            if obj is None or len(nodes) >= max_nodes or depth > max_depth or time.monotonic() > until:
-                return
-            try:
-                role = (obj.get_role_name() or "").strip().lower()
-                name = (obj.get_name() or "").strip()
-            except Exception:
-                return
 
-            states: list[str] = []
-            tells_states = False
-            try:
-                st = obj.get_state_set()
-                for st_enum, st_label in [
-                    (Atspi.StateType.FOCUSED, "focused"),
-                    (Atspi.StateType.CHECKED, "checked"),
-                    (Atspi.StateType.EXPANDED, "expanded"),
-                    (Atspi.StateType.SELECTED, "selected"),
-                    (Atspi.StateType.PRESSED, "pressed"),
-                    (Atspi.StateType.BUSY, "busy"),
-                    (Atspi.StateType.EDITABLE, "editable"),
-                    (Atspi.StateType.ENABLED, "enabled"),
-                    (Atspi.StateType.SHOWING, "showing"),
-                ]:
-                    if st.contains(st_enum):
-                        states.append(st_label)
-                tells_states = True
-            except Exception:
-                pass
+def _name_of(obj: Any) -> str:
+    with quietly("read the name of a program"):
+        return (obj.get_name() or "").strip()
+    return ""
 
-            if visible_only and depth > 0 and tells_states and "showing" not in states:
-                return  # such as closed menus and hidden pages
 
-            actions: list[str] = []
-            try:
-                ai = obj.get_action_iface()
-                if ai is not None:
-                    for i in range(min(ai.get_n_actions(), 8)):
-                        an = ai.get_action_name(i)
-                        if an:
-                            actions.append(an.lower())
-            except Exception:
-                pass
+class _Walk:
+    """One pass through the elements of a program."""
 
-            text_val = ""
-            try:
-                ti = obj.get_text_iface()
-                if ti is not None:
-                    nchars = min(ti.get_character_count(), 120)
-                    if nchars > 0:
-                        text_val = (ti.get_text(0, nchars) or "").strip()
-            except Exception:
-                pass
+    def __init__(
+        self,
+        atspi: Any,
+        place: _PlaceFn | None,
+        interactive_only: bool,
+        visible_only: bool,
+        max_nodes: int,
+        max_depth: int,
+        until: float,
+    ) -> None:
+        self.nodes: list[TreeNode] = []
+        self._atspi = atspi
+        self._place = place
+        self._interactive_only = interactive_only
+        self._visible_only = visible_only
+        self._max_nodes = max_nodes
+        self._max_depth = max_depth
+        self._until = until
+        self._states = {name: getattr(atspi.StateType, name.upper()) for name in _STATES}
 
-            if not title and role in _TOPLEVEL_ROLES:
-                title = name
-            bounds: Optional[tuple[int, int, int, int]] = None
-            try:
-                bounds = _bounds(obj, role, states, pid, toolkit, title)
-            except Exception:
-                pass
-
-            include = (not interactive_only) or (role in INTERACTIVE_ROLES) or bool(actions) or ("editable" in states)
-            if include and (name or text_val or actions or "editable" in states or role in {"frame", "dialog", "window"}):
-                key = f"{path}:{role}:{name[:40]}"
-                node = TreeNode(
-                    key=key,
-                    index=len(nodes),
+    def visit(self, obj: Any, path: str, depth: int, pid: int, toolkit: str, title: str = "") -> None:
+        if len(self.nodes) >= self._max_nodes or depth > self._max_depth or time.monotonic() > self._until:
+            return
+        try:
+            role = (obj.get_role_name() or "").strip().lower()
+            name = (obj.get_name() or "").strip()
+        except Exception:
+            return ignored("read an element")
+        states = self._states_of(obj)
+        if self._visible_only and depth > 0 and states is not None and "showing" not in states:
+            return  # such as closed menus and hidden pages
+        states = states or []
+        if not title and role in _TOPLEVEL_ROLES:
+            title = name
+        actions, text = self._actions_of(obj), self._text_of(obj)
+        is_wanted = not self._interactive_only or role in INTERACTIVE_ROLES or bool(actions) or "editable" in states
+        if is_wanted and (name or text or actions or "editable" in states or role in _TOPLEVEL_ROLES):
+            self.nodes.append(
+                TreeNode(
+                    key=f"{path}:{role}:{name[:40]}",
+                    index=len(self.nodes),
                     role=role,
                     name=name,
-                    text=text_val,
+                    text=text,
                     states=states,
                     actions=actions,
-                    bounds=bounds,
+                    bounds=self._bounds_of(obj, role, states, pid, toolkit, title),
                     raw_obj=obj,
                 )
-                nodes.append(node)
+            )
+        children = _children(obj, _MAX_CHILDREN)
+        if depth == 0:
+            active = self._in_front(children)
+            children = [c for c in children if c[0] in active] + [c for c in children if c[0] not in active and not self._visible_only]
+        for i, child in children:
+            self.visit(child, f"{path}.{i}", depth + 1, pid, toolkit, title)
 
-            try:
-                child_count = obj.get_child_count()
-            except Exception:
-                child_count = 0
-            behind = _windows_behind(obj, child_count) if visible_only and depth == 0 else ()
-            for i in range(min(child_count, 80)):
-                if i in behind:
-                    continue
-                if len(nodes) >= max_nodes:
-                    break
-                try:
-                    child = obj.get_child_at_index(i)
-                except Exception:
-                    continue
-                _visit(child, f"{path}.{i}", depth + 1, pid, toolkit, title)
+    def _in_front(self, children: list[tuple[int, Any]]) -> set[int]:
+        """The active window of a program and all that is no window, such as open menus. Everything if none is active."""
+        behind, has_active = set(), False
+        for i, child in children:
+            with quietly("see which window is active"):
+                if (child.get_role_name() or "").strip().lower() in _TOPLEVEL_ROLES:
+                    if child.get_state_set().contains(self._atspi.StateType.ACTIVE):
+                        has_active = True
+                    else:
+                        behind.add(i)
+        return {i for i, _ in children if not has_active or i not in behind}
 
-        try:
-            app_count = desktop.get_child_count()
-        except Exception:
-            app_count = 0
+    def _states_of(self, obj: Any) -> list[str] | None:
+        """None if the element does not tell."""
+        with quietly("read the states of an element"):
+            states = obj.get_state_set()
+            return [name for name, state in self._states.items() if states.contains(state)]
+        return None
 
-        apps = []
-        for idx in range(app_count):
-            try:
-                app = desktop.get_child_at_index(idx)
-                app_name = (app.get_name() or "").strip()
-            except Exception:
-                continue
-            apps.append((idx, app, app_name, _toolkit(app)))
-        same_process = [a for a in apps if wanted_pid and a[3][0] == wanted_pid]
-        for idx, app, _name, owner in same_process or [a for a in apps if filt in a[2].casefold()]:
-            _visit(app, f"{idx}", 0, *owner)
+    @staticmethod
+    def _actions_of(obj: Any) -> list[str]:
+        with quietly("read the actions of an element"):
+            if (iface := obj.get_action_iface()) is not None:
+                names = [iface.get_action_name(i) for i in range(min(iface.get_n_actions(), _MAX_ACTIONS))]
+                return [n.lower() for n in names if n]
+        return []
 
-        self._last_nodes = nodes
-        self._last_by_index = {n.index: n for n in nodes}
-        self._last_snapshot_id += 1
-        return nodes
+    @staticmethod
+    def _text_of(obj: Any) -> str:
+        with quietly("read the text of an element"):
+            if (iface := obj.get_text_iface()) is not None and (count := min(iface.get_character_count(), _MAX_TEXT)) > 0:
+                return (iface.get_text(0, count) or "").strip()
+        return ""
+
+    def _bounds_of(self, obj: Any, role: str, states: list[str], pid: int, toolkit: str, title: str) -> tuple[int, int, int, int] | None:
+        """On Wayland a program does not know where its window is, so SCREEN coordinates are wrong for every window
+        away from 0,0. The position in the window is right, except where a toolkit counts from somewhere else:
+        GTK 4 leaves out the shadow, and GTK 3 counts menu entries from the menu. Those are left to OCR."""
+        if self._place is None or toolkit not in ("qt", "gtk3", "gecko") or (toolkit != "qt" and "menu item" in role):
+            return None
+        if "showing" not in states:  # e.g. the entries of a closed menu, which keep some old position
+            return None
+        with quietly("read the place of an element"):
+            ext = obj.get_component_iface().get_extents(self._atspi.CoordType.WINDOW)
+            box = int(ext.x), int(ext.y), int(ext.width), int(ext.height)
+            is_unknown = toolkit == "gtk3" and box[:2] == (0, 0) and role not in _TOPLEVEL_ROLES
+            if min(box[2:]) > 0 and not is_unknown:
+                return self._place(pid, title, box)
+        return None

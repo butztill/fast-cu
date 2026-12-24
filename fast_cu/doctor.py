@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .quiet import setup_logging
+
 
 def checks() -> list[tuple[bool, bool, str, str]]:
     """(ok, required, what, how to fix)."""
@@ -21,11 +23,27 @@ def checks() -> list[tuple[bool, bool, str, str]]:
         langs = set((r.stdout + r.stderr).split())
         for lang in ("eng", "deu"):
             out.append((lang in langs, lang == "eng", f"tesseract language {lang}", f"install tesseract-data-{lang}"))
-    out.append((os.access("/dev/uinput", os.W_OK), True, "/dev/uinput writable", "add a udev rule or join the input group, then log in again"))
+    out.append(
+        (os.access("/dev/uinput", os.W_OK), True, "/dev/uinput writable", "add a udev rule or join the input group, then log in again")
+    )
     out.append((os.environ.get("XDG_SESSION_TYPE") == "wayland", True, "Wayland session", "log into a Plasma (Wayland) session"))
     out.append((shutil.which("kscreen-doctor") is not None, True, "kscreen-doctor", "install libkscreen"))
-    out.append((shutil.which("zenity") is not None, False, "zenity (confirmation dialog)", "install zenity; without it risky actions are always refused"))
-    out.append((shutil.which("wl-paste") is not None, False, "wl-clipboard (keeps a copied image)", "install wl-clipboard; without it typing by paste replaces a copied image"))
+    out.append(
+        (
+            shutil.which("zenity") is not None,
+            False,
+            "zenity (confirmation dialog)",
+            "install zenity; without it risky actions are always refused",
+        )
+    )
+    out.append(
+        (
+            shutil.which("wl-paste") is not None,
+            False,
+            "wl-clipboard (keeps a copied image)",
+            "install wl-clipboard; without it typing by paste replaces a copied image",
+        )
+    )
     shim = Path(__file__).with_name("libfast_cu_eis.so")
     out.append((shim.exists(), False, "EIS shim", "optional, see README 'Build the Wayland EIS Shim'"))
 
@@ -45,6 +63,7 @@ def checks() -> list[tuple[bool, bool, str, str]]:
 
 
 def main() -> None:
+    setup_logging()
     failed = False
     for ok, required, what, fix in checks():
         mark = "ok  " if ok else ("FAIL" if required else "warn")

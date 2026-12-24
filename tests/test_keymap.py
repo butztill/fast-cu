@@ -20,6 +20,7 @@ from fast_cu.policy import key_names
 
 def xkb_text(layouts: str) -> bytes:
     """The keymap a compositor would send for these layouts."""
+
     class Names(ctypes.Structure):
         _fields_ = [(n, ctypes.c_char_p) for n in ("rules", "model", "layout", "variant", "options")]
 
@@ -37,8 +38,10 @@ def on_layout(layouts: str, active: int = 0):
     try:
         text = xkb_text(layouts)
     except OSError as exc:
-        raise unittest.SkipTest(f"libxkbcommon or its data is missing: {exc}")
-    return patch.multiple(keymap, _read_keymap=lambda: text, _active_layout=lambda: active, _expires=0.0, _keymap=b"", _layouts=[], _active=0)
+        raise unittest.SkipTest(f"libxkbcommon or its data is missing: {exc}") from exc
+    return patch.multiple(
+        keymap, _read_keymap=lambda: text, _active_layout=lambda: active, _expires=0.0, _keymap=b"", _layouts=[], _active=0
+    )
 
 
 class Shortcuts(unittest.TestCase):

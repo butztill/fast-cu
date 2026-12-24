@@ -12,10 +12,10 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Optional
 
 from . import settings
 from .capture import CACHE_DIR
+from .quiet import ignored
 
 PAUSE_FILE = CACHE_DIR / "PAUSE"
 STATUS_FILE = CACHE_DIR / "STATUS.json"
@@ -29,10 +29,10 @@ DEFAULT_TAKEOVER_COUNTS = int(os.environ.get("FAST_CU_TAKEOVER_COUNTS", "220"))
 class SafetyGuard:
     """Pause switch, and what the user is doing right now, as small files shared by servers, overlay and watchdog."""
 
-    def __init__(self, pause_file: Optional[Path] = None, status_file: Optional[Path] = None) -> None:
+    def __init__(self, pause_file: Path | None = None, status_file: Path | None = None) -> None:
         self._pause_file = pause_file or PAUSE_FILE
         self._status_file = status_file or STATUS_FILE
-        self.agent_pid: Optional[int] = None  # set by a server; notes go to the server that wrote the status last
+        self.agent_pid: int | None = None  # set by a server; notes go to the server that wrote the status last
 
     @property
     def pause_file(self) -> Path:
@@ -57,16 +57,14 @@ class SafetyGuard:
                 "ts": round(time.time(), 2),
                 "pid": self.agent_pid or self.read_status().get("pid"),
             }
-            tmp = self._status_file.with_name(
-                f"{self._status_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-            )
+            tmp = self._status_file.with_name(f"{self._status_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self._status_file)
             if self.agent_pid:  # the status is shared, so another server may overwrite it while this one acts
                 mine = self._side_file(f"busy-{self.agent_pid}")
                 mine.touch() if busy else mine.unlink(missing_ok=True)
         except Exception:
-            pass
+            ignored("write the status")
 
     def acting(self, pid: int) -> bool:
         """Is this server sending input right now?"""
@@ -80,6 +78,7 @@ class SafetyGuard:
             data["paused"] = self.is_paused()
             return data
         except Exception:
+            ignored("read the status")
             return {"paused": self.is_paused(), "action": "idle", "detail": "", "busy": False, "ts": 0}
 
     # Running rules (cu_watch): each server lists its own, so the overlay can show them and stop them all.
@@ -195,7 +194,7 @@ class SafetyGuard:
         except OSError:
             return 0.0
 
-    def send_note(self, text: str, pid: Optional[int] = None, spoken: bool = False) -> Optional[Path]:
+    def send_note(self, text: str, pid: int | None = None, spoken: bool = False) -> Path | None:
         """Leave a note for the agent that used fast-cu last; None if no agent is running."""
         text = text.strip()[:_MAX_NOTE_CHARS]
         pid = pid or self.read_status().get("pid")
@@ -244,12 +243,12 @@ class SafetyGuard:
         self.write_status("idle", "", busy=False)
         return {"ok": True, "paused": False, "pause_file": str(self._pause_file)}
 
-    def check(self) -> Optional[dict]:
+    def check(self) -> dict | None:
         """Return an abort dict if paused, else None."""
         if self.is_paused():
             try:
                 reason = self._pause_file.read_text(encoding="utf-8").strip() or "paused by user"
-            except Exception:
+            except (OSError, ValueError):
                 reason = "paused by user"
             return {
                 "ok": False,

@@ -18,10 +18,12 @@ import json
 import os
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any
 
 from .capture import CACHE_DIR
+from .quiet import ignored, quietly
 from .vision import roi_edges
 
 HIGHLIGHT_FILE = CACHE_DIR / "highlight_state.json"
@@ -125,9 +127,24 @@ _OPTIMISTIC_BLOCKED_OPS: frozenset[str] = frozenset(
     }
 )
 
+
 def _normalize_combo(combo: str) -> str:
     parts = [p.strip().lower() for p in str(combo or "").split("+") if p.strip()]
     return "+".join(parts)
+
+
+def _steps_inside(step: dict, op: str) -> tuple[str, list[tuple[str, list]]] | None:
+    """The steps that a step may run, by the name of the branch, with what the step itself is. None if it runs no others."""
+    if op == "repeat":
+        return "reversible repeat", [("repeat", step.get("steps") or [])]
+    if op == "repeat_until":
+        return "reversible repeat_until", [("repeat_until.do", step.get("do") or [])]
+    if op in {"if_text", "vlm_check", "vlm_compare"}:
+        return f"read-only branch {op}", [(f"{op}.{name}", step.get(name) or []) for name in ("then", "else")]
+    if op == "wait_any":
+        cases = [case for case in step.get("cases") or [] if isinstance(case, dict)]
+        return "read-only wait_any", [("wait_any.then", case.get("then") or []) for case in cases]
+    return None
 
 
 def is_optimistic_safe(step: Any) -> tuple[bool, str]:
@@ -141,63 +158,35 @@ def is_optimistic_safe(step: Any) -> tuple[bool, str]:
     op = str(step.get("op", "")).strip().lower()
     if not op:
         return False, "missing op"
-
-    if op == "repeat":
-        for sub in step.get("steps") or []:
-            ok, why = is_optimistic_safe(sub)
-            if not ok:
-                return False, f"repeat: {why}"
-        return True, "reversible repeat"
-
-    if op in {"if_text", "vlm_check", "vlm_compare"}:
-        for branch_name in ("then", "else"):
-            for sub in step.get(branch_name) or []:
+    if (inside := _steps_inside(step, op)) is not None:
+        kind, branches = inside
+        for name, steps in branches:
+            for sub in steps:
                 ok, why = is_optimistic_safe(sub)
                 if not ok:
-                    return False, f"{op}.{branch_name}: {why}"
-        return True, f"read-only branch {op}"
-
-    if op == "wait_any":
-        for case in step.get("cases") or []:
-            for sub in (case.get("then") or []) if isinstance(case, dict) else []:
-                ok, why = is_optimistic_safe(sub)
-                if not ok:
-                    return False, f"wait_any.then: {why}"
-        return True, "read-only wait_any"
-
-    if op == "repeat_until":
-        for sub in step.get("do") or []:
-            ok, why = is_optimistic_safe(sub)
-            if not ok:
-                return False, f"repeat_until.do: {why}"
-        return True, "reversible repeat_until"
-
+                    return False, f"{name}: {why}"
+        return True, kind
     if op in _OPTIMISTIC_BLOCKED_OPS:
         return False, f"op '{op}' is mutating/irreversible and blocked in optimistic mode"
-
     if op == "dbus":
-        act = str(step.get("action", "")).strip().lower()
-        if act == "clipboard_set":
+        action = str(step.get("action", "")).strip().lower()
+        if action == "clipboard_set":
             return False, "dbus clipboard_set is blocked in optimistic mode"
-        return True, f"read-only dbus '{act}'"
-
+        return True, f"read-only dbus '{action}'"
     if op in _OPTIMISTIC_SAFE_OPS:
         return True, f"read-only '{op}'"
-
     if op in _OPTIMISTIC_REVERSIBLE_OPS:
         return True, f"reversible '{op}'"
-
     if op in {"key", "key_hold"}:
         # same alias order as FastCuRuntime._combo_of: the guard must judge the combo that will be pressed
         combo = _normalize_combo(str(step.get("combo") or step.get("keys") or step.get("key") or ""))
         if combo in _OPTIMISTIC_SAFE_KEYS:
             return True, f"reversible navigation key '{combo}'"
         return False, f"key combo '{combo}' is not in optimistic allowlist"
-
     return False, f"op '{op}' is not allowlisted for optimistic execution"
 
 
-def check_batch_optimistic(steps: list[dict[str, Any]]) -> tuple[bool, Optional[int], str]:
+def check_batch_optimistic(steps: list[dict[str, Any]]) -> tuple[bool, int | None, str]:
     """Expand nested repeats first, then validate every step for optimistic execution.
 
     Expanding prevents variable-substitution bypasses (e.g. "$btn" -> "Alle Änderungen verwerfen").
@@ -216,7 +205,7 @@ def check_batch_optimistic(steps: list[dict[str, Any]]) -> tuple[bool, Optional[
     return True, None, "all steps reversible"
 
 
-def compute_frame_sig(cached: Any, win_rect: Optional[dict[str, Any]] = None) -> Optional[str]:
+def compute_frame_sig(cached: Any, win_rect: dict[str, Any] | None = None) -> str | None:
     """Compute a fast, allocation-light content signature for prefetch staleness detection."""
     if cached is None:
         return None
@@ -241,13 +230,14 @@ def compute_frame_sig(cached: Any, win_rect: Optional[dict[str, Any]] = None) ->
             return None
         return hashlib.blake2b(bytes(memoryview(gray)), digest_size=8).hexdigest()
     except Exception:
+        ignored("sum up the picture")
         return None
 
 
 class EpochController:
     """Thread-safe monotone epoch tracker with instant cancel events and telemetry."""
 
-    def __init__(self, safety_paused_fn: Optional[Callable[[], bool]] = None) -> None:
+    def __init__(self, safety_paused_fn: Callable[[], bool] | None = None) -> None:
         self._lock = threading.Lock()
         self._epoch: int = 0
         self._cancel_event = threading.Event()
@@ -286,7 +276,7 @@ class EpochController:
         """Cancel all in-flight work by setting the active cancel event and advancing epoch."""
         return self.advance(reason=reason)
 
-    def ensure_epoch(self, requested: Optional[int] = None) -> int:
+    def ensure_epoch(self, requested: int | None = None) -> int:
         """Return requested epoch if given, otherwise the current active epoch."""
         if requested is not None:
             return int(requested)
@@ -301,15 +291,17 @@ class EpochController:
         with self._lock:
             return self._last_reason
 
-    def cancel_checker(self, epoch: Optional[int] = None) -> Callable[[], bool]:
+    def cancel_checker(self, epoch: int | None = None) -> Callable[[], bool]:
         """Return a fast predicate True when paused OR when `epoch` is stale/cancelled."""
         paused_fn = self._safety_paused_fn
         if epoch is None:
+
             def _chk_any() -> bool:
                 if paused_fn is not None and paused_fn():
                     return True
                 with self._lock:
                     return self._cancel_event.is_set()
+
             return _chk_any
 
         bound = int(epoch)
@@ -399,14 +391,46 @@ class EpochController:
             }
 
 
+_MISS_BUT_NOT_STALE = {"no_entry", "ttl_expired", "app_mismatch"}
+
+
+def _why_outdated(
+    entry: dict[str, Any], epoch: int, app_id: str, win_rect: dict[str, Any] | None, frame_sig: str | None, max_age_s: float
+) -> str:
+    """Empty if the entry still fits."""
+    if int(entry.get("epoch", -1)) != int(epoch):
+        return "epoch_mismatch"
+    if (time.monotonic() - float(entry.get("ts", 0.0))) > max(0.05, float(max_age_s)):
+        return "ttl_expired"
+    want, got = app_id.strip().lower(), str(entry.get("app_id", "")).strip().lower()
+    if want and got and want not in got and got not in want:
+        return "app_mismatch"
+    if win_rect is not None and entry.get("win_rect") is not None and dict(entry["win_rect"]) != dict(win_rect):
+        return "win_rect_changed"
+    if frame_sig is not None and entry.get("frame_sig") is not None and str(entry["frame_sig"]) != str(frame_sig):
+        return "frame_sig_changed"
+    return ""
+
+
+def _warm_ocr_cache(frame: Any, win_rect: dict[str, Any] | None) -> int:
+    """Returns the number of words."""
+    from .grounding import _run_tesseract_cached
+
+    img, roi_key = frame.image, None
+    if win_rect and hasattr(frame, "crop_rgb"):
+        roi_key = (win_rect["x"], win_rect["y"])
+        img = frame.crop_rgb([win_rect["x"], win_rect["y"], win_rect["w"], win_rect["h"]])
+    return len(_run_tesseract_cached(img, lang="auto", min_conf=55.0, timeout_s=0.8, roi_key=roi_key))
+
+
 class PrefetchManager:
     """Strictly read-only background pre-grounding cache tagged with epoch IDs."""
 
     def __init__(self, epoch_ctrl: EpochController) -> None:
         self._epoch = epoch_ctrl
         self._lock = threading.Lock()
-        self._entry: Optional[dict[str, Any]] = None
-        self._thread: Optional[threading.Thread] = None
+        self._entry: dict[str, Any] | None = None
+        self._thread: threading.Thread | None = None
 
     def start(
         self,
@@ -414,7 +438,7 @@ class PrefetchManager:
         *,
         hint: str = "",
         app_hint: str = "",
-        epoch: Optional[int] = None,
+        epoch: int | None = None,
         warm_ocr: bool = True,
         warm_atspi: bool = True,
         sync: bool = False,
@@ -423,76 +447,11 @@ class PrefetchManager:
         target_epoch = self._epoch.ensure_epoch(epoch)
 
         def _worker() -> dict[str, Any]:
-            t0 = time.monotonic()
-            if self._epoch.is_stale(target_epoch):
+            entry = self._prepare(rt, target_epoch, app_hint, warm_ocr, warm_atspi)
+            if entry is None:
                 self._epoch.record_prefetch_miss(stale=True)
                 return {"ok": False, "stale": True, "epoch": target_epoch}
-            try:
-                if hasattr(rt, "_sync_screen_size"):
-                    rt._sync_screen_size()
-                app_id, win_rect = rt._active_app_and_rect({})
-            except Exception:
-                app_id, win_rect = "global", None
-            if self._epoch.is_stale(target_epoch):
-                self._epoch.record_prefetch_miss(stale=True)
-                return {"ok": False, "stale": True, "epoch": target_epoch}
-
-            frame_seq = -1
-            frame_sig: Optional[str] = None
-            ocr_labels = 0
-            atspi_nodes = 0
-            cached = None
-            try:
-                cached = rt.capture.get_latest()
-                if cached is not None:
-                    frame_seq = int(getattr(cached, "seq", -1))
-                    frame_sig = compute_frame_sig(cached, win_rect)
-            except Exception:
-                cached = None
-
-            if warm_atspi and getattr(rt, "atspi", None) is not None and getattr(rt.atspi, "available", False):
-                if not self._epoch.is_stale(target_epoch):
-                    try:
-                        af = str(app_hint or app_id or "").rsplit(".", 1)[-1] or None
-                        nodes = rt.atspi.snapshot(app_filter=af, interactive_only=True)
-                        atspi_nodes = len(nodes)
-                    except Exception:
-                        atspi_nodes = 0
-
-            if warm_ocr and cached is not None and not self._epoch.is_stale(target_epoch):
-                try:
-                    from .grounding import _run_tesseract_cached
-
-                    img = cached.image
-                    roi_key = None
-                    if win_rect and hasattr(cached, "crop_rgb"):
-                        roi_key = (win_rect["x"], win_rect["y"])
-                        roi = [win_rect["x"], win_rect["y"], win_rect["w"], win_rect["h"]]
-                        img = cached.crop_rgb(roi)
-                    boxes = _run_tesseract_cached(img, lang="auto", min_conf=55.0, timeout_s=0.8, roi_key=roi_key)
-                    ocr_labels = len(boxes)
-                except Exception:
-                    ocr_labels = 0
-
-            if self._epoch.is_stale(target_epoch):
-                self._epoch.record_prefetch_miss(stale=True)
-                return {"ok": False, "stale": True, "epoch": target_epoch}
-
-            entry = {
-                "ok": True,
-                "epoch": target_epoch,
-                "app_id": app_id,
-                "win_rect": win_rect,
-                "frame_seq": frame_seq,
-                "frame_sig": frame_sig,
-                "ocr_labels": ocr_labels,
-                "atspi_nodes": atspi_nodes,
-                "hint": str(hint or "")[:120],
-                "app_hint": str(app_hint or "")[:80],
-                "read_only": True,
-                "ts": time.monotonic(),
-                "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
-            }
+            entry |= {"hint": str(hint or "")[:120], "app_hint": str(app_hint or "")[:80]}
             with self._lock:
                 if not self._epoch.is_stale(target_epoch):
                     self._entry = entry
@@ -507,55 +466,73 @@ class PrefetchManager:
         th.start()
         return {"ok": True, "started": True, "epoch": target_epoch, "read_only": True}
 
+    def _prepare(self, rt: Any, epoch: int, app_hint: str, warm_ocr: bool, warm_atspi: bool) -> dict[str, Any] | None:
+        """Read the window once, so that the first step finds it in the caches. None if the epoch has ended meanwhile."""
+        began = time.monotonic()
+        if self._epoch.is_stale(epoch):
+            return None
+        app_id: str = "global"
+        win_rect: dict[str, Any] | None = None
+        with quietly("find the active window"):
+            if hasattr(rt, "_sync_screen_size"):
+                rt._sync_screen_size()
+            app_id, win_rect = rt._active_app_and_rect({})
+        if self._epoch.is_stale(epoch):
+            return None
+        frame, frame_seq, frame_sig = None, -1, None
+        with quietly("look at the screen"):
+            frame = rt.capture.get_latest()
+            if frame is not None:
+                frame_seq, frame_sig = int(getattr(frame, "seq", -1)), compute_frame_sig(frame, win_rect)
+        nodes = words = 0
+        if warm_atspi and getattr(getattr(rt, "atspi", None), "available", False):
+            with quietly("read the elements of the window"):
+                app = str(app_hint or app_id or "").rsplit(".", 1)[-1] or None
+                nodes = len(rt.atspi.snapshot(app_filter=app, interactive_only=True))
+        if warm_ocr and frame is not None and not self._epoch.is_stale(epoch):
+            with quietly("read the text of the window"):
+                words = _warm_ocr_cache(frame, win_rect)
+        if self._epoch.is_stale(epoch):
+            return None
+        return {
+            "ok": True,
+            "epoch": epoch,
+            "app_id": app_id,
+            "win_rect": win_rect,
+            "frame_seq": frame_seq,
+            "frame_sig": frame_sig,
+            "ocr_labels": words,
+            "atspi_nodes": nodes,
+            "read_only": True,
+            "ts": time.monotonic(),
+            "elapsed_ms": round((time.monotonic() - began) * 1000.0, 1),
+        }
+
     def peek(
         self,
         epoch: int,
         *,
         app_id: str = "",
-        win_rect: Optional[dict[str, Any]] = None,
-        frame_sig: Optional[str] = None,
+        win_rect: dict[str, Any] | None = None,
+        frame_sig: str | None = None,
         max_age_s: float = 15.0,
         count_hit: bool = False,
-    ) -> Optional[dict[str, Any]]:
+    ) -> dict[str, Any] | None:
         """Return cached pre-grounding entry only if epoch, app, win_rect, frame_sig, and TTL all match."""
-        if self._epoch.is_stale(epoch):
-            if count_hit:
-                self._epoch.record_prefetch_miss(stale=True, reason="epoch_stale")
-            return None
         with self._lock:
             entry = self._entry
-        if entry is None:
-            if count_hit:
-                self._epoch.record_prefetch_miss(stale=False, reason="no_entry")
-            return None
-        if int(entry.get("epoch", -1)) != int(epoch):
-            if count_hit:
-                self._epoch.record_prefetch_miss(stale=True, reason="epoch_mismatch")
-            return None
-        if (time.monotonic() - float(entry.get("ts", 0.0))) > max(0.05, float(max_age_s)):
-            if count_hit:
-                self._epoch.record_prefetch_miss(stale=False, reason="ttl_expired")
-            return None
-        if app_id:
-            want = app_id.strip().lower()
-            got = str(entry.get("app_id", "")).strip().lower()
-            if want and got and want not in got and got not in want:
-                if count_hit:
-                    self._epoch.record_prefetch_miss(stale=False, reason="app_mismatch")
-                return None
-        if win_rect is not None and entry.get("win_rect") is not None:
-            if dict(entry["win_rect"]) != dict(win_rect):
-                if count_hit:
-                    self._epoch.record_prefetch_miss(stale=True, reason="win_rect_changed")
-                return None
-        if frame_sig is not None and entry.get("frame_sig") is not None:
-            if str(entry["frame_sig"]) != str(frame_sig):
-                if count_hit:
-                    self._epoch.record_prefetch_miss(stale=True, reason="frame_sig_changed")
-                return None
+        if self._epoch.is_stale(epoch):
+            reason = "epoch_stale"
+        elif entry is None:
+            reason = "no_entry"
+        else:
+            reason = _why_outdated(entry, epoch, app_id, win_rect, frame_sig, max_age_s)
         if count_hit:
-            self._epoch.record_prefetch_hit(reason="hit")
-        return dict(entry)
+            if reason:
+                self._epoch.record_prefetch_miss(stale=reason not in _MISS_BUT_NOT_STALE, reason=reason)
+            else:
+                self._epoch.record_prefetch_hit(reason="hit")
+        return None if reason or entry is None else dict(entry)
 
     def has_entry(self) -> bool:
         with self._lock:
@@ -567,11 +544,11 @@ class PrefetchManager:
 
 
 def write_highlight(
-    rect: Optional[list[int]],
+    rect: list[int] | None,
     *,
     label: str = "",
     ttl_ms: int = 1200,
-    highlight_file: Optional[Path] = None,
+    highlight_file: Path | None = None,
 ) -> dict[str, Any]:
     """Write a non-mutating visual highlight hint for the Wayland overlay pill."""
     path = highlight_file or HIGHLIGHT_FILE
@@ -590,5 +567,5 @@ def write_highlight(
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
     except Exception:
-        pass
+        ignored("save the highlight")
     return {"ok": True, "highlighted": True, "rect": clean_rect, "label": payload["label"], "read_only": True}

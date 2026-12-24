@@ -10,9 +10,12 @@ import atexit
 import contextlib
 import ctypes
 import threading
-from typing import Iterator, Optional
+from collections.abc import Iterator
+from typing import Any
 
 import numpy as np
+
+from .quiet import ignored
 
 _RIL_WORD = 3
 _OEM_LSTM_ONLY = 1
@@ -41,16 +44,16 @@ def _one_openmp_thread(lib) -> Iterator[None]:
         set_levels(before)
 
 
-class _TessEngine:
+class TessEngine:
     """Thread-safe persistent TessBaseAPI instance."""
 
     def __init__(self, lang: str = "deu") -> None:
         self._lang = lang
         self._lock = threading.Lock()
-        self._lib = None
-        self._api = None
+        self._lib: Any = None
+        self._api: Any = None
         self._ready = False
-        self._init_error: Optional[str] = None
+        self._init_error: str | None = None
         self._load()
 
     def _load(self) -> None:
@@ -153,15 +156,18 @@ class _TessEngine:
                         raw = ctypes.cast(txt_ptr, ctypes.c_char_p).value
                         lib.TessDeleteText(txt_ptr)
                         text = raw.decode("utf-8", errors="replace").strip() if raw else ""
-                        if text and conf >= min_conf:
-                            if lib.TessPageIteratorBoundingBox(
+                        if (
+                            text
+                            and conf >= min_conf
+                            and lib.TessPageIteratorBoundingBox(
                                 it, _RIL_WORD, ctypes.byref(x0), ctypes.byref(y0), ctypes.byref(x1), ctypes.byref(y1)
-                            ):
-                                bx = int(round(x0.value * inv))
-                                by = int(round(y0.value * inv))
-                                bw = max(1, int(round((x1.value - x0.value) * inv)))
-                                bh = max(1, int(round((y1.value - y0.value) * inv)))
-                                results.append((text, bx, by, bw, bh, conf))
+                            )
+                        ):
+                            bx = int(round(x0.value * inv))
+                            by = int(round(y0.value * inv))
+                            bw = max(1, int(round((x1.value - x0.value) * inv)))
+                            bh = max(1, int(round((y1.value - y0.value) * inv)))
+                            results.append((text, bx, by, bw, bh, conf))
                     if not lib.TessPageIteratorNext(it, _RIL_WORD):
                         break
             finally:
@@ -169,7 +175,7 @@ class _TessEngine:
         return results
 
 
-_ENGINES: dict[str, _TessEngine] = {}
+_ENGINES: dict[str, TessEngine] = {}
 _ENGINE_LOCK = threading.Lock()
 
 
@@ -180,7 +186,7 @@ def _cleanup_engines() -> None:
                 try:
                     eng._lib.TessBaseAPIDelete(eng._api)
                 except Exception:
-                    pass
+                    ignored("free the Tesseract engine")
                 eng._ready = False
         _ENGINES.clear()
 
@@ -188,11 +194,11 @@ def _cleanup_engines() -> None:
 atexit.register(_cleanup_engines)
 
 
-def get_tess_engine(lang: str = "deu") -> Optional[_TessEngine]:
+def get_tess_engine(lang: str = "deu") -> TessEngine | None:
     """Return a cached in-process libtesseract engine for `lang`, or None if unavailable."""
     with _ENGINE_LOCK:
         eng = _ENGINES.get(lang)
         if eng is None:
-            eng = _TessEngine(lang=lang)
+            eng = TessEngine(lang=lang)
             _ENGINES[lang] = eng
         return eng if eng.ready else None

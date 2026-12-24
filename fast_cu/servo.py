@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 import cv2
 import numpy as np
 
 from . import vision
+from .quiet import quietly
 
 
 class CausalCorrelator:
@@ -49,10 +52,7 @@ class CausalCorrelator:
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
         with self._lock:
-            return {
-                k: {"ema_ms": round(v, 1), "samples": self._samples.get(k, 0)}
-                for k, v in self._ema.items()
-            }
+            return {k: {"ema_ms": round(v, 1), "samples": self._samples.get(k, 0)} for k, v in self._ema.items()}
 
 
 def _to_gray_proxy(img: np.ndarray, max_dim: int = 240) -> tuple[np.ndarray, float]:
@@ -72,7 +72,7 @@ _FLOW_TLS = threading.local()
 def _get_dis_flow() -> Any:
     dis = getattr(_FLOW_TLS, "dis", None)
     if dis is None:
-        dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
+        dis = cv2.DISOpticalFlow.create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
         _FLOW_TLS.dis = dis
     return dis
 
@@ -128,7 +128,7 @@ def estimate_flow_vector(
     return estimate_flow_gray(g0, g1, scale=s, mask_hud=mask_hud)
 
 
-def _grab_roi(capture: Any, roi: Optional[list[int]] = None) -> tuple[Optional[np.ndarray], int]:
+def _grab_roi(capture: Any, roi: list[int] | None = None) -> tuple[np.ndarray | None, int]:
     """Grab either zero-conv ROI crop or full RGB image along with frame seq."""
     fr = capture.get_latest()
     if fr is None:
@@ -138,7 +138,9 @@ def _grab_roi(capture: Any, roi: Optional[list[int]] = None) -> tuple[Optional[n
     return fr.image, int(fr.seq)
 
 
-def _grab_flow_gray(capture: Any, roi: Optional[list[int]] = None, stride: int = 4, max_dim: int = 320) -> tuple[Optional[np.ndarray], int, float]:
+def _grab_flow_gray(
+    capture: Any, roi: list[int] | None = None, stride: int = 4, max_dim: int = 320
+) -> tuple[np.ndarray | None, int, float]:
     """Grab a zero-conv strided grayscale proxy directly from CachedFrame (no full BGRx->RGB copy)."""
     fr = capture.get_latest()
     if fr is None:
@@ -166,16 +168,16 @@ def servo_drag(
     dx: int = 0,
     dy: int = 0,
     button: str = "left",
-    roi: Optional[list[int]] = None,
+    roi: list[int] | None = None,
     steps: int = 8,
     min_flow_px: float = 0.75,
     max_stuck: int = 3,
     settle_ms: float = 18.0,
     mask_hud: bool = False,
-    target_flow_x: Optional[float] = None,
-    target_flow_y: Optional[float] = None,
-    cancel_check: Optional[Callable[[], bool]] = None,
-    correlator: Optional[CausalCorrelator] = None,
+    target_flow_x: float | None = None,
+    target_flow_y: float | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    correlator: CausalCorrelator | None = None,
     app_id: str = "",
 ) -> dict[str, Any]:
     """Closed-loop pulse-and-wait drag with dead-time compensation, median flow auto-gain, and stuck detection.
@@ -185,129 +187,68 @@ def servo_drag(
     """
     if dx == 0 and dy == 0:
         return {"ok": False, "error": "servo_drag requires non-zero dx or dy"}
-    n_steps = max(1, min(60, int(steps)))
-    per_dx = float(dx) / float(n_steps)
-    per_dy = float(dy) / float(n_steps)
-    cum_fx, cum_fy = 0.0, 0.0
-    stuck = 0
-    gain = 1.0
-    t0 = time.monotonic()
-    prev_gray, prev_seq, flow_scale = _grab_flow_gray(capture, roi)
-    if prev_gray is None:
+    view = _FlowView(capture, roi, mask_hud, min_flow_px)
+    if view.previous is None:
         return {"ok": False, "error": "no PipeWire frame cached"}
-
-    first_latency_recorded = False
-    target_met = False
-    ran = 0
-    cancelled = False
-    base_wait_ms = max(8.0, float(settle_ms))
+    wait_ms = max(8.0, float(settle_ms))
     if correlator is not None:
-        ema_ms = correlator.estimate_ms(app_id)
         # Dead-time compensation: wait at least 0.9x estimated app latency (capped) before sending next delta
-        wait_s = max(base_wait_ms, min(200.0, ema_ms * 0.9)) / 1000.0
-    else:
-        wait_s = base_wait_ms / 1000.0
+        wait_ms = max(wait_ms, min(200.0, correlator.estimate_ms(app_id) * 0.9))
 
+    n_steps, stuck_limit = max(1, min(60, int(steps))), max(1, int(max_stuck))
+    stop = cancel_check if callable(cancel_check) else lambda: False
+    flow_x = flow_y = 0.0
+    gain, stuck, ran = 1.0, 0, 0
+    is_measured = target_met = cancelled = False
+    t0 = time.monotonic()
     # Press and hold via relative mouse device
     if not uinput._ensure_rel_open():
         return {"ok": False, "error": uinput._error or "relative uinput unavailable"}
-    btn_name = {"left": "BTN_LEFT", "right": "BTN_RIGHT", "middle": "BTN_MIDDLE"}.get(button.lower(), "BTN_LEFT")
     e = uinput._ecodes
-    btn_code = getattr(e, btn_name)
+    btn_code = getattr(e, {"left": "BTN_LEFT", "right": "BTN_RIGHT", "middle": "BTN_MIDDLE"}.get(button.lower(), "BTN_LEFT"))
     try:
         uinput._rel_ui.write(e.EV_KEY, btn_code, 1)
         uinput._held_rel_btns.add(btn_code)
         uinput._rel_ui.syn()
         time.sleep(0.008)
-
-        for i in range(n_steps):
-            if callable(cancel_check) and cancel_check():
+        while ran < n_steps and stuck < stuck_limit and not target_met:
+            if stop():
                 cancelled = True
                 break
-            step_dx = int(round(per_dx * gain))
-            step_dy = int(round(per_dy * gain))
-            if step_dx == 0 and dx != 0:
-                step_dx = 1 if dx > 0 else -1
-            if step_dy == 0 and dy != 0:
-                step_dy = 1 if dy > 0 else -1
-            t_in = time.monotonic()
-            uinput._rel_ui.write(e.EV_REL, e.REL_X, step_dx)
-            uinput._rel_ui.write(e.EV_REL, e.REL_Y, step_dy)
+            sent_at = time.monotonic()
+            uinput._rel_ui.write(e.EV_REL, e.REL_X, _scaled_step(dx, n_steps, gain))
+            uinput._rel_ui.write(e.EV_REL, e.REL_Y, _scaled_step(dy, n_steps, gain))
             uinput._rel_ui.syn()
             ran += 1
-
-            # Dead-time-aware wait: keep scanning new frames until motion >= min_flow_px or deadline expires.
-            deadline = t_in + wait_s
-            last_seq = prev_seq
-            best_gray, best_seq, best_fx, best_fy, best_mag = None, prev_seq, 0.0, 0.0, 0.0
-            got_frame = False
-            while time.monotonic() < deadline:
-                if callable(cancel_check) and cancel_check():
-                    cancelled = True
-                    break
-                ci, cs, cscale = _grab_flow_gray(capture, roi)
-                if ci is not None and cs != last_seq:
-                    t_frame = time.monotonic()
-                    last_seq = cs
-                    got_frame = True
-                    fx_i, fy_i, mag_i = estimate_flow_gray(prev_gray, ci, scale=cscale, mask_hud=mask_hud)
-                    if mag_i >= best_mag:
-                        best_gray, best_seq, best_fx, best_fy, best_mag = ci, cs, fx_i, fy_i, mag_i
-                    if mag_i >= min_flow_px:
-                        if not first_latency_recorded and correlator is not None:
-                            correlator.record(app_id, (t_frame - t_in) * 1000.0)
-                            first_latency_recorded = True
-                        break
-                time.sleep(0.004)
-            if cancelled:
+            flow = view.wait_for_motion(sent_at + wait_ms / 1000.0, stop)
+            if view.is_stopped:
+                cancelled = True
                 break
-            if got_frame and best_gray is not None:
-                cum_fx += best_fx
-                cum_fy += best_fy
-                if best_mag < min_flow_px:
-                    stuck += 1
-                    # Conservative per-step gain clamp (+15% max) to avoid overshoot on dead-time systems
-                    gain = min(2.5, gain * 1.15)
-                else:
-                    stuck = 0
-                    if best_mag < 3.0:
-                        gain = min(2.5, gain * 1.12)
-                    elif best_mag > 40.0:
-                        gain = max(0.35, gain * 0.85)
-                prev_gray, prev_seq = best_gray, best_seq
-            else:
-                stuck += 1
-
-            if target_flow_x is not None:
-                tx = float(target_flow_x)
-                if (tx >= 0 and cum_fx >= tx) or (tx < 0 and cum_fx <= tx):
-                    target_met = True
-                    break
-            if target_flow_y is not None:
-                ty = float(target_flow_y)
-                if (ty >= 0 and cum_fy >= ty) or (ty < 0 and cum_fy <= ty):
-                    target_met = True
-                    break
-            if stuck >= max(1, int(max_stuck)):
-                break
+            if flow is not None and flow.seen_at and not is_measured and correlator is not None:
+                correlator.record(app_id, (flow.seen_at - sent_at) * 1000.0)
+                is_measured = True
+            has_moved = flow is not None and flow.size >= min_flow_px
+            stuck = 0 if has_moved else stuck + 1
+            if flow is not None:
+                flow_x, flow_y = flow_x + flow.x, flow_y + flow.y
+                gain = _next_gain(gain, flow.size, has_moved)
+            target_met = _has_reached(flow_x, target_flow_x) or _has_reached(flow_y, target_flow_y)
     finally:
-        try:
+        with quietly("release the mouse button"):
             uinput._rel_ui.write(e.EV_KEY, btn_code, 0)
             uinput._rel_ui.syn()
-        except Exception:
-            pass
         uinput._held_rel_btns.discard(btn_code)
         uinput.last_click_ts = time.monotonic()
 
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
     if cancelled:
         return {"ok": False, "paused": True, "cancelled": True, "steps": ran, "elapsed_ms": elapsed_ms}
-    is_stuck = stuck >= max(1, int(max_stuck))
-    has_target = (target_flow_x is not None) or (target_flow_y is not None)
+    is_stuck = stuck >= stuck_limit
+    has_target = target_flow_x is not None or target_flow_y is not None
     return {
         "ok": not (is_stuck and has_target and not target_met),
         "steps": ran,
-        "flow_px": [round(cum_fx, 1), round(cum_fy, 1)],
+        "flow_px": [round(flow_x, 1), round(flow_y, 1)],
         "final_gain": round(gain, 2),
         "stuck": is_stuck,
         "elapsed_ms": elapsed_ms,
@@ -315,7 +256,66 @@ def servo_drag(
     }
 
 
-def _wait_still(capture: Any, roi: Optional[list[int]], img: np.ndarray, cancelled: Callable[[], bool], still_s: float = 0.08, max_s: float = 0.8) -> np.ndarray:
+@dataclass
+class _Flow:
+    """How far the picture moved."""
+
+    x: float
+    y: float
+    size: float
+    seen_at: float = 0.0  # when it had moved far enough, 0 if it never did
+
+
+class _FlowView:
+    """The part of the screen that a drag moves."""
+
+    def __init__(self, capture: Any, roi: list[int] | None, mask_hud: bool, min_flow_px: float) -> None:
+        self._capture, self._roi, self._mask_hud, self._min_flow_px = capture, roi, mask_hud, min_flow_px
+        self.previous, self._seq, _ = _grab_flow_gray(capture, roi)
+        self.is_stopped = False
+
+    def wait_for_motion(self, deadline: float, stop: Callable[[], bool]) -> _Flow | None:
+        """Look at new pictures until one has moved far enough or the time is over. None without a new picture, or when stopped."""
+        assert self.previous is not None
+        best, best_view, seq = None, (self.previous, self._seq), self._seq
+        while time.monotonic() < deadline:
+            if stop():
+                self.is_stopped = True
+                return None
+            now, now_seq, scale = _grab_flow_gray(self._capture, self._roi)
+            if now is not None and now_seq != seq:
+                seen_at, seq = time.monotonic(), now_seq
+                x, y, size = estimate_flow_gray(self.previous, now, scale=scale, mask_hud=self._mask_hud)
+                is_enough = size >= self._min_flow_px
+                if best is None or size >= best.size:
+                    best, best_view = _Flow(x, y, size, seen_at if is_enough else 0.0), (now, now_seq)
+                if is_enough:
+                    break
+            time.sleep(0.004)
+        self.previous, self._seq = best_view
+        return best
+
+
+def _scaled_step(total: int, steps: int, gain: float) -> int:
+    """One of `steps` parts of a movement, at least one pixel."""
+    return int(round(total / steps * gain)) or (total > 0) - (total < 0)
+
+
+def _next_gain(gain: float, moved: float, has_moved: bool) -> float:
+    if not has_moved:
+        return min(2.5, gain * 1.15)  # conservative clamp (+15% max) to avoid overshoot on dead-time systems
+    if moved < 3.0:
+        return min(2.5, gain * 1.12)
+    return max(0.35, gain * 0.85) if moved > 40.0 else gain
+
+
+def _has_reached(flow: float, target: float | None) -> bool:
+    return target is not None and (flow >= target if target >= 0 else flow <= target)
+
+
+def _wait_still(
+    capture: Any, roi: list[int] | None, img: np.ndarray, cancelled: Callable[[], bool], still_s: float = 0.08, max_s: float = 0.8
+) -> np.ndarray:
     """The picture once smooth scrolling has stopped (or after max_s); `img` itself if nothing moved."""
     last, seq = img, -1
     since = t0 = time.monotonic()
@@ -338,13 +338,13 @@ def servo_scroll_to(
     direction: str = "down",
     step_notches: int = 3,
     max_scrolls: int = 12,
-    roi: Optional[list[int]] = None,
+    roi: list[int] | None = None,
     lang: str = "auto",
     min_score: float = 0.65,
     settle_ms: float = 250.0,  # only spent in full at the end of the page
     min_diff_ratio: float = 0.001,
-    cancel_check: Optional[Callable[[], bool]] = None,
-    correlator: Optional[CausalCorrelator] = None,
+    cancel_check: Callable[[], bool] | None = None,
+    correlator: CausalCorrelator | None = None,
     app_id: str = "",
 ) -> dict[str, Any]:
     """Scroll until `text` appears in ROI (via fast local OCR) or the viewport stops changing."""
@@ -432,10 +432,10 @@ def servo_hold_until(
     mode: str = "diff",
     min_flow_px: float = 2.0,
     mask_hud: bool = True,
-    roi: Optional[list[int]] = None,
+    roi: list[int] | None = None,
     poll_ms: float = 8.0,
-    cancel_check: Optional[Callable[[], bool]] = None,
-    correlator: Optional[CausalCorrelator] = None,
+    cancel_check: Callable[[], bool] | None = None,
+    correlator: CausalCorrelator | None = None,
     app_id: str = "",
 ) -> dict[str, Any]:
     """Hold a key chord and release immediately on ROI diff or median optical-flow threshold.

@@ -42,12 +42,13 @@ def main() -> None:
     ap.add_argument("--out")
     args = ap.parse_args()
     from goal_bench import Screen
-    from goal_tasks import TASKS, page as build
+    from goal_tasks import TASKS
+    from goal_tasks import page as build
     from playwright.sync_api import sync_playwright
 
-    from fast_cu import agent_loop as al, local_vlm
+    from fast_cu import goal_commands, goal_model, goal_screen, local_vlm
 
-    QUESTIONS["now"] = al._DONE_QUESTION
+    QUESTIONS["now"] = goal_model._DONE_QUESTION
     rows = []
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=args.browser)
@@ -81,14 +82,14 @@ def main() -> None:
                         spot = page.get_by_text(step.lstrip("="), exact=step.startswith("=")).locator("visible=true").last
                     box = spot.bounding_box()
                     x, y = int(box["x"] + min(box["width"], 120) / 2), int(box["y"] + box["height"] / 2)
-                    label, beside = al._label_at(before, x, y)
+                    label, beside = goal_screen.label_at(before, x, y)
                     page.mouse.click(x, y)
                     where = f'"{label}"' + (f' beside "{beside}"' if beside else "") if label else "a spot without text"
                     history.append(f"click on {where} changed the screen")
                 page.wait_for_timeout(200)
                 now = screen.get_latest().image
-                if al._differs(before, now):
-                    history += al._text_change(before, now)
+                if goal_screen.differs(before, now):
+                    history += goal_screen.text_change(before, now)
                 before = now
                 reached = bool(page.evaluate(f"!!({check})"))
                 enc = local_vlm._encode_aligned_cached(now, None, max_side=args.max_side, align=28, quality=75, use_cache=False)
@@ -97,8 +98,18 @@ def main() -> None:
                 for key, question in QUESTIONS.items():
                     text = question.format(goal=goal, done=done)
                     image = {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{enc['data_base64']}"}}
-                    messages = [{"role": "system", "content": al._SYSTEM_PROMPT}, {"role": "user", "content": [image, {"type": "text", "text": text}]}]
-                    payload = {"messages": messages, "temperature": 0, "max_tokens": 2, "logprobs": True, "top_logprobs": 20, "cache_prompt": True}
+                    messages = [
+                        {"role": "system", "content": goal_commands.SYSTEM_PROMPT},
+                        {"role": "user", "content": [image, {"type": "text", "text": text}]},
+                    ]
+                    payload = {
+                        "messages": messages,
+                        "temperature": 0,
+                        "max_tokens": 2,
+                        "logprobs": True,
+                        "top_logprobs": 20,
+                        "cache_prompt": True,
+                    }
                     data, _ms = local_vlm._post_chat(args.url, payload, timeout_s=200)
                     top = data["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
                     p = {w: sum(math.exp(t["logprob"]) for t in top if t["token"].strip().lower() == w) for w in ("yes", "no")}
@@ -112,7 +123,9 @@ def main() -> None:
     for key in QUESTIONS:
         score = {done: sorted((r[key] for r in rows if r["reached"] is done), reverse=True) for done in (True, False)}
         cut = max(score.get(False) or [0])
-        print(f"{key}: finished {score.get(True)}\n   not finished, highest: {score.get(False, [])[:12]}\n   finished states above every unfinished one: {sum(v > cut for v in score.get(True, []))} of {len(score.get(True, []))}")
+        print(
+            f"{key}: finished {score.get(True)}\n   not finished, highest: {score.get(False, [])[:12]}\n   finished states above every unfinished one: {sum(v > cut for v in score.get(True, []))} of {len(score.get(True, []))}"
+        )
 
 
 if __name__ == "__main__":

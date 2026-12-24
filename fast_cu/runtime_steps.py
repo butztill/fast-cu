@@ -2,21 +2,50 @@
 
 from __future__ import annotations
 
+import re
 import time
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
 from . import deps
-from .batch_helpers import window_hit
+from .batch_helpers import window_hit, wrong_window
+from .quiet import ignored
+from .runtime_base import RuntimeBase
 from .schema import _READ_ONLY_OPS
 from .steps import dispatch_step
 
+if TYPE_CHECKING:
+    from .runtime import FastCuRuntime
 
-class StepMixin:
-    """Part of FastCuRuntime; relies on the state set up in runtime.py."""
 
-    def _resolve_vlm_roi(self, step: dict, img: np.ndarray) -> Optional[list[int]]:
+def _slices(img: np.ndarray, roi: list[int] | None) -> tuple[slice, slice] | None:
+    """The part of a picture that `roi` names, None if it lies outside."""
+    if roi is None:
+        return slice(None), slice(None)
+    rect = deps.clamp_roi(img.shape, roi)
+    return None if rect is None else (slice(rect.y, rect.y + rect.h), slice(rect.x, rect.x + rect.w))
+
+
+def _looks_the_same(before: np.ndarray, now: np.ndarray, roi: list[int] | None) -> bool:
+    part = _slices(now, roi)
+    return part is not None and before.shape == now.shape and deps.same_pixels(before[part], now[part])
+
+
+def _rgb_of(hex_color: str) -> tuple[int, int, int] | None:
+    digits = hex_color.strip().lstrip("#")
+    if len(digits) == 3:
+        digits = "".join(c * 2 for c in digits)
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", digits):
+        return None
+    r, g, b = bytes.fromhex(digits)
+    return r, g, b
+
+
+class StepMixin(RuntimeBase):
+    """Part of FastCuRuntime."""
+
+    def _resolve_vlm_roi(self, step: dict, img: np.ndarray) -> list[int] | None:
         """Use explicit roi, else auto-crop active window (keeps dual-monitor frames sharp for 3B VLM)."""
         roi = step.get("roi")
         if roi and len(roi) == 4:
@@ -37,10 +66,10 @@ class StepMixin:
                 if wrect and len(wrect) == 4:
                     return list(wrect)
         except Exception:
-            pass
+            ignored("find the active window")
         return None
 
-    def _eval_predicate(self, pred: dict, prev_img: Optional[np.ndarray] = None) -> dict:
+    def _eval_predicate(self, pred: dict, prev_img: np.ndarray | None = None) -> dict:
         """Evaluate a fast local predicate for repeat_until (text, color, dirty, vlm)."""
         ptype = str(pred.get("type", "text")).strip().lower()
         cached = self.capture.get_latest()
@@ -86,23 +115,28 @@ class StepMixin:
             }
         return {"ok": False, "matched": False, "error": f"unknown predicate type '{ptype}'"}
 
-    def _apply_window_relative(self, step: dict) -> tuple[dict, Optional[dict]]:
+    def _apply_window_relative(self, step: dict) -> tuple[dict, dict | None]:
         """Turn wx/wy/wroi (pixels from the active window's top-left; negative = from the right/bottom edge)
         into absolute x/y/roi, so saved skills keep working when the window moves."""
         if not any(k in step for k in ("wx", "wy", "wroi")):
             return step, None
         _app, rect = self._active_app_and_rect(step)
         raw = deps.active_window_kwin() or {}
-        raw = raw.get("window") if isinstance(raw.get("window"), dict) else raw
+        raw = raw["window"] if isinstance(raw.get("window"), dict) else raw
         cap = self.capture.get_latest()
         ui = self.uinput
         left, top = int(raw.get("x", 0)) - ui._offset_x, int(raw.get("y", 0)) - ui._offset_y
         # judge the raw geometry: rect is already clamped to the capture
-        if rect and cap is not None and (
-            left < -8 or top < -8 or left + int(raw.get("w", 0)) > ui._logical_w + 8 or top + int(raw.get("h", 0)) > ui._logical_h + 8
+        if (
+            rect
+            and cap is not None
+            and (left < -8 or top < -8 or left + int(raw.get("w", 0)) > ui._logical_w + 8 or top + int(raw.get("h", 0)) > ui._logical_h + 8)
         ):
             # KWin reports stale geometry for freshly started windows; clicking relative to it would miss.
-            return step, {"ok": False, "error": f"active window geometry {raw.get('x')},{raw.get('y')} {raw.get('w')}x{raw.get('h')} lies outside the capture; use absolute x/y or wait until the window settles"}
+            return step, {
+                "ok": False,
+                "error": f"active window geometry {raw.get('x')},{raw.get('y')} {raw.get('w')}x{raw.get('h')} lies outside the capture; use absolute x/y or wait until the window settles",
+            }
         if not rect:
             return step, {"ok": False, "error": "window-relative coordinates (wx/wy/wroi) need an active window"}
 
@@ -124,70 +158,71 @@ class StepMixin:
             out["roi"] = [_ax(rx), _ay(ry), int(rw), int(rh)]
         return out, None
 
-    def _expect_met(self, exp: dict, before: Optional[Any], frame: Any) -> tuple[bool, str]:
+    def _expect_met(self, exp: dict, before: Any | None, frame: Any) -> tuple[bool, str]:
         """One check of an `expect` block against `frame` (all given conditions must hold)."""
-        img = frame.image
         roi = exp.get("roi")
         if exp.get("wroi") is not None:
-            moved, werr = self._apply_window_relative({"wroi": exp["wroi"]})
-            if werr is not None or "roi" not in moved:
-                return False, (werr or {}).get("error", "wroi needs an active window")
+            moved, error = self._apply_window_relative({"wroi": exp["wroi"]})
+            if error is not None or "roi" not in moved:
+                return False, (error or {}).get("error", "wroi needs an active window")
             roi = moved["roi"]
         if exp.get("window") is not None and not window_hit(str(exp["window"]), deps.active_window_kwin()):
             return False, f"window != {exp['window']}"
-        for key, want_present in (("text", True), ("gone", False)):
-            q = str(exp.get(key) or "").strip()
-            if q:
-                hits = deps.find_text_in_image(img, q, lang=str(exp.get("lang", "auto")), min_score=float(exp.get("min_score", 0.65)), roi=roi)
-                if bool(hits) != want_present:
-                    return False, f"text '{q}' {'missing' if want_present else 'still present'}"
-        vq = str(exp.get("vlm") or "").strip()
-        if vq:
-            vlm_roi = self._resolve_vlm_roi({**exp, "roi": roi}, img)
-            vr = deps.check_with_local_vlm(img, vq, roi=vlm_roi, timeout_s=float(exp.get("vlm_timeout_s", 4.0)))
-            if not (vr.get("ok") and vr.get("passed")):
-                return False, f"vlm '{vq}' -> {vr.get('raw') or vr.get('error') or 'no'}"
-        if exp.get("changed"):
-            if before is None or before.image.shape != img.shape:
-                return False, "no comparable frame"
-            crect = deps.clamp_roi(img.shape, roi) if roi is not None else deps.Rect(0, 0, img.shape[1], img.shape[0])
-            if crect is None:
-                return False, "expect roi outside frame"
-            ratio = deps.compute_frame_diff_ratio(
-                before.image[crect.y : crect.y + crect.h, crect.x : crect.x + crect.w],
-                img[crect.y : crect.y + crect.h, crect.x : crect.x + crect.w],
-            )
-            if ratio < float(exp.get("threshold", 0.0005)):
-                return False, "no visible change"
-        col = exp.get("color")
-        if isinstance(col, dict):
-            cx, cy = (col.get("x"), col.get("y"))
-            if col.get("wx") is not None or col.get("wy") is not None:
-                if col.get("wx") is None or col.get("wy") is None:
-                    return False, "color wx and wy must be given together"
-                moved, werr = self._apply_window_relative({"wx": col["wx"], "wy": col["wy"]})
-                if werr is not None or "x" not in moved or "y" not in moved:
-                    return False, (werr or {}).get("error", "color window-relative coordinates need an active window")
-                cx, cy = moved["x"], moved["y"]
-            if cx is None or cy is None:
-                return False, "color check needs x,y (or wx,wy)"
-            ih, iw = img.shape[:2]
-            ix, iy = int(cx), int(cy)
-            if not (0 <= ix < iw and 0 <= iy < ih):
-                return False, f"color point ({ix},{iy}) outside frame {iw}x{ih}"
-            px = np.array(frame.pixel_rgb(ix, iy), dtype=int) if hasattr(frame, "pixel_rgb") else img[iy, ix][:3].astype(int)
-            hexv = str(col.get("hex", "#000000")).strip().lstrip("#")
-            if len(hexv) == 3:
-                hexv = "".join(c * 2 for c in hexv)
-            if len(hexv) != 6:
-                return False, f"invalid hex color '{col.get('hex')}'"
-            try:
-                want = np.array([int(hexv[i:i + 2], 16) for i in (0, 2, 4)])
-            except ValueError:
-                return False, f"invalid hex color '{col.get('hex')}'"
-            if int(np.abs(px - want).max()) > int(col.get("tol", 40)):
-                return False, f"color at {ix},{iy} is #{''.join(f'{int(v):02x}' for v in px)}, wanted #{hexv}"
-        return True, ""
+        why = (
+            self._text_unexpected(exp, roi, frame.image)
+            or self._model_disagrees(exp, roi, frame.image)
+            or (exp.get("changed") and self._nothing_changed(exp, roi, before, frame.image))
+            or (isinstance(exp.get("color"), dict) and self._color_unexpected(exp["color"], frame))
+        )
+        return not why, why or ""
+
+    @staticmethod
+    def _text_unexpected(exp: dict, roi: list[int] | None, img: np.ndarray) -> str:
+        for key, wanted in (("text", True), ("gone", False)):
+            if query := str(exp.get(key) or "").strip():
+                lang, min_score = str(exp.get("lang", "auto")), float(exp.get("min_score", 0.65))
+                if bool(deps.find_text_in_image(img, query, lang=lang, min_score=min_score, roi=roi)) != wanted:
+                    return f"text '{query}' {'missing' if wanted else 'still present'}"
+        return ""
+
+    def _model_disagrees(self, exp: dict, roi: list[int] | None, img: np.ndarray) -> str:
+        question = str(exp.get("vlm") or "").strip()
+        if not question:
+            return ""
+        vlm_roi = self._resolve_vlm_roi({**exp, "roi": roi}, img)
+        res = deps.check_with_local_vlm(img, question, roi=vlm_roi, timeout_s=float(exp.get("vlm_timeout_s", 4.0)))
+        return "" if res.get("ok") and res.get("passed") else f"vlm '{question}' -> {res.get('raw') or res.get('error') or 'no'}"
+
+    @staticmethod
+    def _nothing_changed(exp: dict, roi: list[int] | None, before: Any | None, img: np.ndarray) -> str:
+        if before is None or before.image.shape != img.shape:
+            return "no comparable frame"
+        if (part := _slices(img, roi)) is None:
+            return "expect roi outside frame"
+        ratio = deps.compute_frame_diff_ratio(before.image[part], img[part])
+        return "no visible change" if ratio < float(exp.get("threshold", 0.0005)) else ""
+
+    def _color_unexpected(self, col: dict, frame: Any) -> str:
+        x, y = col.get("x"), col.get("y")
+        if col.get("wx") is not None or col.get("wy") is not None:
+            if col.get("wx") is None or col.get("wy") is None:
+                return "color wx and wy must be given together"
+            moved, error = self._apply_window_relative({"wx": col["wx"], "wy": col["wy"]})
+            if error is not None or "x" not in moved or "y" not in moved:
+                return (error or {}).get("error", "color window-relative coordinates need an active window")
+            x, y = moved["x"], moved["y"]
+        if x is None or y is None:
+            return "color check needs x,y (or wx,wy)"
+        x, y = int(x), int(y)
+        height, width = frame.image.shape[:2]
+        if not (0 <= x < width and 0 <= y < height):
+            return f"color point ({x},{y}) outside frame {width}x{height}"
+        if (wanted := _rgb_of(str(col.get("hex", "#000000")))) is None:
+            return f"invalid hex color '{col.get('hex')}'"
+        shown = [int(c) for c in frame.image[y, x, :3]]
+        if max(abs(a - b) for a, b in zip(shown, wanted, strict=True)) <= int(col.get("tol", 40)):
+            return ""
+        return f"color at {x},{y} is #{bytes(shown).hex()}, wanted #{bytes(wanted).hex()}"
 
     def _in_window(self, cond: dict) -> dict:
         """A condition without its own roi looks at the active window only: full-screen OCR takes seconds, this milliseconds."""
@@ -204,7 +239,7 @@ class StepMixin:
     def _execute_step(self, step: dict) -> dict:
         """Optional `expect` waits for the resulting state, `effect` reports what changed on screen."""
         exp = step.get("expect") if isinstance(step.get("expect"), dict) else None
-        want_effect = bool(step.get("effect", False) or getattr(self, "_batch_effects", False))
+        want_effect = bool(step.get("effect", False) or self._batch_effects)
         if not exp and not want_effect:
             return self._execute_step_core(step)
         before = self.capture.get_latest()
@@ -213,40 +248,9 @@ class StepMixin:
         if not res.get("ok", False):
             return res
         if exp:
-            deadline = t0 + max(0.05, float(exp.get("within_ms", 1500)) / 1000.0)
-            seq = before.seq - 1 if before is not None else -1
-            why = "no frame"
-            ocr_wait = bool(exp.get("text") or exp.get("gone") or exp.get("vlm")) and exp.get("window") is None  # slow checks: only re-run when the region changed
-            g_roi = exp.get("roi")
-            if exp.get("wroi") is not None:
-                moved_g, werr_g = self._apply_window_relative({"wroi": exp["wroi"]})
-                g_roi = None if werr_g is not None else moved_g.get("roi")
-            last_img = None
-            cancelled = self._cancel_check(self.epoch.current_epoch if self._active_epoch is None else None)
-            while True:
-                if cancelled():
-                    return {**res, "ok": False, "cancelled": True, "aborted": True, "error": "stopped while waiting for expect"}
-                frame = self.capture.wait_for_next(seq, timeout_s=0.05) if seq >= 0 else self.capture.get_latest()
-                if frame is not None:
-                    seq = frame.seq
-                    if ocr_wait and last_img is not None and last_img.shape == frame.image.shape:
-                        grect = deps.clamp_roi(frame.image.shape, g_roi) if g_roi is not None else deps.Rect(0, 0, frame.image.shape[1], frame.image.shape[0])
-                        if grect is not None and deps.same_pixels(
-                            last_img[grect.y : grect.y + grect.h, grect.x : grect.x + grect.w],
-                            frame.image[grect.y : grect.y + grect.h, grect.x : grect.x + grect.w],
-                        ):
-                            if time.monotonic() >= deadline:
-                                return {**res, "ok": False, "expect_failed": why, "error": f"expect failed after {exp.get('within_ms', 1500)} ms: {why}"}
-                            continue  # same pixels as the last OCR run: nothing new to read
-                    last_img = frame.image
-                    met, why = self._expect_met(exp, before, frame)
-                    if met:
-                        res["expect"] = {"ok": True, "ms": round((time.monotonic() - t0) * 1000.0, 1)}
-                        break
-                if frame is None:
-                    time.sleep(0.02)
-                if time.monotonic() >= deadline:
-                    return {**res, "ok": False, "expect_failed": why, "error": f"expect failed after {exp.get('within_ms', 1500)} ms: {why}"}
+            res = {**res, **self._wait_for_expected(exp, before, t0)}
+            if not res["ok"]:
+                return res
         if want_effect and before is not None:
             after = self.capture.wait_for_next(before.seq, timeout_s=0.06) or self.capture.get_latest()
             if after is not None and after.image.shape == before.image.shape:
@@ -254,6 +258,35 @@ class StepMixin:
                 dr = deps.compute_dirty_rect(before.image, after.image) if ratio > 0 else None
                 res["effect"] = {"changed": ratio > 0, "ratio": round(float(ratio), 5), "bbox": [dr.x, dr.y, dr.w, dr.h] if dr else None}
         return res
+
+    def _wait_for_expected(self, exp: dict, before: Any | None, started: float) -> dict[str, Any]:
+        """Wait until the screen shows what the step should lead to. Returns "ok" and what to report."""
+        within_ms = exp.get("within_ms", 1500)
+        deadline = started + max(0.05, float(within_ms) / 1000.0)
+        seq = before.seq - 1 if before is not None else -1
+        why = "no frame"
+        # slow checks: only re-run when the region changed
+        is_slow = bool(exp.get("text") or exp.get("gone") or exp.get("vlm")) and exp.get("window") is None
+        roi = exp.get("roi")
+        if exp.get("wroi") is not None:
+            moved, error = self._apply_window_relative({"wroi": exp["wroi"]})
+            roi = None if error is not None else moved.get("roi")
+        checked: np.ndarray | None = None
+        cancelled = self._cancel_check(self.epoch.current_epoch if self._active_epoch is None else None)
+        while not cancelled():
+            frame = self.capture.wait_for_next(seq, timeout_s=0.05) if seq >= 0 else self.capture.get_latest()
+            if frame is None:
+                time.sleep(0.02)
+            else:
+                seq = frame.seq
+                if not (is_slow and checked is not None and _looks_the_same(checked, frame.image, roi)):
+                    checked = frame.image
+                    met, why = self._expect_met(exp, before, frame)
+                    if met:
+                        return {"ok": True, "expect": {"ok": True, "ms": round((time.monotonic() - started) * 1000.0, 1)}}
+            if time.monotonic() >= deadline:
+                return {"ok": False, "expect_failed": why, "error": f"expect failed after {within_ms} ms: {why}"}
+        return {"ok": False, "cancelled": True, "aborted": True, "error": "stopped while waiting for expect"}
 
     def _execute_step_core(self, step: dict) -> dict:
         step, wrel_err = self._apply_window_relative(step)
@@ -269,16 +302,11 @@ class StepMixin:
             epoch_err = self._check_active_epoch(kind="step", detail=op)
             if epoch_err is not None:
                 return epoch_err
-            req_win = str(getattr(self, "_batch_require_window", "") or "").strip()
-            if req_win and op != "focus_window" and not bool(getattr(self, "_batch_guard_checked", False)):
+            req_win = self._batch_require_window
+            if req_win and op != "focus_window" and not self._batch_guard_checked:
                 ok_w, aw = self._active_matches(req_win)
                 if not ok_w:
-                    return {
-                        "ok": False,
-                        "window_mismatch": True,
-                        "active": aw,
-                        "error": f"window guard aborted: expected '{req_win}', active is '{(aw or {}).get('app_id')}' ({(aw or {}).get('caption')})",
-                    }
+                    return wrong_window(req_win, aw)
             # one check covers one input step: nested branch/loop steps re-check, the previous one may have moved focus
             self._batch_guard_checked = False
             _pre = self.capture.get_latest()
@@ -287,4 +315,4 @@ class StepMixin:
             self._vlm_batch_frame = None
         elif op in {"sleep_ms", "wait_settled", "wait_for_dirty", "wait_for_text"}:
             self._vlm_batch_frame = None
-        return dispatch_step(self, op, step, deps)
+        return dispatch_step(cast("FastCuRuntime", self), op, step)

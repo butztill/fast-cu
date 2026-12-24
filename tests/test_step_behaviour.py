@@ -21,7 +21,6 @@ from fast_cu.runtime import FastCuRuntime
 from fast_cu.servo import servo_scroll_to
 from fast_cu.skills import SkillStore
 from fast_cu.ui_map import UiMapStore
-from test_core import setUpModule, tearDownModule  # noqa: F401  (keeps the tests away from the real desktop)
 
 _FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 _RIGHT_HALF = {"app_id": "kate", "caption": "doc", "x": 800, "y": 0, "w": 800, "h": 900, "active": True}
@@ -66,8 +65,10 @@ class _StepTest(unittest.TestCase):
 class TestFindingText(_StepTest):
     def test_active_window_wins_over_the_same_word_elsewhere(self):
         self.show(("Save", 100, 100), ("Save", 1000, 500), ("Menu", 100, 700))
-        with patch("fast_cu.deps.active_window_kwin", return_value=_RIGHT_HALF), \
-             patch("fast_cu.deps.list_windows_kwin", return_value=[_RIGHT_HALF]):
+        with (
+            patch("fast_cu.deps.active_window_kwin", return_value=_RIGHT_HALF),
+            patch("fast_cu.deps.list_windows_kwin", return_value=[_RIGHT_HALF]),
+        ):
             for op in ("click_text", "smart_click"):
                 res, _ = self.rt.handle_tool("cu_batch", {"steps": [{"op": op, "text": "Save", "learn": False}], "require_window": "kate"})
                 self.assertTrue(res["ok"], res)
@@ -123,7 +124,13 @@ class TestFindingText(_StepTest):
             draw = ImageDraw.Draw(picture)
             draw.rectangle((left, 300, left + 190, 395), fill=(239, 239, 239))
             draw.rectangle((900, 600, 1300, 800), fill=(239, 239, 239))
-            for text, x, y in (("Open file", left + 28, 306), ("Zebra tools", left + 28, 335), ("Rename all", left + 28, 364), ("Zebra", 930, 620), ("Hold", 1100, 620)):
+            for text, x, y in (
+                ("Open file", left + 28, 306),
+                ("Zebra tools", left + 28, 335),
+                ("Rename all", left + 28, 364),
+                ("Zebra", 930, 620),
+                ("Hold", 1100, 620),
+            ):
                 draw.text((x, y), text, fill=(35, 38, 41), font=font)
             hits = grounding.find_text_in_image(np.asarray(picture).copy(), "Rename all")
         self.assertEqual(hits[0].text, "Rename all")
@@ -165,8 +172,10 @@ class TestFindingText(_StepTest):
     def test_one_picture_is_read_once_whatever_the_confidence_limit(self):
         img = _screen(("Save", 1000, 100))
         self.rt.capture.inject_frame(img)
-        with patch.object(grounding, "preprocess_for_ocr", wraps=grounding.preprocess_for_ocr) as runs, \
-             patch("fast_cu.deps.active_window_kwin", return_value=_RIGHT_HALF):
+        with (
+            patch.object(grounding, "preprocess_for_ocr", wraps=grounding.preprocess_for_ocr) as runs,
+            patch("fast_cu.deps.active_window_kwin", return_value=_RIGHT_HALF),
+        ):
             self.rt.prefetch.start(self.rt, sync=True)
             self.assertTrue(grounding.find_text_in_image(img, "Save", roi=[800, 0, 800, 900]))
             self.assertEqual(runs.call_count, 1)
@@ -314,9 +323,13 @@ class TestWaitingAndRetries(unittest.TestCase):
 
     def test_unmatched_layout_is_not_asked_for_every_time(self):
         ui = FastCuRuntime().uinput
-        answer = types.SimpleNamespace(returncode=0, stdout='{"outputs": [{"connected": true, "enabled": true, "size": {"width": 1920, "height": 1080}}]}')
-        with patch("fast_cu.input_ctrl.shutil.which", return_value="/usr/bin/kscreen-doctor"), \
-             patch("fast_cu.input_ctrl.subprocess.run", return_value=answer) as run:
+        answer = types.SimpleNamespace(
+            returncode=0, stdout='{"outputs": [{"connected": true, "enabled": true, "size": {"width": 1920, "height": 1080}}]}'
+        )
+        with (
+            patch("fast_cu.input_ctrl.shutil.which", return_value="/usr/bin/kscreen-doctor"),
+            patch("fast_cu.input_ctrl.subprocess.run", return_value=answer) as run,
+        ):
             for _ in range(3):
                 self.assertFalse(ui.detect_kde_layout(700, 500))
             self.assertEqual(run.call_count, 1)
@@ -337,7 +350,7 @@ class TestFasterVersionsAgree(unittest.TestCase):
         rt.capture.inject_frame(img)
         for color, tol in (((250, 5, 128), 30), ((0, 0, 0), 60)):
             want = np.count_nonzero(np.all(np.abs(img[20:170, 10:210].astype(int) - color) <= tol, axis=2))
-            res = rt.execute_step({"op": "find_color", "hex": "%02x%02x%02x" % color, "tol": tol, "roi": [10, 20, 200, 150]})
+            res = rt.execute_step({"op": "find_color", "hex": bytes(color).hex(), "tol": tol, "roi": [10, 20, 200, 150]})
             self.assertEqual(res["total_count"], want)
 
 

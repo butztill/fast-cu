@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Answers at once when screen sharing is refused**: if the desktop refused the first question, `cu_start_stream` waited out the full 20 seconds and then spoke of a timeout. It now names the reason right away. The same goes for the input permission with `FAST_CU_INPUT=eis`, and a question that nobody answers is taken back instead of staying on the screen.
+- **Buttons of a dialog are found behind a big window**: with accessibility on, a program with more than 400 elements could use up the limit before its dialog was read. The active window and its dialogs now come first.
+- **Crashes fixed**: `cu_goal` when the screen stream ended while it opened a file, a background rule when KWin stopped answering, an action at a place outside the screen, a damaged picture in a saved task (now reported as such), and a request with an `id` or tool name of the wrong type, which ended the server's reader.
+- **`FAST_CU_DEBUG=1`** writes the errors that fast-cu works around to stderr, where MCP clients keep the log. Before, about 130 places dropped them without a trace.
+- **Inside**: the longest function had 826 lines and is now a class in four modules; no function has more than 15 branches. All code has one format and checked types. GitHub checks format, linter, types and tests for every change. The tests are sorted by topic, and the real screen capture is tested against a stand-in for the desktop portal.
+
 ## 1.10.2 — Shortcuts press the right key on every keyboard layout, and small numbers are read
 
 - **Shortcuts follow your keyboard layout**: fast-cu pressed the keys where a US keyboard has them. On a German layout `ctrl+plus` and `ctrl+minus` therefore did not zoom, and `ctrl+z` and `ctrl+y` were swapped, so undo became redo. It now asks the desktop which key carries the character, also after you switch layouts. If the layout cannot be read, plus and minus use the number pad, which is the same everywhere.

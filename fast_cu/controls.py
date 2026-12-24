@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Iterable, Optional
 
 _SWITCHES = {"check box", "toggle button", "switch", "check menu item", "radio button", "radio menu item"}
 _FIELDS = {"entry", "text", "password text", "spin button", "combo box"}
-_CLICKABLE = _SWITCHES | _FIELDS | {"push button", "button", "push button menu", "menu item", "menu", "link", "page tab", "list item", "tree item", "slider"}
+_CLICKABLE = (
+    _SWITCHES
+    | _FIELDS
+    | {"push button", "button", "push button menu", "menu item", "menu", "link", "page tab", "list item", "tree item", "slider"}
+)
 _NEAR = 16  # small models miss by about this many pixels
 _CLEARER = 8  # the next control must be this much farther away
 _NEXT_ROW = 60
@@ -19,10 +23,21 @@ _BESIDE_KEY = 130  # from the middle of one calculator key to the next
 _OPERATORS = "+-×÷"
 # Calculators show a sign on the key but call it by a word, in the language of the desktop.
 _SPOKEN = {
-    "0": "null zero", "1": "eins one", "2": "zwei two", "3": "drei three", "4": "vier four", "5": "fünf five", "6": "sechs six",
-    "7": "sieben seven", "8": "acht eight", "9": "neun nine",
-    "+": "addieren add plus addition", "-": "subtrahieren subtract minus subtraktion subtraction",
-    "×": "multiplizieren multiply mal times multiplikation multiplication", "÷": "dividieren divide geteilt division", "=": "ist gleich|equals|equal|gleich",
+    "0": "null zero",
+    "1": "eins one",
+    "2": "zwei two",
+    "3": "drei three",
+    "4": "vier four",
+    "5": "fünf five",
+    "6": "sechs six",
+    "7": "sieben seven",
+    "8": "acht eight",
+    "9": "neun nine",
+    "+": "addieren add plus addition",
+    "-": "subtrahieren subtract minus subtraktion subtraction",
+    "×": "multiplizieren multiply mal times multiplikation multiplication",
+    "÷": "dividieren divide geteilt division",
+    "=": "ist gleich|equals|equal|gleich",
 }
 _SIGN_OF = {word: sign for sign, words in _SPOKEN.items() for word in (words.split("|") if "|" in words else words.split())}
 _SAME_SIGN = {"−": "-", "–": "-", "*": "×", "x": "×", "·": "×", "⋅": "×", "/": "÷", ":": "÷"}
@@ -35,7 +50,7 @@ class Control:
     role: str
     name: str
     box: tuple[int, int, int, int]  # x, y, w, h in the captured picture
-    on: Optional[bool] = None  # None if it has no on/off state
+    on: bool | None = None  # None if it has no on/off state
     selected: bool = False
 
     @property
@@ -80,7 +95,7 @@ def _distance(c: Control, x: int, y: int) -> float:
     return (dx * dx + dy * dy) ** 0.5
 
 
-def at(controls: list[Control], x: int, y: int) -> Optional[Control]:
+def at(controls: list[Control], x: int, y: int) -> Control | None:
     """The control at a point, or the only one close to it. The smallest one wins, because a list entry can hold a button."""
     if inside := [c for c in controls if _distance(c, x, y) == 0]:
         return min(inside, key=lambda c: c.box[2] * c.box[3])
@@ -90,7 +105,7 @@ def at(controls: list[Control], x: int, y: int) -> Optional[Control]:
     return controls[near[0][1]]
 
 
-def named(controls: list[Control], name: str) -> Optional[Control]:
+def named(controls: list[Control], name: str) -> Control | None:
     """The control with this name, None if there is none or more than one."""
     wanted = " ".join(name.split()).casefold()
     found = [c for c in controls if wanted and c.name.casefold() == wanted]
@@ -119,7 +134,7 @@ def asks_to_open(goal: str, name: str) -> bool:
     return found is not None and not any(re.search(rf"\b{_NOT_JUST_OPEN}\b", part or "", re.IGNORECASE) for part in found.groups())
 
 
-def field_beside(controls: list[Control], x: int, y: int) -> Optional[Control]:
+def field_beside(controls: list[Control], x: int, y: int) -> Control | None:
     """The input field right of a point in the same line: what a click on its label "City" is meant for."""
     line = [c for c in controls if c.box[1] <= y <= c.box[1] + c.box[3] and c.box[0] + c.box[2] > x]
     first = min(line, key=lambda c: c.box[0], default=None)
@@ -140,7 +155,11 @@ def new_name(goal: str, name: str) -> str:
     """The name that the goal wants this file to get, "" if it is not about renaming it."""
     if len(name) < 2:
         return ""
-    found = re.search(rf"\b(?:rename|benenne?|umbenennen)\b[^.,;:]*?(?<!\w){re.escape(name)}(?!\w)[\"'”“»«]*\s+(?:to|into|as|in|zu|nach)\s+[\"'“”„»«]*([^\s\"'“”»«]+)", goal, re.IGNORECASE)
+    found = re.search(
+        rf"\b(?:rename|benenne?|umbenennen)\b[^.,;:]*?(?<!\w){re.escape(name)}(?!\w)[\"'”“»«]*\s+(?:to|into|as|in|zu|nach)\s+[\"'“”„»«]*([^\s\"'“”»«]+)",
+        goal,
+        re.IGNORECASE,
+    )
     return found.group(1).rstrip(".,;:!") if found else ""
 
 
@@ -151,16 +170,27 @@ def awaited_text(goal: str) -> str:
         return ""
     text = r'(?:"([^"]+)"|(?<![\w.,])(\d+(?:[.,]\d+)*))'
     shown = r"(?:(?:is|are)\s+)?(?:shown|displayed|visible|appears?|shows\s+up|erscheint|angezeigt|steht|zu\s+sehen)"
-    found = re.search(rf"{text}\s+{shown}\b", tail.group(1), re.IGNORECASE) or re.search(rf"\b(?:shows|displays|reads|says|zeigt)\s+{text}\W*$", tail.group(1), re.IGNORECASE)
+    found = re.search(rf"{text}\s+{shown}\b", tail.group(1), re.IGNORECASE) or re.search(
+        rf"\b(?:shows|displays|reads|says|zeigt)\s+{text}\W*$", tail.group(1), re.IGNORECASE
+    )
     return next((g for g in found.groups() if g), "") if found else ""
 
 
 def meant(controls: list[Control], hit: Control, goal: str) -> Control:
     """The switch or sign the goal names, if the click hit the one next to it: small models sometimes aim one row too low."""
     if (key := sign(hit.name)) and key in _OPERATORS and "button" in hit.role:
-        signs = {s for word in re.findall(r"(?<=\d)\s*([^\w\s]|x)\s*(?=\d)|([^\W\d]+)", goal) for w in word if w and (s := sign(w)) and s in _OPERATORS}
+        signs = {
+            s
+            for word in re.findall(r"(?<=\d)\s*([^\w\s]|x)\s*(?=\d)|([^\W\d]+)", goal)
+            for w in word
+            if w and (s := sign(w)) and s in _OPERATORS
+        }
         wanted = [c for c in controls if len(signs) == 1 and is_key(c.role, c.name, *signs)]
-        near = len(wanted) == 1 and key not in signs and max(abs(a - b) for a, b in zip(hit.center, wanted[0].center)) <= _BESIDE_KEY
+        near = (
+            len(wanted) == 1
+            and key not in signs
+            and max(abs(a - b) for a, b in zip(hit.center, wanted[0].center, strict=True)) <= _BESIDE_KEY
+        )
         return wanted[0] if near else hit
     if not hit.flips:
         return hit
@@ -172,7 +202,7 @@ def meant(controls: list[Control], hit: Control, goal: str) -> Control:
     return named_ones[0] if abs(x - gx) + abs(y - gy) <= _NEXT_ROW else hit
 
 
-def same(controls: list[Control], wanted: Control) -> Optional[Control]:
+def same(controls: list[Control], wanted: Control) -> Control | None:
     """The same control in a later reading; it may have moved, but then its name must be unique."""
     alike = [c for c in controls if (c.role, c.name) == (wanted.role, wanted.name)]
     here = [c for c in alike if c.box == wanted.box]

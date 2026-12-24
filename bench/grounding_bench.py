@@ -146,7 +146,13 @@ def bench_grounding_track() -> dict:
             "bg": (32, 34, 38),
             "fg": (232, 234, 238),
             "font_size": 14,
-            "labels": [("Speichern", 40, 40), ("Abbrechen", 180, 40), ("Transform", 40, 120), ("Export", 180, 120), ("Einstellungen", 40, 200)],
+            "labels": [
+                ("Speichern", 40, 40),
+                ("Abbrechen", 180, 40),
+                ("Transform", 40, 120),
+                ("Export", 180, 120),
+                ("Einstellungen", 40, 200),
+            ],
         },
         {
             "name": "light_13px_normal",
@@ -175,9 +181,16 @@ def bench_grounding_track() -> dict:
             "fg": (225, 228, 234),
             "font_size": 12,
             "labels": [
-                ("File", 16, 20), ("Edit", 66, 20), ("View", 116, 20), ("Tools", 172, 20),
-                ("Filter", 234, 20), ("Export", 296, 20), ("Help", 370, 20),
-                ("Apply", 16, 90), ("Reset", 86, 90), ("Löschen", 156, 90),
+                ("File", 16, 20),
+                ("Edit", 66, 20),
+                ("View", 116, 20),
+                ("Tools", 172, 20),
+                ("Filter", 234, 20),
+                ("Export", 296, 20),
+                ("Help", 370, 20),
+                ("Apply", 16, 90),
+                ("Reset", 86, 90),
+                ("Löschen", 156, 90),
             ],
         },
         {
@@ -221,9 +234,7 @@ def bench_grounding_track() -> dict:
         if "hard_mode" in v:
             frame, boxes = _make_hard_scene(v["labels"], mode=v["hard_mode"], font_size=v["font_size"])
         else:
-            frame, boxes = _make_text_scene(
-                v["labels"], bg=v["bg"], fg=v["fg"], font_size=v["font_size"], panel_rects=True
-            )
+            frame, boxes = _make_text_scene(v["labels"], bg=v["bg"], fg=v["fg"], font_size=v["font_size"], panel_rects=True)
         hits = 0
         errs = []
         t0 = time.perf_counter()
@@ -354,7 +365,15 @@ def bench_icon_multiscale_track() -> dict:
                     hits += 1
                 results.append({"case": name, "ok": ok, "score": round(hit["score"], 3), "err_px": round(err, 2), "ms": round(ms, 1)})
             else:
-                results.append({"case": name, "ok": False, "score": round(hit.get("score", 0.0), 3) if "score" in hit else None, "err_px": None, "ms": round(ms, 1)})
+                results.append(
+                    {
+                        "case": name,
+                        "ok": False,
+                        "score": round(hit.get("score", 0.0), 3) if "score" in hit else None,
+                        "err_px": None,
+                        "ms": round(ms, 1),
+                    }
+                )
 
         return {
             "track": "C_icon_multiscale",
@@ -443,6 +462,77 @@ def bench_vlm_track() -> dict:
     }
 
 
+# Each prints one track and returns its weak areas.
+
+
+def print_grounding(t: dict) -> list[str]:
+    weakest = []
+    print(f"[A] Grounding Precision: {t['hits']}/{t['total']} ({t['overall_hit_rate'] * 100:.1f}%) avg {t['avg_ms_per_query']} ms/query")
+    for v in t["variants"]:
+        flag = "OK" if v["hit_rate"] == 1.0 else "WEAK"
+        print(
+            f"    [{flag:4s}] {v['variant']:24s} {v['hits']}/{v['total']}  err={v['avg_err_px']}px  {v['avg_ms']}ms  misses={v['misses']}"
+        )
+        if v["hit_rate"] < 1.0:
+            weakest.append(f"A:{v['variant']} ({v['hits']}/{v['total']}): {v['misses']}")
+    return weakest
+
+
+def print_kv(t: dict) -> list[str]:
+    weakest = []
+    print(
+        f"[B] Universal KV Reading: key_recall={t['key_recall'] * 100:.1f}% exact={t['exact_value_rate'] * 100:.1f}% ({t['elapsed_ms']} ms)"
+    )
+    print(f"    expected: {t['expected']}")
+    print(f"    got:      {t['got']}")
+    if t["exact_value_rate"] < 1.0:
+        weakest.append(f"B:kv_exact ({t['exact_value_rate'] * 100:.1f}%)")
+    return weakest
+
+
+def print_icons(t: dict) -> list[str]:
+    weakest = []
+    print(f"[C] Icon Multi-Scale: {t['hits']}/{t['total']} ({t['hit_rate'] * 100:.1f}%) avg {t['avg_ms']} ms")
+    for c in t["cases"]:
+        flag = "OK" if c["ok"] else "WEAK"
+        print(f"    [{flag:4s}] {c['case']:18s} score={c['score']} err={c['err_px']}px {c['ms']}ms")
+        if not c["ok"]:
+            weakest.append(f"C:{c['case']} (score={c['score']})")
+    return weakest
+
+
+def print_throughput(t: dict) -> list[str]:
+    weakest = []
+    print(
+        f"[D] 2560x1440 Throughput: diff_ratio={t['diff_ratio_ms']}ms  dirty_rect={t['dirty_rect_ms']}ms  jpeg_1280={t['jpeg_1280_ms']}ms ({t['jpeg_1280_bytes']} B)"
+    )
+    if t["jpeg_1280_ms"] > 25.0:
+        weakest.append(f"D:jpeg_1280 ({t['jpeg_1280_ms']}ms)")
+    return weakest
+
+
+def print_vlm(t: dict) -> list[str]:
+    weakest = []
+    if t.get("skipped"):
+        print(f"[E] Local VLM: skipped ({t.get('reason')})")
+    else:
+        print(
+            f"[E] Local VLM: ground_ok={t['ground_ok']} err={t['ground_err_px']}px ({t['ground_ms']}ms)  query_ok={t['query_ok']} ({t['query_ms']}ms) text={t['query_text']!r}"
+        )
+        if not t["ground_ok"]:
+            weakest.append(f"E:local_vlm_ground ({t['ground_raw']})")
+    return weakest
+
+
+PRINTERS = {
+    "A_grounding_precision": print_grounding,
+    "B_universal_kv_reading": print_kv,
+    "C_icon_multiscale": print_icons,
+    "D_2560x1440_throughput": print_throughput,
+    "E_local_vlm": print_vlm,
+}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--with-vlm", action="store_true", help="Also run optional local VLM probe")
@@ -463,41 +553,7 @@ def main() -> int:
     report = {"total_ms": total_ms, "tracks": tracks}
     print(f"fast-cu diagnostic benchmark completed in {total_ms} ms\n")
 
-    weakest: list[str] = []
-    for t in tracks:
-        name = t["track"]
-        if name == "A_grounding_precision":
-            print(f"[A] Grounding Precision: {t['hits']}/{t['total']} ({t['overall_hit_rate']*100:.1f}%) avg {t['avg_ms_per_query']} ms/query")
-            for v in t["variants"]:
-                flag = "OK" if v["hit_rate"] == 1.0 else "WEAK"
-                print(f"    [{flag:4s}] {v['variant']:24s} {v['hits']}/{v['total']}  err={v['avg_err_px']}px  {v['avg_ms']}ms  misses={v['misses']}")
-                if v["hit_rate"] < 1.0:
-                    weakest.append(f"A:{v['variant']} ({v['hits']}/{v['total']}): {v['misses']}")
-        elif name == "B_universal_kv_reading":
-            print(f"[B] Universal KV Reading: key_recall={t['key_recall']*100:.1f}% exact={t['exact_value_rate']*100:.1f}% ({t['elapsed_ms']} ms)")
-            print(f"    expected: {t['expected']}")
-            print(f"    got:      {t['got']}")
-            if t["exact_value_rate"] < 1.0:
-                weakest.append(f"B:kv_exact ({t['exact_value_rate']*100:.1f}%)")
-        elif name == "C_icon_multiscale":
-            print(f"[C] Icon Multi-Scale: {t['hits']}/{t['total']} ({t['hit_rate']*100:.1f}%) avg {t['avg_ms']} ms")
-            for c in t["cases"]:
-                flag = "OK" if c["ok"] else "WEAK"
-                print(f"    [{flag:4s}] {c['case']:18s} score={c['score']} err={c['err_px']}px {c['ms']}ms")
-                if not c["ok"]:
-                    weakest.append(f"C:{c['case']} (score={c['score']})")
-        elif name == "D_2560x1440_throughput":
-            print(f"[D] 2560x1440 Throughput: diff_ratio={t['diff_ratio_ms']}ms  dirty_rect={t['dirty_rect_ms']}ms  jpeg_1280={t['jpeg_1280_ms']}ms ({t['jpeg_1280_bytes']} B)")
-            if t["jpeg_1280_ms"] > 25.0:
-                weakest.append(f"D:jpeg_1280 ({t['jpeg_1280_ms']}ms)")
-        elif name == "E_local_vlm":
-            if t.get("skipped"):
-                print(f"[E] Local VLM: skipped ({t.get('reason')})")
-            else:
-                print(f"[E] Local VLM: ground_ok={t['ground_ok']} err={t['ground_err_px']}px ({t['ground_ms']}ms)  query_ok={t['query_ok']} ({t['query_ms']}ms) text={t['query_text']!r}")
-                if not t["ground_ok"]:
-                    weakest.append(f"E:local_vlm_ground ({t['ground_raw']})")
-
+    weakest = [area for t in tracks for area in PRINTERS[t["track"]](t)]
     print("\n--- WEAKEST AREAS (Upgrade Targets) ---")
     if weakest:
         for w in weakest:

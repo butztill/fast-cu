@@ -14,7 +14,9 @@ def share_controls(on: bool) -> None:
 
     def _call(method: str, *args: Any, kind: str) -> Any:
         values = GLib.Variant(kind, ("org.a11y.Status", *args))
-        return bus.call_sync("org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties", method, values, None, Gio.DBusCallFlags.NONE, 3000, None)
+        return bus.call_sync(
+            "org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties", method, values, None, Gio.DBusCallFlags.NONE, 3000, None
+        )
 
     if not on and _call("Get", "ScreenReaderEnabled", kind="(ss)").unpack()[0]:
         return

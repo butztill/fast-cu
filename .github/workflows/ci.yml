@@ -9,6 +9,19 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: ruff format --check .
+      - run: ruff check .
+      - run: mypy
+
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -17,7 +30,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      # No KDE, PipeWire, gi, uinput or libfast_cu_eis.so: tests fake or skip those.
-      - run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-eng tesseract-ocr-deu fonts-dejavu-core libxkbcommon0 xkb-data
-      - run: pip install numpy opencv-python-headless pillow evdev orjson pytest
-      - run: python -m pytest -q
+      # No KDE, PipeWire, uinput or libfast_cu_eis.so: tests fake or skip those. gi and GStreamer belong to the system's
+      # Python, which tests/test_portal.py starts for the real screen capture.
+      - run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-eng tesseract-ocr-deu fonts-dejavu-core libxkbcommon0 xkb-data dbus python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-plugins-base
+      - run: pip install -e ".[fast,test]"
+      - run: python -m pytest -q -n auto -rs

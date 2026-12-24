@@ -18,18 +18,32 @@ import numpy as np
 from fast_cu import kwin_bridge, settings
 from fast_cu.atspi_tree import AtSpiCache
 from fast_cu.capture import PipeWireFrameCache
-from fast_cu.kwin_bridge import focus_window_kwin  # by name: test_core replaces it in its module
+from fast_cu.kwin_bridge import focus_window_kwin  # by name: conftest replaces it in its module
 from fast_cu.policy import Denied
 from fast_cu.rpc import serve
 from fast_cu.runtime import FastCuRuntime
 from fast_cu.vision import roi_edges
 
-_ensure_atspi = AtSpiCache._ensure_atspi  # test_core replaces it for all tests
+_ensure_atspi = AtSpiCache._ensure_atspi  # conftest replaces it for all tests
 
 
 def _win(app: str, x: int, y: int, w: int, h: int, stack: int, **more) -> dict:
-    return {"app_id": app, "caption": app, "desktop": app, "parents": [], "pid": 0, "x": x, "y": y, "w": w, "h": h,
-            "stack": stack, "shown": True, "target": True, "active": False, **more}
+    return {
+        "app_id": app,
+        "caption": app,
+        "desktop": app,
+        "parents": [],
+        "pid": 0,
+        "x": x,
+        "y": y,
+        "w": w,
+        "h": h,
+        "stack": stack,
+        "shown": True,
+        "target": True,
+        "active": False,
+        **more,
+    }
 
 
 KATE = _win("org.kde.kate", 0, 0, 800, 900, 1, active=True)
@@ -118,37 +132,86 @@ class TestHeldClick(_PointerTest):
 
 
 class _States:
-    def __getattr__(self, name): return name
+    def __getattr__(self, name):
+        return name
 
 
 class _Element:
     """The few AT-SPI calls that snapshot() makes, as an app with one button answers them."""
 
     def __init__(self, role, name, toolkit=("Qt", "6.8"), box=(72, 32, 100, 30), pid=42, children=(), showing=True, active=False):
-        self.role, self.name, self.toolkit, self.box, self.pid, self.children, self.showing, self.active = role, name, toolkit, box, pid, children, showing, active
+        self.role, self.name, self.toolkit, self.box, self.pid, self.children, self.showing, self.active = (
+            role,
+            name,
+            toolkit,
+            box,
+            pid,
+            children,
+            showing,
+            active,
+        )
 
-    def get_role_name(self): return self.role
-    def get_state_set(self): return SimpleNamespace(contains=lambda state: state == "SHOWING" and self.showing or state == "ACTIVE" and self.active)
-    def get_name(self): return self.name
-    def get_toolkit_name(self): return self.toolkit[0]
-    def get_toolkit_version(self): return self.toolkit[1]
-    def get_process_id(self): return self.pid
-    def get_component_iface(self): return self
-    def get_extents(self, coords): return SimpleNamespace(**dict(zip(("x", "y", "width", "height"), self.box if coords == "window" else (0, 0, 9, 9))))
-    def get_child_count(self): return len(self.children)
-    def get_child_at_index(self, i): return self.children[i]
+    def get_role_name(self):
+        return self.role
+
+    def get_state_set(self):
+        return SimpleNamespace(contains=lambda state: state == "SHOWING" and self.showing or state == "ACTIVE" and self.active)
+
+    def get_name(self):
+        return self.name
+
+    def get_toolkit_name(self):
+        return self.toolkit[0]
+
+    def get_toolkit_version(self):
+        return self.toolkit[1]
+
+    def get_process_id(self):
+        return self.pid
+
+    def get_component_iface(self):
+        return self
+
+    def get_extents(self, coords):
+        return SimpleNamespace(**dict(zip(("x", "y", "width", "height"), self.box if coords == "window" else (0, 0, 9, 9), strict=True)))
+
+    def get_child_count(self):
+        return len(self.children)
+
+    def get_child_at_index(self, i):
+        return self.children[i]
 
 
 class TestElementPositions(_PointerTest):
     def bounds(self, toolkit=("Qt", "6.8"), role="button", title="Notes", box=(72, 32, 100, 30), windows=None, showing=True):
         button = _Element(role, "Open", toolkit, box, showing=showing)
         app = _Element("application", "app", toolkit, children=[_Element("frame", title, toolkit, (0, 0, 500, 400), children=[button])])
-        coords = SimpleNamespace(CoordType=SimpleNamespace(WINDOW="window", SCREEN="screen"), StateType=_States(), get_desktop=lambda _i: _Element("desktop", "", children=[app]))
+        coords = SimpleNamespace(
+            CoordType=SimpleNamespace(WINDOW="window", SCREEN="screen"),
+            StateType=_States(),
+            get_desktop=lambda _i: _Element("desktop", "", children=[app]),
+        )
         windows = windows or [_win("app", 1417, 91, 500, 400, 1, pid=42, caption="Notes", surface=[1391, 68])]
-        with patch.object(self.rt.atspi, "_ensure_atspi", return_value=coords), \
-             patch("fast_cu.deps.window_table_kwin", return_value=(windows, 0.0)):
+        with (
+            patch.object(self.rt.atspi, "_ensure_atspi", return_value=coords),
+            patch("fast_cu.deps.window_table_kwin", return_value=(windows, 0.0)),
+        ):
             nodes = self.rt.atspi.snapshot()
         return next(n.bounds for n in nodes if n.name == "Open")
+
+    def test_a_dialog_is_not_left_out_for_the_big_window_behind_it(self):
+        rows = [_Element("button", f"Row {i}") for i in range(20)]
+        big = _Element("frame", "Library", children=rows)
+        dialog = _Element("dialog", "Delete?", children=[_Element("button", "Cancel")], active=True)
+        atspi = SimpleNamespace(
+            CoordType=SimpleNamespace(WINDOW="window"),
+            StateType=_States(),
+            get_desktop=lambda _i: _Element("desktop", "", children=[_Element("application", "app", children=[big, dialog])]),
+        )
+        with patch.object(self.rt.atspi, "_ensure_atspi", return_value=atspi):
+            names = [n.name for n in self.rt.atspi.snapshot(max_nodes=10)]
+            self.assertEqual(names[:3], ["Delete?", "Cancel", "Library"])
+            self.assertEqual([n.name for n in self.rt.atspi.snapshot(visible_only=True)], ["Delete?", "Cancel"])
 
     def test_position_is_the_window_plus_the_place_in_it(self):
         self.assertEqual(self.bounds(), (1463, 100, 100, 30))
@@ -175,11 +238,22 @@ class TestVisibleControls(_PointerTest):
 
         ok = _Element("push button", "OK")
         closed_menu = _Element("menu", "File", showing=False, children=[_Element("push button", "Print")])
-        app = _Element("application", "Program", children=[frame("Notes", _Element("push button", "Send")), frame("Error", ok, ok, closed_menu, active=True)])
-        coords = SimpleNamespace(CoordType=SimpleNamespace(WINDOW="window", SCREEN="screen"), StateType=_States(), get_desktop=lambda _i: _Element("desktop", "", children=[app]))
+        app = _Element(
+            "application",
+            "Program",
+            children=[frame("Notes", _Element("push button", "Send")), frame("Error", ok, ok, closed_menu, active=True)],
+        )
+        coords = SimpleNamespace(
+            CoordType=SimpleNamespace(WINDOW="window", SCREEN="screen"),
+            StateType=_States(),
+            get_desktop=lambda _i: _Element("desktop", "", children=[app]),
+        )
         windows = [_win("org.kde.program", 1417, 91, 500, 400, 1, pid=42, caption="Error", surface=[1391, 68])]
-        with patch.object(self.rt.atspi, "_ensure_atspi", return_value=coords), patch("fast_cu.deps.window_table_kwin", return_value=(windows, 0.0)), \
-             patch.object(self.rt, "_active_window", return_value={"app_id": "org.kde.program", "pid": 42}):
+        with (
+            patch.object(self.rt.atspi, "_ensure_atspi", return_value=coords),
+            patch("fast_cu.deps.window_table_kwin", return_value=(windows, 0.0)),
+            patch.object(self.rt, "_active_window", return_value={"app_id": "org.kde.program", "pid": 42}),
+        ):
             found = self.rt.visible_controls()
         self.assertEqual([(c.name, c.box) for c in found], [("OK", (1463, 100, 100, 30))])
 
@@ -188,13 +262,20 @@ class TestClickByName(_PointerTest):
     def pressed(self, op: str, text: str, *frames, others=(), app_id="kate") -> list[str]:
         """The elements a click on `text` presses in a program with these windows."""
         app = _Element("application", "Kate", children=frames)
-        coords = SimpleNamespace(CoordType=SimpleNamespace(WINDOW="window", SCREEN="screen"), StateType=_States(), get_desktop=lambda _i: _Element("desktop", "", children=[*others, app]))
+        coords = SimpleNamespace(
+            CoordType=SimpleNamespace(WINDOW="window", SCREEN="screen"),
+            StateType=_States(),
+            get_desktop=lambda _i: _Element("desktop", "", children=[*others, app]),
+        )
         window = _win(app_id, 0, 0, 800, 900, 1, pid=42, active=True, surface=[0, 0])
         names: list[str] = []
-        with patch.object(self.rt.atspi, "_ensure_atspi", return_value=coords), \
-             patch.object(self.rt.atspi, "invoke_action", side_effect=lambda node, **_kw: names.append(node.key) or {"ok": True}), \
-             patch("fast_cu.deps.active_window_kwin", return_value=window), patch("fast_cu.deps.window_table_kwin", return_value=([window], 0.0)), \
-             patch("fast_cu.deps.find_text_in_image", return_value=[]):
+        with (
+            patch.object(self.rt.atspi, "_ensure_atspi", return_value=coords),
+            patch.object(self.rt.atspi, "invoke_action", side_effect=lambda node, **_kw: names.append(node.key) or {"ok": True}),
+            patch("fast_cu.deps.active_window_kwin", return_value=window),
+            patch("fast_cu.deps.window_table_kwin", return_value=([window], 0.0)),
+            patch("fast_cu.deps.find_text_in_image", return_value=[]),
+        ):
             if op == "click_text":
                 self.rt.handle_tool("cu_click_text", {"text": text, "require_window": "kate"})
             else:
@@ -223,7 +304,9 @@ class TestClickByName(_PointerTest):
     def test_an_action_that_is_no_click_is_not_taken_for_one(self):
         def node(*names):
             did = []
-            actions = SimpleNamespace(get_n_actions=lambda: len(names), get_action_name=lambda i: names[i], do_action=lambda i: did.append(names[i]) or True)
+            actions = SimpleNamespace(
+                get_n_actions=lambda: len(names), get_action_name=lambda i: names[i], do_action=lambda i: did.append(names[i]) or True
+            )
             return SimpleNamespace(raw_obj=SimpleNamespace(get_action_iface=lambda: actions)), did
 
         for names, done in ((("SetFocus",), []), (("Increase", "Press"), ["Press"])):
@@ -233,9 +316,12 @@ class TestClickByName(_PointerTest):
 
 class TestSharedControlsSetting(_PointerTest):
     def test_programs_are_asked_to_share_only_if_the_user_wants_it(self):
-        with patch.object(self.rt, "_active_window", return_value={}), patch("fast_cu.runtime.share_controls", side_effect=OSError) as share:
+        with (
+            patch.object(self.rt, "_active_window", return_value={}),
+            patch("fast_cu.runtime_base.share_controls", side_effect=OSError) as share,
+        ):
             for wanted, calls in ((False, 0), (True, 1), (True, 1)):
-                with patch("fast_cu.runtime.settings.load", return_value=settings.Settings(controls=wanted)):
+                with patch("fast_cu.runtime_base.settings.load", return_value=settings.Settings(controls=wanted)):
                     self.assertEqual(self.rt.visible_controls(), [])
                 self.assertEqual(share.call_count, calls)
 
@@ -265,8 +351,11 @@ class TestCopiedImage(_PointerTest):
             return {"ok": True}
 
         self.rt.uinput.press_combo = lambda *_a, **_kw: {"ok": True}
-        with patch("fast_cu.hybrid.shutil.which", side_effect=lambda c: f"/usr/bin/{c}"), \
-             patch("fast_cu.hybrid.subprocess.run", side_effect=run), patch("fast_cu.deps.clipboard_set", side_effect=set_text):
+        with (
+            patch("fast_cu.hybrid.shutil.which", side_effect=lambda c: f"/usr/bin/{c}"),
+            patch("fast_cu.hybrid.subprocess.run", side_effect=run),
+            patch("fast_cu.deps.clipboard_set", side_effect=set_text),
+        ):
             self.rt.type_text({"text": "hello", "method": "clipboard"})
             self.assertEqual(clipboard, {"image/png": b"picture"})
             steps = [{"op": "type", "text": t, "method": "clipboard"} for t in ("one", "two")]
@@ -281,8 +370,10 @@ class TestSameSizeMonitors(unittest.TestCase):
         outputs = [{"connected": True, "enabled": True, "size": {"width": 1280, "height": 800}, "pos": {"x": x, "y": 0}} for x in (1280, 0)]
         answer = SimpleNamespace(returncode=0, stdout=json.dumps({"outputs": outputs}))
         ui = FastCuRuntime().uinput
-        with patch("fast_cu.input_ctrl.shutil.which", return_value="/usr/bin/kscreen-doctor"), \
-             patch("fast_cu.input_ctrl.subprocess.run", return_value=answer):
+        with (
+            patch("fast_cu.input_ctrl.shutil.which", return_value="/usr/bin/kscreen-doctor"),
+            patch("fast_cu.input_ctrl.subprocess.run", return_value=answer),
+        ):
             for x in (0, 1280):
                 self.assertTrue(ui.detect_kde_layout(1280, 800, (x, 0)))
                 self.assertEqual(ui._offset_x, x)
@@ -303,9 +394,11 @@ class TestRegions(unittest.TestCase):
 
 class TestFocus(unittest.TestCase):
     def test_a_window_that_stays_in_the_back_is_not_reported_as_focused(self):
-        with patch.object(kwin_bridge, "_ensure_focus_watcher", return_value=False), \
-             patch.object(kwin_bridge, "_run_kwin_js", return_value="1"), \
-             patch.object(kwin_bridge, "list_windows_kwin", return_value=[KATE, FIREFOX]):
+        with (
+            patch.object(kwin_bridge, "_ensure_focus_watcher", return_value=False),
+            patch.object(kwin_bridge, "_run_kwin_js", return_value="1"),
+            patch.object(kwin_bridge, "list_windows_kwin", return_value=[KATE, FIREFOX]),
+        ):
             res = focus_window_kwin("firefox")
             self.assertFalse(res["ok"])
             self.assertIn("stays active", res["error"])
@@ -375,7 +468,12 @@ class TestModelServer(unittest.TestCase):
             launcher = Path(folder) / "launcher"
             launcher.write_text("#!/bin/sh\nexec sleep 60\n")
             launcher.chmod(0o700)
-            env = {"XDG_RUNTIME_DIR": folder, "FAST_CU_VLM_BACKEND": "llama", "FAST_CU_NO_AUTO_LLAMA": "0", "FAST_CU_VLM_URL": "http://127.0.0.1:1/v1"}
+            env = {
+                "XDG_RUNTIME_DIR": folder,
+                "FAST_CU_VLM_BACKEND": "llama",
+                "FAST_CU_NO_AUTO_LLAMA": "0",
+                "FAST_CU_VLM_URL": "http://127.0.0.1:1/v1",
+            }
             with patch.dict(os.environ, env), patch.object(model_server, "_LAUNCHER", launcher):
                 first, second, third = (model_server.ModelServer() for _ in range(3))
                 self.addCleanup(first.stop)

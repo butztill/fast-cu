@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Optional
+from typing import Any
 
 _NUM_RE = re.compile(r"-?\d+(?:[.,]\d+)?")
 
 
-def window_hit(want: str, win: Optional[dict]) -> bool:
+def window_hit(want: str, win: dict | None) -> bool:
     """require_window match: substring of app_id; use "title:<text>" to match the caption instead.
     (A caption match alone would accept e.g. a Firefox tab named "Blender tutorial" for "blender".)"""
     if not win:
@@ -64,7 +64,9 @@ def is_step_read_only(step: Any, read_only_ops: frozenset[str], *, for_pause: bo
     if op == "wait_any":
         return all(
             is_step_read_only(sub, read_only_ops, for_pause=for_pause)
-            for case in (step.get("cases") or []) if isinstance(case, dict) for sub in (case.get("then") or [])
+            for case in (step.get("cases") or [])
+            if isinstance(case, dict)
+            for sub in (case.get("then") or [])
         )
     if op == "repeat_until":
         return all(is_step_read_only(sub, read_only_ops, for_pause=for_pause) for sub in (step.get("do") or []))
@@ -74,6 +76,13 @@ def is_step_read_only(step: Any, read_only_ops: frozenset[str], *, for_pause: bo
     if op == "focus_window":
         return not for_pause
     return op in read_only_ops
+
+
+def wrong_window(want: str, active: dict | None) -> dict[str, Any]:
+    """The refusal when input would go to another window than the agent asked for."""
+    shown = active or {}
+    error = f"window guard aborted: expected '{want}', active is '{shown.get('app_id')}' ({shown.get('caption')})"
+    return {"ok": False, "window_mismatch": True, "active": active, "error": error}
 
 
 def _subst(obj: Any, vals: dict) -> Any:

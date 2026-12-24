@@ -61,12 +61,20 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["dirty", "full", "window", "roi", "som", "none"], "default": "dirty", "description": "dirty=changed region, window=active window crop (sharp on multi-monitor), roi=explicit roi, full=whole capture (respects roi if passed)."},
+                "mode": {
+                    "type": "string",
+                    "enum": ["dirty", "full", "window", "roi", "som", "none"],
+                    "default": "dirty",
+                    "description": "dirty=changed region, window=active window crop (sharp on multi-monitor), roi=explicit roi, full=whole capture (respects roi if passed).",
+                },
                 "roi": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
                 "grid": {"type": "boolean", "default": False},
                 "grid_step": {"type": "integer", "default": 100},
                 "tree": {"type": "string", "enum": ["diff", "minimal", "full", "none"], "default": "diff"},
-                "app_filter": {"type": "string", "description": "AT-SPI app name substring; default = the focused app only, \"*\" = whole desktop."},
+                "app_filter": {
+                    "type": "string",
+                    "description": 'AT-SPI app name substring; default = the focused app only, "*" = whole desktop.',
+                },
                 "wait_settled": {"type": "boolean", "default": True},
                 "stable_ms": {"type": "integer", "default": 100},
                 "timeout_ms": {"type": "integer", "default": 1200},
@@ -91,7 +99,11 @@ TOOLS: list[dict[str, Any]] = [
                 "ry": {"type": "integer"},
                 "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
                 "count": {"type": "integer", "default": 1},
-                "hold_ms": {"type": "integer", "default": 0, "description": "Keep the button down this long; with x/y, rx/ry or mark, or alone at the pointer."},
+                "hold_ms": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": "Keep the button down this long; with x/y, rx/ry or mark, or alone at the pointer.",
+                },
                 "delivery": {"type": "string", "enum": ["pointer", "pen"], "default": "pointer"},
                 "observe_after": {"type": "string", "enum": ["none", "dirty", "full", "window", "roi", "som"], "default": "none"},
                 "tree_after": {"type": "string", "enum": ["none", "diff", "minimal"], "default": "none"},
@@ -245,16 +257,51 @@ TOOLS: list[dict[str, Any]] = [
                     "items": {"type": "object"},
                     "description": 'Each step is {"op": ..., params}. click/move/scroll: x,y (or rx,ry), count, button. Window-relative alternative for any step: wx,wy (and wroi instead of roi) in pixels from the active window top-left, negative = from its right/bottom edge, so saved skills survive a moved window. key: combo ("ctrl+a", "Tab"). type: text (\\t and \\n become Tab/Enter; digits go via numpad). set_fields: (fail_on_no_change:true aborts when no_visible_change triggers; check_change:false skips the up-to-80ms no_visible_change poll; default env FAST_CU_SET_FIELDS_CHECK=1; check_values:true reads the numbers back by OCR and reports verified:"n/m" plus unverified:[indices]; OCR misses rows, so it informs and never aborts; fixed x,y drift when the layout changes: prefer label, or add expect:{text:<last value>, roi} to verify) values:[..] plus either x,y (or rx,ry) or label (+ optional dx=130, dy=0, roi, min_score=0.85, count=2) -> click, then ctrl+a/type/Tab per value, Enter at the end. click_text: text. repeat: {steps:[template using "$name"], each:[{name:value},..]} expands the template once per entry (saves resending identical blocks). sleep_ms: ms. wait_for_text: text. wait_any: {cases:[{name, text|gone|vlm|changed|color|window, roi, then:[steps]}], timeout_ms<=60000} waits for whichever comes first; without roi it looks at the active window only. Any step may carry expect:{text|gone|vlm:"yes/no question the local VLM must answer yes"|changed|color:{x,y,hex,tol}|window, roi|wroi, within_ms=1500}: the step then waits for that state and fails with the reason if it does not occur (use instead of fixed sleeps); effect:true adds what changed on screen.',
                 },
-                "verbose": {"type": "boolean", "default": False, "description": "Return every step result; default returns only failures and data ops."},
-                "timing": {"type": "boolean", "default": False, "description": "Include per-step elapsed ms, total_ms, and top-3 slowest steps."},
-                "profile": {"type": "string", "enum": ["fast", "balanced", "safe"], "default": "fast", "description": "Timing profile (default fast: ~3x faster set_fields, verified in Blender). Use balanced/safe if an app drops input or for games."},
-                "effects": {"type": "boolean", "default": False, "description": "Add an `effect` (changed, ratio, bbox) to every step: what changed on screen after it."},
-                "timing_scale": {"type": "number", "description": "Multiply every input pause of the profile (e.g. 0.5 = twice as fast); for measuring how low a target app tolerates."},
+                "verbose": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Return every step result; default returns only failures and data ops.",
+                },
+                "timing": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include per-step elapsed ms, total_ms, and top-3 slowest steps.",
+                },
+                "profile": {
+                    "type": "string",
+                    "enum": ["fast", "balanced", "safe"],
+                    "default": "fast",
+                    "description": "Timing profile (default fast: ~3x faster set_fields, verified in Blender). Use balanced/safe if an app drops input or for games.",
+                },
+                "effects": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Add an `effect` (changed, ratio, bbox) to every step: what changed on screen after it.",
+                },
+                "timing_scale": {
+                    "type": "number",
+                    "description": "Multiply every input pause of the profile (e.g. 0.5 = twice as fast); for measuring how low a target app tolerates.",
+                },
                 "stop_on_error": {"type": "boolean", "default": True},
-                "epoch": {"type": "integer", "description": "Optional monotone epoch ID; aborts immediately if superseded by newer input or cu_cancel."},
-                "optimistic": {"type": "boolean", "default": False, "description": "Allow only read-only steps, highlight, scroll, move, focus_window and navigation keys; blocks all clicks, typing and other input."},
-                "vlm_end": {"type": "string", "description": "PREFERRED way to see the result: a question about the screen (or roi) answered by the local VLM after the batch, returned as text (no image tokens, no paid vision). Use observe_end images only when this is unavailable or unclear."},
-                "observe_end": {"type": "string", "enum": ["none", "dirty", "full", "window", "roi", "som"], "default": "none", "description": "Returns an image (costs vision tokens): use only when vlm_end / expect.vlm / vlm_check cannot answer; prefer window or roi on multi-monitor."},
+                "epoch": {
+                    "type": "integer",
+                    "description": "Optional monotone epoch ID; aborts immediately if superseded by newer input or cu_cancel.",
+                },
+                "optimistic": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Allow only read-only steps, highlight, scroll, move, focus_window and navigation keys; blocks all clicks, typing and other input.",
+                },
+                "vlm_end": {
+                    "type": "string",
+                    "description": "PREFERRED way to see the result: a question about the screen (or roi) answered by the local VLM after the batch, returned as text (no image tokens, no paid vision). Use observe_end images only when this is unavailable or unclear.",
+                },
+                "observe_end": {
+                    "type": "string",
+                    "enum": ["none", "dirty", "full", "window", "roi", "som"],
+                    "default": "none",
+                    "description": "Returns an image (costs vision tokens): use only when vlm_end / expect.vlm / vlm_check cannot answer; prefer window or roi on multi-monitor.",
+                },
                 "tree_end": {"type": "string", "enum": ["none", "diff", "minimal"], "default": "none"},
                 "wait_settled": {"type": "boolean", "default": True},
                 "roi": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
@@ -286,12 +333,30 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "name": {"type": "string"},
                 "description": {"type": "string", "default": ""},
-                "params": {"type": "object", "description": "What differs next time, as {name: value as used now}, e.g. {\"city\": \"Berlin\"}."},
-                "check": {"type": "object", "description": "How the finished task looks: text, gone, window, color or vlm as in `expect`. Must hold now; tested after every run."},
-                "drop": {"type": "array", "items": {"type": "integer"}, "description": "Numbers of recorded steps to leave out; also works on the skill just saved."},
+                "params": {
+                    "type": "object",
+                    "description": 'What differs next time, as {name: value as used now}, e.g. {"city": "Berlin"}.',
+                },
+                "check": {
+                    "type": "object",
+                    "description": "How the finished task looks: text, gone, window, color or vlm as in `expect`. Must hold now; tested after every run.",
+                },
+                "drop": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "Numbers of recorded steps to leave out; also works on the skill just saved.",
+                },
                 "steps": {"type": "array", "items": {"type": "object"}, "description": "Only for a skill you write yourself."},
-                "triggers": {"type": "array", "items": {"type": "string"}, "description": "Optional lowercase trigger phrases for Stage-0 hot-path matching in cu_start."},
-                "keep": {"type": "boolean", "default": False, "description": "Pin the skill; otherwise it is deleted after 30 days without use (FAST_CU_SKILL_TTL_DAYS)."},
+                "triggers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional lowercase trigger phrases for Stage-0 hot-path matching in cu_start.",
+                },
+                "keep": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Pin the skill; otherwise it is deleted after 30 days without use (FAST_CU_SKILL_TTL_DAYS).",
+                },
             },
             "required": ["name"],
         },
@@ -328,8 +393,16 @@ TOOLS: list[dict[str, Any]] = [
                 "goal": {"type": "string", "description": "Natural-language goal to accomplish inside the target window."},
                 "max_steps": {"type": "integer", "default": 12},
                 "max_side": {"type": "integer", "default": 1288},
-                "thinking": {"type": "boolean", "default": False, "description": "Enable reasoning tokens (slower, smarter) for complex goals."},
-                "verify_done": {"type": "boolean", "default": True, "description": "Independently verify 'done' claims with a strict pixel YES/NO check."},
+                "thinking": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Enable reasoning tokens (slower, smarter) for complex goals.",
+                },
+                "verify_done": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Independently verify 'done' claims with a strict pixel YES/NO check.",
+                },
                 "roi": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
                 "settle_timeout_ms": {"type": "integer", "default": 250},
                 "timeout_s": {"type": "number", "default": 20.0},
@@ -366,7 +439,11 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "hint": {"type": "string", "default": "", "description": "Partial user input / interim STT text."},
                 "app_hint": {"type": "string", "default": ""},
-                "new_input": {"type": "boolean", "default": False, "description": "Advance epoch and cancel stale in-flight work before prefetching."},
+                "new_input": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Advance epoch and cancel stale in-flight work before prefetching.",
+                },
                 "epoch": {"type": "integer"},
                 "warm_ocr": {"type": "boolean", "default": True},
                 "warm_atspi": {"type": "boolean", "default": True},
@@ -394,7 +471,11 @@ TOOLS: list[dict[str, Any]] = [
                 "goal": {"type": "string", "description": "Optional planner goal for Stage 1 (cu_plan)."},
                 "run_skill": {"type": "boolean", "default": True},
                 "plan": {"type": "boolean", "default": False},
-                "optimistic": {"type": "boolean", "default": True, "description": "Apply the optimistic guard (no clicks or typing) to the skill and the plan."},
+                "optimistic": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Apply the optimistic guard (no clicks or typing) to the skill and the plan.",
+                },
                 "highlight_roi": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
                 "epoch": {"type": "integer"},
                 "profile": {"type": "string", "enum": ["fast", "balanced", "safe"], "default": "fast"},
@@ -419,9 +500,16 @@ TOOLS: list[dict[str, Any]] = [
                 "action": {"type": "string", "enum": ["add", "wait", "remove", "list"], "default": "add"},
                 "name": {"type": "string"},
                 "require_window": {"type": "string"},
-                "when": {"type": "object", "description": "one or more of text, gone, vlm, changed, color, window (all must hold); optional roi/wroi (for `changed` leave out the title bar, it changes when the window is activated), min_score (default 0.65: letters may differ, numbers must match exactly)"},
+                "when": {
+                    "type": "object",
+                    "description": "one or more of text, gone, vlm, changed, color, window (all must hold); optional roi/wroi (for `changed` leave out the title bar, it changes when the window is activated), min_score (default 0.65: letters may differ, numbers must match exactly)",
+                },
                 "then": {"type": "array", "items": {"type": "object"}, "description": "cu_batch steps; empty = only report"},
-                "timeout_s": {"type": "number", "default": 25, "description": "wait only, max 300; keep it below your client's tool timeout"},
+                "timeout_s": {
+                    "type": "number",
+                    "default": 25,
+                    "description": "wait only, max 300; keep it below your client's tool timeout",
+                },
                 "ttl_s": {"type": "number", "default": 60, "description": "seconds; 0 = until removed or the server ends"},
                 "max_fires": {"type": "integer", "default": 1, "description": "with `then` at most 10; without, 0 = no limit"},
             },
@@ -437,15 +525,36 @@ TOOLS: list[dict[str, Any]] = [
 # Every tool that sends input must name its target window (or opt out explicitly, with a reason).
 _GUARDED_TOOLS: frozenset[str] = frozenset(
     {
-        "cu_click", "cu_move", "cu_move_rel", "cu_scroll", "cu_drag_relative", "cu_type",
-        "cu_click_text", "cu_key", "cu_stroke", "cu_command_palette", "cu_batch", "cu_skill_run", "cu_goal", "cu_plan", "cu_start",
+        "cu_click",
+        "cu_move",
+        "cu_move_rel",
+        "cu_scroll",
+        "cu_drag_relative",
+        "cu_type",
+        "cu_click_text",
+        "cu_key",
+        "cu_stroke",
+        "cu_command_palette",
+        "cu_batch",
+        "cu_skill_run",
+        "cu_goal",
+        "cu_plan",
+        "cu_start",
     }
 )
 # Single-action tools that cu_batch covers fully: still callable, but not listed (saves ~2.4k tokens per turn).
 _BATCH_COVERED: frozenset[str] = frozenset(
     {
-        "cu_click", "cu_move", "cu_move_rel", "cu_scroll", "cu_drag_relative",
-        "cu_type", "cu_key", "cu_click_text", "cu_stroke", "cu_command_palette",
+        "cu_click",
+        "cu_move",
+        "cu_move_rel",
+        "cu_scroll",
+        "cu_drag_relative",
+        "cu_type",
+        "cu_key",
+        "cu_click_text",
+        "cu_stroke",
+        "cu_command_palette",
     }
 )
 # Human kill-switch recovery: hidden from agents unless FAST_CU_ALLOW_AGENT_RESUME=1.

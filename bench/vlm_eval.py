@@ -17,14 +17,14 @@ import re
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import cv2
 
 _COORD_RE = re.compile(r"\(?\s*(\d{1,4})\s*[,; ]\s*(\d{1,4})\s*\)?")
 
 
-def read_vram_mb() -> Optional[float]:
+def read_vram_mb() -> float | None:
     for p in sorted(glob.glob("/sys/class/drm/card*/device/mem_info_vram_used")):
         try:
             val = int(Path(p).read_text(encoding="utf-8").strip())
@@ -35,7 +35,7 @@ def read_vram_mb() -> Optional[float]:
     return None
 
 
-def encode_crop(img_path: str, max_side: int = 672, roi: Optional[list[int]] = None) -> tuple[str, tuple[int, int]]:
+def encode_crop(img_path: str, max_side: int = 672, roi: list[int] | None = None) -> tuple[str, tuple[int, int]]:
     im = cv2.imread(img_path)
     if im is None:
         raise FileNotFoundError(img_path)
@@ -109,18 +109,64 @@ def default_cases(base_dir: str) -> tuple[list[dict], list[dict]]:
     mc_play = str(b / "5506/media_0.jpg")
 
     yn_cases = [
-        {"name": "cube_has_fox_NO_cold", "img": cube, "expect": False, "q": "Is a fox made of multiple meshes visibly assembled here? Reply ONLY YES or NO:"},
-        {"name": "cube_has_fox_NO_warm", "img": cube, "expect": False, "q": "Is a fox made of multiple meshes visibly assembled here? Reply ONLY YES or NO:"},
-        {"name": "fox_has_fox_YES", "img": fox, "expect": True, "q": "Is a 3D gray animal or fox made of multiple meshes visibly assembled here? Reply ONLY YES or NO:"},
+        {
+            "name": "cube_has_fox_NO_cold",
+            "img": cube,
+            "expect": False,
+            "q": "Is a fox made of multiple meshes visibly assembled here? Reply ONLY YES or NO:",
+        },
+        {
+            "name": "cube_has_fox_NO_warm",
+            "img": cube,
+            "expect": False,
+            "q": "Is a fox made of multiple meshes visibly assembled here? Reply ONLY YES or NO:",
+        },
+        {
+            "name": "fox_has_fox_YES",
+            "img": fox,
+            "expect": True,
+            "q": "Is a 3D gray animal or fox made of multiple meshes visibly assembled here? Reply ONLY YES or NO:",
+        },
         {"name": "mc_menu_open_YES", "img": mc_menu, "expect": True, "q": "Is the game pause menu open? Reply ONLY YES or NO:"},
         {"name": "mc_play_menu_open_NO", "img": mc_play, "expect": False, "q": "Is the game pause menu open? Reply ONLY YES or NO:"},
-        {"name": "de_tab_suchergebnisse_YES", "img": mc_menu, "expect": True, "q": 'Is a German browser tab containing "Suchergebnisse" visible at the top? Reply ONLY YES or NO:'},
-        {"name": "de_tab_missing_NO", "img": mc_menu, "expect": False, "q": 'Is a button labeled "Einstellungen speichern" visible in this screenshot? Reply ONLY YES or NO:'},
+        {
+            "name": "de_tab_suchergebnisse_YES",
+            "img": mc_menu,
+            "expect": True,
+            "q": 'Is a German browser tab containing "Suchergebnisse" visible at the top? Reply ONLY YES or NO:',
+        },
+        {
+            "name": "de_tab_missing_NO",
+            "img": mc_menu,
+            "expect": False,
+            "q": 'Is a button labeled "Einstellungen speichern" visible in this screenshot? Reply ONLY YES or NO:',
+        },
     ]
     ground_cases = [
-        {"name": "mc_back_to_game", "img": mc_menu, "roi": None, "target": (498, 762), "tol": 60, "q": 'Locate the button "Back to game". Reply ONLY normalized x,y (0-1000):'},
-        {"name": "blender_viewport_1pass", "img": fox, "roi": None, "target": (869, 571), "tol": 60, "q": 'Locate "Viewport Display". Reply ONLY normalized x,y (0-1000):'},
-        {"name": "blender_viewport_2zoom", "img": fox, "roi": [1050, 180, 230, 500], "target": (375, 625), "tol": 120, "q": 'Locate "Viewport Display". Reply ONLY normalized x,y (0-1000):'},
+        {
+            "name": "mc_back_to_game",
+            "img": mc_menu,
+            "roi": None,
+            "target": (498, 762),
+            "tol": 60,
+            "q": 'Locate the button "Back to game". Reply ONLY normalized x,y (0-1000):',
+        },
+        {
+            "name": "blender_viewport_1pass",
+            "img": fox,
+            "roi": None,
+            "target": (869, 571),
+            "tol": 60,
+            "q": 'Locate "Viewport Display". Reply ONLY normalized x,y (0-1000):',
+        },
+        {
+            "name": "blender_viewport_2zoom",
+            "img": fox,
+            "roi": [1050, 180, 230, 500],
+            "target": (375, 625),
+            "tol": 120,
+            "q": 'Locate "Viewport Display". Reply ONLY normalized x,y (0-1000):',
+        },
     ]
     return yn_cases, ground_cases
 
@@ -200,10 +246,14 @@ def main() -> int:
         print(f"=== VLM Eval: {args.model} | VRAM used: {summary['vram_used_mb']} MiB ===")
         print(f"YES/NO: {summary['yn_accuracy']} | FP: {false_pos} | Thinking-Leaks: {leaks}")
         for x in summary["yn"]:
-            print(f"  [{'OK' if x['ok'] else 'XX'}] {x['name']:26s} {x['ms']:6.1f} ms  pred={str(x['pred']):5s}  p_yes={x['p_yes']}  raw={x['text']!r}")
+            print(
+                f"  [{'OK' if x['ok'] else 'XX'}] {x['name']:26s} {x['ms']:6.1f} ms  pred={str(x['pred']):5s}  p_yes={x['p_yes']}  raw={x['text']!r}"
+            )
         print(f"Grounding: {summary['grounding_hits']}")
         for x in summary["grounding"]:
-            print(f"  [{'OK' if x['hit'] else 'XX'}] {x['name']:26s} {x['ms']:6.1f} ms  pt={x['pt']}  target={x['target']}  err={x['err_norm']}  raw={x['text']!r}")
+            print(
+                f"  [{'OK' if x['hit'] else 'XX'}] {x['name']:26s} {x['ms']:6.1f} ms  pt={x['pt']}  target={x['target']}  err={x['err_norm']}  raw={x['text']!r}"
+            )
     if not yn_results and not g_results:
         print("Error: 0 evaluation cases found (check --steps-dir)", file=__import__("sys").stderr)
         return 1

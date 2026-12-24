@@ -9,7 +9,7 @@ import socket
 import subprocess
 import time
 from pathlib import Path
-from typing import IO, Optional
+from typing import IO
 from urllib.parse import urlparse
 
 _LAUNCHER = Path(__file__).resolve().parent.parent / "fast-cu-llama"
@@ -34,9 +34,9 @@ class ModelServer:
     """One fast-cu server's share in the model server. Shares are file locks, so a server that crashes gives its share back too."""
 
     def __init__(self) -> None:
-        self._share: Optional[IO[str]] = None
+        self._share: IO[str] | None = None
         self._note = Path()
-        self._child: Optional[subprocess.Popen] = None  # kept, so that it can be reaped
+        self._child: subprocess.Popen | None = None  # kept, so that it can be reaped
 
     def start(self) -> None:
         """Start the model server unless one is there. One that somebody else started is used, but never stopped."""
@@ -50,7 +50,7 @@ class ModelServer:
             folder = _folder()
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
             self._note = folder / f"llama-{port}.pid"
-            share = open(folder / f"llama-{port}.lock", "w")
+            share = open(folder / f"llama-{port}.lock", "w")  # noqa: SIM115  (the lock lasts as long as the file is open)
             with open(folder / f"llama-{port}.start", "w") as starting:
                 fcntl.flock(starting, fcntl.LOCK_EX)  # two servers that start together must not both start a model
                 fcntl.flock(share, fcntl.LOCK_SH)
@@ -60,7 +60,12 @@ class ModelServer:
                 env = {"FAST_CU_LLAMA_HOST": host, "FAST_CU_LLAMA_PORT": str(port), **os.environ}
                 # Its own session: closing the terminal of this server must not end the model for the others.
                 self._child = subprocess.Popen(
-                    [str(_LAUNCHER)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, start_new_session=True
+                    [str(_LAUNCHER)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    start_new_session=True,
                 )
                 self._note.write_text(f"{self._child.pid} {_started(self._child.pid)}")
         except OSError:

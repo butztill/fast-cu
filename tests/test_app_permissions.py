@@ -16,7 +16,6 @@ from fast_cu.atspi_tree import TreeNode
 from fast_cu.policy import Denied, Policy
 from fast_cu.runtime import FastCuRuntime
 from fast_cu.settings import ASK, FREE, NEVER, Settings
-from test_core import setUpModule, tearDownModule  # noqa: F401  (keeps the tests away from the real desktop)
 
 KEEPASS = {"app_id": "org.keepassxc.KeePassXC", "x": 0, "y": 0, "w": 400, "h": 400}
 FIREFOX = {"app_id": "firefox", "x": 300, "y": 0, "w": 500, "h": 400, "active": True}
@@ -45,8 +44,12 @@ class TestSettingsFile(_SettingsFile):
             data = json.loads(settings.path().read_text())
             settings.path().write_text(json.dumps({**data, "apps": {"keepassxc": FREE}}))
 
-        for outside in (edit, lambda: settings.path().unlink(), lambda: settings.path().write_text("{"),
-                        lambda: settings.path().with_suffix(".key").unlink()):
+        for outside in (
+            edit,
+            lambda: settings.path().unlink(),
+            lambda: settings.path().write_text("{"),
+            lambda: settings.path().with_suffix(".key").unlink(),
+        ):
             settings.save(Settings({"keepassxc": NEVER}))
             outside()
             policy = Policy()
@@ -89,14 +92,29 @@ class TestLanding(unittest.TestCase):
         ui.set_cursor_provider(lambda: cursor)
         ui._get_cursor_seq = None
         ui._ensure_open = ui._ensure_rel_open = ui._ensure_pen_open = lambda: False
-        rt.table = [{"id": str(i), "stack": i, "shown": True, "target": True, "active": False, "caption": "", "pid": 0, "desktop": "", "parents": [], **w}
-                    for i, w in enumerate(windows)]
+        rt.table = [
+            {
+                "id": str(i),
+                "stack": i,
+                "shown": True,
+                "target": True,
+                "active": False,
+                "caption": "",
+                "pid": 0,
+                "desktop": "",
+                "parents": [],
+                **w,
+            }
+            for i, w in enumerate(windows)
+        ]
         active = next((w for w in rt.table if w["active"]), None)
-        for p in (patch("fast_cu.deps.window_table_kwin", side_effect=lambda: None if rt.table is None else (rt.table, 0.0)),
-                  patch("fast_cu.deps.list_windows_kwin", return_value=[]),
-                  patch("fast_cu.deps.active_window_kwin", return_value=active),
-                  patch("fast_cu.deps.is_fast_cu_window", side_effect=lambda w: w.get("pid") == OURS),
-                  patch("fast_cu.grounding.ocr_read_text", return_value={"text": text})):
+        for p in (
+            patch("fast_cu.deps.window_table_kwin", side_effect=lambda: None if rt.table is None else (rt.table, 0.0)),
+            patch("fast_cu.deps.list_windows_kwin", return_value=[]),
+            patch("fast_cu.deps.active_window_kwin", return_value=active),
+            patch("fast_cu.deps.is_fast_cu_window", side_effect=lambda w: w.get("pid") == OURS),
+            patch("fast_cu.grounding.ocr_read_text", return_value={"text": text}),
+        ):
             p.start()
             self.addCleanup(p.stop)
         return rt

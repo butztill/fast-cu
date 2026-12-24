@@ -21,130 +21,127 @@ import signal
 import subprocess
 import sys
 import threading
-from typing import Optional
 
 from . import kwin_bridge
 from .model_server import ModelServer
+from .quiet import debugging, ignored, quietly, setup_logging
 from .rpc import handle_jsonrpc, serve  # noqa: F401  (handle_jsonrpc: public name)
 from .runtime import FastCuRuntime
 from .safety_watchdog import run_watchdog
 
 
-def _spawn_overlay() -> Optional[subprocess.Popen]:
+def _spawn(module: str, *args: str) -> subprocess.Popen | None:
+    """Run another program of fast-cu. It gets no stdin and stdout, which belong to the MCP client."""
+    try:
+        command = [sys.executable, "-m", f"fast_cu.{module}", *args]
+        # Only with FAST_CU_DEBUG, because the client keeps what they write in its log.
+        stderr = None if debugging() else subprocess.DEVNULL
+        return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr)
+    except OSError:
+        ignored(f"start {module}")
+        return None
+
+
+def _spawn_overlay() -> subprocess.Popen | None:
     """Start the clickable status overlay pill alongside the MCP server."""
-    if os.environ.get("FAST_CU_NO_OVERLAY") == "1":
-        return None
-    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
-        return None
-    try:
-        return subprocess.Popen(
-            [sys.executable, "-m", "fast_cu.overlay"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=os.environ.copy(),
-        )
-    except Exception:
-        return None
+    has_screen = os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")
+    return _spawn("overlay") if has_screen and os.environ.get("FAST_CU_NO_OVERLAY") != "1" else None
 
 
-def _maybe_spawn_watchdog() -> Optional[subprocess.Popen]:
+def _maybe_spawn_watchdog() -> subprocess.Popen | None:
     """Start standalone GIL-free evdev safety watchdog process."""
-    if os.environ.get("FAST_CU_NO_TAKEOVER") == "1":
+    if "1" in (os.environ.get("FAST_CU_NO_TAKEOVER"), os.environ.get("FAST_CU_NO_WATCHDOG_PROC")):
         return None
-    if os.environ.get("FAST_CU_NO_WATCHDOG_PROC") == "1":
-        return None
-    try:
-        return subprocess.Popen(
-            [sys.executable, "-m", "fast_cu.safety_watchdog", "--pid", str(os.getpid())],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=os.environ.copy(),
-        )
-    except Exception:
-        return None
+    return _spawn("safety_watchdog", "--pid", str(os.getpid()))
 
 
 def _load_glib() -> None:
     """Before any thread starts: two threads that load GLib at the same time can see it half loaded."""
-    try:
+    with quietly("load GLib"):  # without it, capture and AT-SPI say what is missing
         from gi.repository import Gio, GLib  # noqa: F401
-    except Exception:
-        pass  # without it, capture and AT-SPI say what is missing
+
+
+def _warm(runtime: FastCuRuntime) -> None:
+    """Each first use would otherwise pay about 2 s (focus watcher, two uinput devices)."""
+    kwin_bridge.window_table_kwin()  # starts the focus watcher too
+    runtime.uinput._ensure_open()
+    if os.environ.get("FAST_CU_INPUT", "").strip().lower() == "eis":
+        runtime.eis.start(timeout_s=15.0)
+
+
+class _UserStop:
+    """Stops the running call when the user takes over (SIGUSR1, from the watchdog) or has a note."""
+
+    def __init__(self, runtime: FastCuRuntime) -> None:
+        self._runtime = runtime
+        self._took_over = threading.Event()
+        self._ended = threading.Event()
+
+    def start(self) -> None:
+        threading.Thread(target=self._work, name="fast-cu-sigusr1", daemon=True).start()
+        # Async-signal-safe: only set an Event; never acquire locks inside a signal handler.
+        signal.signal(signal.SIGUSR1, lambda _signum, _frame: self._took_over.set())
+
+    def end(self) -> None:
+        signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+        self._ended.set()
+        self._took_over.set()
+
+    def _work(self) -> None:
+        while not self._ended.is_set():
+            took_over = self._took_over.wait(timeout=0.1)
+            self._took_over.clear()
+            if took_over:
+                self._runtime.stop_for_user("the user took over")
+            elif self._runtime.user_wants_stop():
+                self._runtime.stop_for_user(self._runtime.safety.user_busy() or "the user has a note for you")
+
+
+def _interrupt(_signum: int, _frame: object) -> None:
+    raise KeyboardInterrupt
+
+
+def _end(process: subprocess.Popen | None) -> None:
+    if process is None or process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=1.5)
+    except subprocess.TimeoutExpired:
+        process.kill()
 
 
 def main() -> None:
+    setup_logging()
     _load_glib()
     runtime = FastCuRuntime()
-    watchdog_proc = _maybe_spawn_watchdog()
-    if os.environ.get("FAST_CU_NO_TAKEOVER") != "1" and watchdog_proc is None:
+    user_stop = _UserStop(runtime)
+    user_stop.start()  # before the watchdog, whose signal would end this process otherwise
+    watchdog = _maybe_spawn_watchdog()
+    if os.environ.get("FAST_CU_NO_TAKEOVER") != "1" and watchdog is None:
         threading.Thread(
-            target=run_watchdog, args=(os.getpid(),), kwargs={"on_takeover": lambda: runtime.stop_for_user("the user took over")},
-            name="fast-cu-takeover", daemon=True,
+            target=run_watchdog,
+            args=(os.getpid(),),
+            kwargs={"on_takeover": lambda: runtime.stop_for_user("the user took over")},
+            name="fast-cu-takeover",
+            daemon=True,
         ).start()
-    overlay_proc = _spawn_overlay()
+    overlay = _spawn_overlay()
     model = ModelServer()
     model.start()
-    def _warm() -> None:  # each first use would otherwise pay ~2 s (watcher, two uinput devices)
-        kwin_bridge.window_table_kwin()  # starts the focus watcher too
-        runtime.uinput._ensure_open()
-        if os.environ.get("FAST_CU_INPUT", "").strip().lower() == "eis":
-            runtime.eis.start(timeout_s=15.0)
-
-    threading.Thread(target=_warm, name="fast-cu-warm", daemon=True).start()
-
-    def _handle_sigterm(_signum, _frame) -> None:
-        raise KeyboardInterrupt()
-
-    release_event = threading.Event()
-    stop_release = threading.Event()
-
-    def _release_worker() -> None:
-        while not stop_release.is_set():
-            took_over = release_event.wait(timeout=0.1)
-            release_event.clear()
-            if took_over:
-                runtime.stop_for_user("the user took over")
-            elif runtime.user_wants_stop():
-                runtime.stop_for_user(runtime.safety.user_busy() or "the user has a note for you")
-
-    threading.Thread(target=_release_worker, name="fast-cu-sigusr1", daemon=True).start()
-
-    def _handle_sigusr1(_signum, _frame) -> None:
-        # Async-signal-safe: only set an Event; never acquire locks inside a signal handler.
-        release_event.set()
-
-    try:
-        signal.signal(signal.SIGTERM, _handle_sigterm)
-        if hasattr(signal, "SIGUSR1"):
-            signal.signal(signal.SIGUSR1, _handle_sigusr1)
-    except Exception:
-        pass
+    threading.Thread(target=_warm, args=(runtime,), name="fast-cu-warm", daemon=True).start()
+    signal.signal(signal.SIGTERM, _interrupt)
     try:
         # own file object: a reader thread blocked inside sys.stdin can abort the interpreter at exit
-        serve(runtime, open(sys.stdin.fileno(), "r", encoding="utf-8", errors="replace", closefd=False), sys.stdout)
+        with open(sys.stdin.fileno(), encoding="utf-8", errors="replace", closefd=False) as stdin:
+            serve(runtime, stdin, sys.stdout)
     except KeyboardInterrupt:
         pass
     finally:
-        try:
-            if hasattr(signal, "SIGUSR1"):
-                signal.signal(signal.SIGUSR1, signal.SIG_IGN)
-        except Exception:
-            pass
-        stop_release.set()
-        release_event.set()
+        user_stop.end()
         runtime.watchers.stop()
-        for proc in (watchdog_proc, overlay_proc):
-            if proc is not None and proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=1.5)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+        _end(watchdog)
+        _end(overlay)
         model.stop()
         runtime.capture.stop()
         runtime.eis.stop()

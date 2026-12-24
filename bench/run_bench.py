@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT))
 
 from fast_cu.atspi_tree import TreeNode, compute_tree_diff
 from fast_cu.grounding import find_text_in_image, ocr_extract_marks
+from fast_cu.policy import Policy
 from fast_cu.safety import SafetyGuard
 from fast_cu.server import FastCuRuntime
 from fast_cu.vision import compute_dirty_rect, crop_rect, encode_jpeg_base64, wait_until_settled
@@ -199,16 +200,11 @@ def bench_wait_until_settled() -> dict:
 
 def bench_atspi_tree_diff() -> dict:
     prev = [
-        TreeNode(key=f"0.{i}:push button:Item{i}", index=i, role="push button", name=f"Item {i}", states=["enabled"])
-        for i in range(300)
+        TreeNode(key=f"0.{i}:push button:Item{i}", index=i, role="push button", name=f"Item {i}", states=["enabled"]) for i in range(300)
     ]
     curr = list(prev)
-    curr[10] = TreeNode(
-        key=prev[10].key, index=10, role="push button", name="Item 10", states=["enabled", "focused"]
-    )
-    curr.append(
-        TreeNode(key="0.300:dialog:Save", index=300, role="dialog", name="Save", states=["enabled", "showing"])
-    )
+    curr[10] = TreeNode(key=prev[10].key, index=10, role="push button", name="Item 10", states=["enabled", "focused"])
+    curr.append(TreeNode(key="0.300:dialog:Save", index=300, role="dialog", name="Save", states=["enabled", "showing"]))
 
     full_json = json.dumps([n.to_compact("minimal") for n in curr])
     t0 = time.monotonic()
@@ -228,6 +224,7 @@ def bench_atspi_tree_diff() -> dict:
 def bench_safety_mid_batch_abort() -> dict:
     with tempfile.TemporaryDirectory() as td:
         rt = FastCuRuntime()
+        rt.policy = Policy(allow_unguarded=True)
         rt.safety = SafetyGuard(Path(td) / "PAUSE", Path(td) / "STATUS.json")
         executed = []
         orig_exec = rt.execute_step
@@ -242,7 +239,10 @@ def bench_safety_mid_batch_abort() -> dict:
         rt.execute_step = _wrapped  # type: ignore[method-assign]
         steps = [{"op": "sleep_ms", "ms": 1} if i < 2 else {"op": "click", "x": 10, "y": 10} for i in range(10)]
         t0 = time.monotonic()
-        out, _ = rt.handle_tool("cu_batch", {"steps": steps, "stop_on_error": True, "require_window": False, "unguarded_reason": "headless benchmark, input is faked"})
+        out, _ = rt.handle_tool(
+            "cu_batch",
+            {"steps": steps, "stop_on_error": True, "require_window": False, "unguarded_reason": "headless benchmark, input is faked"},
+        )
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
         return {
             "ok": (not out["ok"]) and len(executed) == 3 and executed[-1][2] is True,

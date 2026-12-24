@@ -14,7 +14,8 @@ dependencies = ["numpy", "opencv-python-headless", "pillow", "evdev"]
 
 [project.optional-dependencies]
 fast = ["orjson"]
-test = ["pytest"]
+test = ["pytest", "pytest-xdist"]
+dev = ["orjson", "pytest", "pytest-xdist", "ruff>=0.16,<0.17", "mypy>=2.3,<3"]  # other versions format and judge differently
 
 [project.scripts]
 fast-cu = "fast_cu.server:main"
@@ -28,3 +29,45 @@ fast_cu = ["eis_shim.c"]
 
 [tool.setuptools.dynamic]
 version = { attr = "fast_cu.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 140
+target-version = "py311"
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F",  # pycodestyle, pyflakes
+    "I",  # sorted imports
+    "B",  # likely bugs
+    "C4", "SIM", "UP",  # simpler, current Python
+    "C90",  # functions with too many branches
+    "RUF100",  # noqa comments that are no longer needed
+]
+ignore = [
+    "E501",  # the formatter wraps code; long texts for people and models stay on one line
+    "SIM105",  # try/except/pass is as clear as contextlib.suppress
+    "SIM108",  # a ternary is not always easier to read
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.per-file-ignores]
+"bench/*" = ["E402"]  # the repository is put on sys.path first
+"tests/*" = ["B023"]  # functions made in a loop are only called in the same round
+"fast_cu/overlay.py" = ["E402"]  # gi needs the versions before the import
+"fast_cu/settings_window.py" = ["E402"]
+
+[tool.mypy]
+packages = ["fast_cu"]
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+[[tool.mypy.overrides]]
+module = ["gi.*", "cairo", "evdev.*", "orjson", "sherpa_onnx.*"]
+ignore_missing_imports = true
+follow_imports = "skip"

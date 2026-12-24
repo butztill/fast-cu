@@ -23,6 +23,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 from . import settings
 from .accessibility import share_controls
 from .policy import Policy
+from .quiet import setup_logging
 from .safety import SafetyGuard
 
 APP_ID = "dev.fastcu.Settings"
@@ -30,7 +31,10 @@ IDLE_CLOSE_S = 120.0  # everything is saved already, and a forgotten window woul
 _LABELS = {settings.NEVER: "Nie anfassen", settings.ASK: "Immer nachfragen", settings.FREE: "Frei"}
 _STANDARD_MEANS = {settings.NEVER: "nie anfassen", settings.ASK: "nachfragen", settings.FREE: "frei", "": "bei Riskantem fragen"}
 _HELP = (
-    ("Standard", "Fragt vor Klicks auf Löschen, Senden, Bezahlen und Ähnliches, vor Strg+Enter und Umschalt+Entf. In Terminals, Mail und Chat vor jedem Enter, im Browser vor Enter auf heiklen Seiten."),
+    (
+        "Standard",
+        "Fragt vor Klicks auf Löschen, Senden, Bezahlen und Ähnliches, vor Strg+Enter und Umschalt+Entf. In Terminals, Mail und Chat vor jedem Enter, im Browser vor Enter auf heiklen Seiten.",
+    ),
     ("Immer nachfragen", "Wie Standard, und zusätzlich vor jedem Enter."),
     ("Frei", "Keine Rückfrage mehr in dieser App, auch nicht vor Löschen, Senden oder Bezahlen."),
     ("Nie anfassen", "Kein Klick und kein Tastendruck. Auf Bildschirmfotos kann der Agent das Fenster weiterhin sehen."),
@@ -108,7 +112,12 @@ class SettingsWindow(Gtk.ApplicationWindow):
         read = Gtk.Box(spacing=10)
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         text.pack_start(_label("Knöpfe und Schalter der Programme lesen"), False, False, 0)
-        text.pack_start(_label("Der Agent trifft besser. Schaltet dafür die Barrierefreiheit für alle Programme ein.", "detail", wrap=True), False, False, 0)
+        text.pack_start(
+            _label("Der Agent trifft besser. Schaltet dafür die Barrierefreiheit für alle Programme ein.", "detail", wrap=True),
+            False,
+            False,
+            0,
+        )
         read.pack_start(text, True, True, 0)
         self._controls = Gtk.Switch(valign=Gtk.Align.CENTER, active=self._settings.controls)
         self._controls.connect("notify::active", self._on_controls)
@@ -123,7 +132,7 @@ class SettingsWindow(Gtk.ApplicationWindow):
         self._search = Gtk.SearchEntry(placeholder_text="App suchen")
         self._search.connect("search-changed", lambda _w: self._list.invalidate_filter())
         page.pack_start(self._search, False, False, 0)
-        self._list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self._list: Gtk.ListBox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self._list.set_filter_func(self._visible_row)
         self._list.set_sort_func(self._order)
         self._list.set_placeholder(self._placeholder())
@@ -178,7 +187,11 @@ class SettingsWindow(Gtk.ApplicationWindow):
         row = Gtk.ListBoxRow(activatable=False)
         row.app, row.name = app, name
         box = Gtk.Box(spacing=10, margin=8)
-        image = Gtk.Image.new_from_gicon(icon, Gtk.IconSize.LARGE_TOOLBAR) if icon else Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.LARGE_TOOLBAR)
+        image = (
+            Gtk.Image.new_from_gicon(icon, Gtk.IconSize.LARGE_TOOLBAR)
+            if icon
+            else Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.LARGE_TOOLBAR)
+        )
         image.set_pixel_size(24)  # some themes only have larger ones
         box.pack_start(image, False, False, 0)
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
@@ -213,7 +226,9 @@ class SettingsWindow(Gtk.ApplicationWindow):
 
     def _ask_open_windows(self) -> None:
         try:
-            out = subprocess.run([sys.executable, "-m", "fast_cu.kwin_bridge"], capture_output=True, text=True, timeout=10, check=True).stdout
+            out = subprocess.run(
+                [sys.executable, "-m", "fast_cu.kwin_bridge"], capture_output=True, text=True, timeout=10, check=True
+            ).stdout
             windows = json.loads(out)
         except (OSError, ValueError, subprocess.SubprocessError):
             return
@@ -294,6 +309,7 @@ class SettingsWindow(Gtk.ApplicationWindow):
 
 
 def main() -> None:
+    setup_logging()
     GLib.set_prgname(APP_ID)  # the window's app_id on Wayland
     app = Gtk.Application(application_id=APP_ID)
     # a second start only raises the window that is already open
