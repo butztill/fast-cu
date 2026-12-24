@@ -13,7 +13,8 @@ from typing import Any, Optional
 
 import numpy as np
 
-from . import __version__, deps, grounding, kwin_bridge, look
+from . import __version__, controls, deps, grounding, kwin_bridge, look, settings
+from .accessibility import share_controls
 from .atspi_tree import AtSpiCache
 from .batch_helpers import window_hit
 from .capture import PipeWireFrameCache
@@ -42,6 +43,7 @@ _EDIT_KEYS = [key_names(c) for c in ("ctrl+a", "ctrl+v", "backspace", "delete", 
 _SEARCH_FIELD_TTL_S = 30.0
 _LOWER = 14  # pixels; the tip is then below a line of text and still inside its button
 _READ_W, _READ_H = look.SIZE  # around the pointer, to recognise the button under it
+_CONTROLS_MAX_S = 0.4  # programs that answer slowly are read only in part
 _USER_WAIT_S = 20.0  # then the call returns, because MCP clients give up on calls that take too long
 
 
@@ -54,6 +56,7 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         except ValueError:
             target_fps = 144
         self.capture = PipeWireFrameCache(target_fps=target_fps)
+        self._controls_shared = False
         self.atspi = AtSpiCache(self._element_bounds)
         self.uinput = UInputController()
         self.uinput.set_cursor_provider(deps.cursor_pos_kwin, deps.wait_cursor_pos_update)
@@ -514,6 +517,20 @@ class FastCuRuntime(ObserveMixin, ClickMixin, TextMixin, StepMixin, ToolMixin, B
         left, top = wins[0]["surface"][0] + box[0], wins[0]["surface"][1] + box[1]
         (x0, y0), (x1, y1) = self.uinput.to_capture(left, top), self.uinput.to_capture(left + box[2], top + box[3])
         return x0, y0, x1 - x0, y1 - y0
+
+    def visible_controls(self) -> list[controls.Control]:
+        """The visible buttons, boxes and fields of the active window, [] if its program does not tell them."""
+        if settings.load().controls and not self._controls_shared:
+            self._controls_shared = True  # once is enough, also if it fails
+            try:
+                share_controls(True)  # it does not outlive a logout
+            except Exception:
+                pass
+        win = self._active_window()
+        app = str(win.get("app_id") or "")
+        if not app or not self.atspi.available:
+            return []
+        return controls.from_nodes(self.atspi.snapshot(app_filter=app, pid=int(win.get("pid") or 0), max_nodes=1500, max_s=_CONTROLS_MAX_S, visible_only=True))
 
     def _cancel_check(self, epoch: Optional[int] = None):
         """Return a fast cancel predicate True on PAUSE or stale/cancelled epoch."""

@@ -96,6 +96,8 @@ The same window sets how long the agent waits after you used the mouse (3 second
 
 What counts is the window where a click, scroll, or the start or end of a drag lands, not only the active one: a visible password manager next to the browser is out of reach. A menu or dialog belongs to the window that opened it. Accessibility actions and bringing a window to the front are covered too. Moving the pointer across a window is not refused, and the agent can still see never-touch apps in screenshots.
 
+**Knöpfe und Schalter der Programme lesen** (off by default) lets `cu_goal` see the real buttons and switches of a program instead of guessing from the picture: it hits them more reliably and knows what is already switched on. For this it turns on accessibility for all programs of your session (`org.a11y.Status IsEnabled`), as a screen reader would, and again after each login once `cu_goal` runs.
+
 The agent cannot use the overlay or the settings window, and it holds still while you are in there. The window closes after 2 minutes without use. The settings lie in `~/.config/fast-cu/settings.json` (or `$FAST_CU_SETTINGS`) with a signature. If anything else edits or deletes that file, all input is refused until you open the settings and reset them. This stops an agent that edits the file with a shell or a text editor; it cannot stop a program that runs as you and forges the signature on purpose.
 
 ### Policy file

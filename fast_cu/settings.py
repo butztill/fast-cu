@@ -27,6 +27,7 @@ _TAMPERED = "the settings were changed outside the settings window; the user has
 class Settings:
     apps: dict[str, str] = field(default_factory=dict)  # app_id or desktop file name, lower case -> level
     quiet_s: float = QUIET_S  # the user counts as active until mouse and keyboard were quiet this long
+    controls: bool = False  # ask programs for their buttons and switches, see accessibility.py
     error: str = ""
 
 
@@ -78,7 +79,7 @@ def _read() -> Settings:
         apps = {str(k).lower(): v for k, v in data["apps"].items()}
         if not all(k and v in LEVELS for k, v in apps.items()):
             raise ValueError("unknown permission")
-        return Settings(apps, min(QUIET_RANGE[1], max(QUIET_RANGE[0], float(data["quiet_s"]))))
+        return Settings(apps, min(QUIET_RANGE[1], max(QUIET_RANGE[0], float(data["quiet_s"]))), data.get("controls") is True)
     except FileNotFoundError:
         return Settings(error=_TAMPERED)  # one of the two files was deleted
     except Exception as exc:
@@ -103,5 +104,5 @@ def save(settings: Settings) -> None:
     if len(key) < 32:
         key = secrets.token_bytes(32)
         _write(_key_path(), key)
-    data = {"apps": settings.apps, "quiet_s": settings.quiet_s}
+    data = {"apps": settings.apps, "quiet_s": settings.quiet_s, "controls": settings.controls}
     _write(path(), json.dumps({**data, "signature": _sign(data, key)}, indent=2, ensure_ascii=False).encode())

@@ -16,7 +16,7 @@ from typing import Any, Callable, Optional
 import cv2
 import numpy as np
 
-from . import grounding, local_vlm, policy, vision
+from . import controls, grounding, local_vlm, policy, vision
 
 _JSON_OBJ_RE = re.compile(r"\{[^{}]*\}")
 
@@ -54,11 +54,13 @@ _DONE_QUESTION = (
 _DONE_IF_CLAIMED = 0.2  # enough if the model says itself that it is done
 _LIKELY_DONE = 0.3  # enough when nothing works any more, or an action is about to be repeated
 _CLEARLY_DONE = 0.8  # enough to stop although the model has not said that it is done
+_MUST_FLIP = 0.68  # GUI-Owl-1.5-4B, 86 cases: at least 0.74 where a switch had to change, at most 0.62 where not
 _MAX_REVIEWS = 3  # looks back when the model is stuck or goes in circles; a rejected "done" has its own limit
 _MAX_READ_AREA = 0.4  # part of the picture that is read after a change; a whole new page takes too long and is seen anyway
 _MAX_ZOOM_PIXELS = 300_000
 _LINE_PAD = 250
 _FIELD_REACH = 40  # how far above or below a click its text cursor can be
+_SMALL_CHANGE = 0.02  # part of the picture
 _FRAME = 6  # thickest line that marks the field with the focus
 _MAX_NEW_TEXT = 160
 _CIRCLE_STEPS = 8  # how far back the same action on the same picture counts as going in circles
@@ -328,7 +330,7 @@ def _click_effect(before: np.ndarray, after: np.ndarray, x: int, y: int) -> str:
 
     A field with the focus has a thin frame, a text cursor, or both.
     """
-    if before.shape != after.shape or vision.count_changed_pixels(before, after, 12) > 0.02 * before.shape[0] * before.shape[1]:
+    if not _is_small_change(before, after):
         return ""
     boxes, _is_frame = _changed_parts(before, after)
     # The program may redraw the text around the field a little differently, so other changes do not matter here.
@@ -403,6 +405,11 @@ def _is_same_button(before: np.ndarray, now: np.ndarray, button: str) -> bool:
         return len(grounding.find_text_in_image(now, button)) <= len(grounding.find_text_in_image(before, button))
     except Exception:
         return True
+
+
+def _is_small_change(before: np.ndarray, after: np.ndarray) -> bool:
+    """True if hardly more than an entry changed, as when it is selected. A page that opened changes much more."""
+    return before.shape == after.shape and vision.count_changed_pixels(before, after, 12) <= _SMALL_CHANGE * before.shape[0] * before.shape[1]
 
 
 def _is_another_row(before: np.ndarray, button: str, beside: str, goal: str, by_text: bool) -> bool:
@@ -551,6 +558,8 @@ def run_local_goal(
     done_before: list[tuple[tuple, np.ndarray]] = []  # recent actions that changed the screen, with the picture before
     checked: Optional[tuple[np.ndarray, bool]] = None  # last picture checked against the goal, and the answer
     unnoticed: Optional[tuple[np.ndarray, float]] = None  # the same for _done_unnoticed, with how sure the model is
+    seen_controls: Optional[tuple[np.ndarray, list[controls.Control], bool]] = None  # last picture, its real controls, and whether to ask once more
+    pressed_control: Optional[controls.Control] = None  # the control that the last action clicked, until its effect has been looked at
     ocr_mode = os.environ.get("FAST_CU_GOAL_OCR", "").strip()
     need_words = False  # a click_text missed: show the model which words are readable
     previous: Optional[np.ndarray] = None  # picture of the last decision
@@ -577,6 +586,19 @@ def run_local_goal(
         if act["op"] in ("click_text", "type"):
             return f"{act['op']} {json.dumps(str(act.get('text', '')), ensure_ascii=False)}"
         return f"{act['op']} {act.get('combo')}" if act.get("combo") else act["op"]
+
+    def _controls(picture: np.ndarray) -> list[controls.Control]:
+        """The real controls on this picture, read once per picture. [] if the program does not tell them."""
+        nonlocal seen_controls
+        # An empty answer is asked for once more: programs may still be preparing the list.
+        if seen_controls is None or not seen_controls[1] and seen_controls[2] or _differs(seen_controls[0], picture):
+            again = seen_controls is None or _differs(seen_controls[0], picture)
+            try:
+                found = list(rt.visible_controls())
+            except Exception:
+                found = []
+            seen_controls = (picture, found, again)
+        return seen_controls[1]
 
     def _what(act: dict[str, Any], label: str = "", beside: str = "") -> str:
         """The action for the history. Without coordinates: small models click them again instead of looking for the next control."""
@@ -633,9 +655,18 @@ def run_local_goal(
             return False
         if unnoticed is None or _differs(unnoticed[0], picture):
             done_so_far = "\n".join(f"- {h}" for h in history[-8:])
+            if switches := controls.states(_controls(picture)):
+                done_so_far += f"\nSwitches now: {switches}"
             question = _DONE_QUESTION.format(goal=goal_text, done=done_so_far)
             unnoticed = (picture, _p_yes(question, jpeg_b64))
         return unnoticed[1] >= enough
+
+    def _must_flip(control: controls.Control, jpeg_b64: str) -> bool:
+        """Whether the goal needs a switch changed. The model often clicks a switch that is right already, but knows it when asked."""
+        name = control.name.replace('"', "'")
+        state, other = ("on", "off") if control.on else ("off", "on")
+        question = f'Goal: {goal_text}\nThe switch "{name}" is {state} now. To reach the goal, does it have to be turned {other}? Reply ONLY YES or NO:'
+        return _p_yes(question, jpeg_b64) >= _MUST_FLIP
 
     def _goal_reached(picture: np.ndarray, jpeg_b64: str) -> bool:
         """Strict yes/no question about the goal; anything unclear is a no. Asked once per picture."""
@@ -759,6 +790,14 @@ def run_local_goal(
                     extra_warning = _NOT_TYPED
                     done_before = done_before[:-1] if done_before and done_before[-1][0] == previous_sig else done_before
                 typed = False
+            if pressed_control is not None and pressed_control.on is not None and changed_since_check:
+                now = controls.same(_controls(work), pressed_control)
+                if now is not None and now.on != pressed_control.on:
+                    last_effect = f'"{now.name}" is now {"on" if now.on else "off"}'
+                    history.append(last_effect)
+            if pressed_control is not None and pressed_control.is_entry and changed_since_check and _is_small_change(previous, work) and controls.same(_controls(work), pressed_control):
+                extra_warning = extra_warning or f'"{pressed_control.name}" is only selected now. key enter opens it, key f2 renames it.'
+            pressed_control = None
             if effect == "field":
                 history.append(f"{acted_name} put the focus into an input field")
                 advice = "the input field has the focus now, so type the text that belongs into it"
@@ -813,17 +852,19 @@ def run_local_goal(
             label_block = f"\nVisible OCR labels: {labels_txt}" if labels_txt else ""
             warn_block = f"\nIMPORTANT: {extra_warning}\n" if extra_warning else "\n"
             advice_block = f"Next step found by checking the screen: {advice}\n" if advice else ""
-            controls = list(dict.fromkeys(a for a in achieved if a.startswith("click")))[-5:]
-            if controls and not warn_block.strip():
+            clicked = list(dict.fromkeys(a for a in achieved if a.startswith("click")))[-5:]
+            if clicked and not warn_block.strip():
                 # The first ending keeps the model from doing more than was asked. In lists it makes it forget the other rows.
                 rest = (
                     "Is everything the goal asks for done? Then reply done. Otherwise do only the part that is still missing, not these again."
-                    if '" beside "' not in controls[-1]
+                    if '" beside "' not in clicked[-1]
                     else "Do the part of the goal that is still missing."
                 )
-                warn_block = f"\nAlready done: {'; '.join(controls)}. {rest}\n"
+                warn_block = f"\nAlready done: {'; '.join(clicked)}. {rest}\n"
+            switches = controls.states(_controls(work))
+            switch_block = f"\nSwitches now: {switches}" if switches else ""
             user_prompt = (
-                f"Goal: {goal_text}\nStep {i + 1}/{max_n}.{label_block}\nRecent actions:\n{hist_txt}{warn_block}{advice_block}Next command:"
+                f"Goal: {goal_text}\nStep {i + 1}/{max_n}.{label_block}\nRecent actions:\n{hist_txt}{switch_block}{warn_block}{advice_block}Next command:"
             )
             try:
                 raw, vlm_ms, _ = _ask(user_prompt, enc["data_base64"], 512 if use_thinking else 64, timeout_s, use_thinking)
@@ -845,6 +886,8 @@ def run_local_goal(
                 }
 
             action = parse_agent_action(raw)
+            if action is None and (bare := re.fullmatch(r"click\s+(.+)", raw.strip(), re.IGNORECASE)) and controls.named(_controls(work), bare.group(1)):
+                action = {"op": "click_text", "text": bare.group(1)}  # a real control, only without quotes
             if action is None:
                 trace.append({"step": i, "vlm_ms": vlm_ms, "raw": raw[:120], "error": "invalid command"})
                 history.append(f"invalid reply: {raw[:60]}")
@@ -943,12 +986,31 @@ def run_local_goal(
 
             step_dict = _map_action_to_step(action, ox, oy, ww, wh)
             label = beside = ""
-            if op == "click" and ocr_mode != "0":
-                label, beside = _label_at(work, step_dict["x"] - ox, step_dict["y"] - oy)
+            control = None
+            if op == "click":
+                shown, x, y = _controls(work), step_dict["x"], step_dict["y"]
+                if (control := controls.at(shown, x, y) or controls.field_beside(shown, x, y)) is not None:
+                    control = controls.meant(shown, control, goal_text)
+                    if not controls.contains(control, x, y):
+                        step_dict["x"], step_dict["y"] = control.center  # just missed
+                if ocr_mode != "0":
+                    label, beside = _label_at(work, step_dict["x"] - ox, step_dict["y"] - oy)
+                if control is not None and control.name:
+                    label = control.name
             if op == "click_text" and action.get("beside"):
                 beside = str(action["beside"])
                 spot = _find_in_row(work, str(action.get("text", "")), beside)
                 step_dict = {"op": "click", "x": ox + spot[0], "y": oy + spot[1], "button": "left", "count": 1} if spot else {}
+            elif op == "click_text" and (shown := _controls(work)):
+                text = str(action.get("text", ""))
+                control, word = controls.named(shown, text), None
+                if (control is None or not control.is_one_line) and (found := grounding.find_text_in_image(work, text)):
+                    word = found[0].center[0] + ox, found[0].center[1] + oy
+                    control = controls.at(shown, *word) or controls.field_beside(shown, *word)
+                if control is not None:
+                    # In an open list the word is the target, not the middle of the list.
+                    x, y = word if word and controls.contains(control, *word) else control.center
+                    step_dict = {"op": "click", "x": x, "y": y, "button": "left", "count": 1}
             what = _what(action, label, beside)
 
             here = [k for k, (old_sig, before) in enumerate(done_before) if sig == old_sig and not _differs(before, work)]
@@ -998,7 +1060,33 @@ def run_local_goal(
                     )
                     continue
             # One lamp was asked for unless the goal gives a number.
-            too_often = len(key) == 1 and what in achieved and not re.search(r"\b\d{1,3}\b", re.sub(_QUOTED, "", goal_text))
+            needed = control is not None and control.flips and bool(control.name) and verify_done and _must_flip(control, enc["data_base64"])
+            if needed:
+                worked = False  # it got into the wrong state, so this click is no repeat
+            elif control is not None and control.flips and control.name and verify_done:
+                state, other = ("on", "off") if control.on else ("off", "on")
+                if _goal_reached(work, enc["data_base64"]):
+                    return _finished(i, _UNNOTICED, vlm_ms)
+                if (held := (control.role, control.name, control.on)) in repeat_held:
+                    trace.append({"step": i, "op": "stuck", "reason": "switch is right", "vlm_ms": vlm_ms})
+                    return {
+                        "ok": False,
+                        "status": "stuck",
+                        "reason": f'"{control.name}" is {state}, which looks right for this goal, so it was not turned {other}. Check the screen: the goal may be reached.',
+                        "steps_run": i + 1,
+                        "trace": trace,
+                        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                    }
+                repeat_held.add(held)
+                trace.append({"step": i, "action": action, "held_back": True, "vlm_ms": vlm_ms})
+                extra_warning = (
+                    f'"{control.name}" is {state} already, and a click would turn it {other}. Leave it as it is. '
+                    "Do the part of the goal that is still missing, or reply done."
+                )
+                continue
+            too_often = not needed and len(key) == 1 and what in achieved and not re.search(r"\b\d{1,3}\b", re.sub(_QUOTED, "", goal_text))
+            # The same text over and over helps nobody.
+            too_often = too_often or op == "type" and achieved.count(what) >= 2
             if (worked or next_row or sent_before) and (key not in repeat_held or risky or too_often):
                 if key in repeat_held:
                     trace.append({"step": i, "op": "stuck", "reason": "risky repeat", "vlm_ms": vlm_ms})
@@ -1037,8 +1125,9 @@ def run_local_goal(
             acted_at = time.monotonic()
             react_until = acted_at + (_REACT_S if res.get("ok") else 0.0)  # a refused or failed action has no effect to wait for
             acted_name = what
+            pressed_control = control if res.get("ok") else None
             typed = op == "type" and bool(res.get("ok"))
-            acted_place = clicked_at = (step_dict["x"] - ox, step_dict["y"] - oy) if op == "click" and res.get("ok") else None
+            acted_place = clicked_at = (step_dict["x"] - ox, step_dict["y"] - oy) if step_dict.get("op") == "click" and res.get("ok") else None
             need_words = op == "click_text" and not res.get("ok")
             # Brief reactive wait for a changed frame before the next VLM call
             changed = _wait_for_change(rt, work, seen_seq, eff_roi, max(0.05, float(settle_timeout_ms) / 1000.0), _stopped)

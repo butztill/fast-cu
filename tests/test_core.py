@@ -2538,7 +2538,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         # Ensure lazy full-frame conversion was NOT triggered
         self.assertIsNone(fr._image)
 
-    def _run_goal(self, model, on_step=None, review="", reviews=None, screen=(100, 120), goal_reached=None, first=None, **kwargs):
+    def _run_goal(self, model, on_step=None, review="", reviews=None, screen=(100, 120), goal_reached=None, first=None, must_flip=None, **kwargs):
         """Run cu_goal on a black screen. model(image) gives the next action, on_step(rt, step) plays the program.
 
         `review` is the model's reply whenever it checks its work; those questions are collected in `reviews`.
@@ -2561,6 +2561,8 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
 
         def _chat(_url, payload, **_kw):
             text = payload["messages"][-1]["content"][1]["text"]
+            if "have to be turned" in text:
+                return {"choices": [{"message": {"content": "YES" if must_flip(text) else "NO"}}]}, 1.0
             if "YES or NO" in text:
                 return {"choices": [{"message": {"content": "YES" if goal_reached(rt.capture.get_latest().image) else "NO"}}]}, 1.0
             if '"seen"' in text:
@@ -2836,6 +2838,124 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         with patch("fast_cu.agent_loop._is_another_row", return_value=False):
             res, _, _, _ = self._run_goal(lambda _image: next(clicks), _program, first=_list(), goal='Stop sharing "plan.pdf"')
         self.assertEqual((res["status"], files), ("stuck", ["song.mp3", "photo.png", "list.txt"]))
+
+    def _run_goal_with_switches(self, clicks, on, goal="Turn on Wi-Fi", **kwargs):
+        """Two switches in one window; the program tells their names, places and states."""
+        from unittest.mock import patch
+
+        from fast_cu.controls import Control
+
+        def _screen():
+            img = np.zeros((400, 800, 3), dtype=np.uint8)
+            for k, value in enumerate(on.values()):
+                img[100 + 100 * k : 120 + 100 * k, 100:120] = 255 if value else 90
+            return img
+
+        def _program(rt, step):
+            for k, name in enumerate(on):
+                if 100 <= step["x"] <= 120 and 100 + 100 * k <= step["y"] <= 120 + 100 * k:
+                    on[name] = not on[name]
+            rt.capture.inject_frame(_screen())
+
+        def _controls(_rt):
+            return [Control("check box", name, (100, 100 + 100 * k, 20, 20), value) for k, (name, value) in enumerate(on.items())]
+
+        with patch.object(FastCuRuntime, "visible_controls", _controls):
+            return self._run_goal(lambda _image: next(clicks), _program, first=_screen(), goal=goal, **kwargs)
+
+    def test_goal_hits_the_real_control_and_knows_its_state(self):
+        on = {"Wi-Fi": False, "Bluetooth": True}
+        clicks = iter([{"op": "click", "x": 162, "y": 275}, {"op": "stuck"}])  # 10 pixels beside the switch
+        _, steps, prompts, _ = self._run_goal_with_switches(clicks, on)
+        self.assertEqual((steps[0]["x"], steps[0]["y"]), (110, 110))
+        self.assertIn('Switches now: On: "Bluetooth". Off: "Wi-Fi".', prompts[0])
+        self.assertIn('"Wi-Fi" is now on', prompts[1])
+
+    def test_goal_leaves_a_switch_alone_that_is_right(self):
+        wifi_off = {"must_flip": lambda question: '"Wi-Fi" is off' in question, "goal_reached": lambda _image: False}
+        by_place, by_name = {"op": "click", "x": 137, "y": 275}, {"op": "click_text", "text": "wi-fi"}
+        for already_on, second in ((False, by_place), (False, by_name), (True, by_place)):
+            on = {"Wi-Fi": already_on, "Bluetooth": True}
+            res, steps, prompts, _ = self._run_goal_with_switches(iter([by_place] + [second] * 4), on, **wifi_off)
+            self.assertEqual((res["status"], len(steps), on["Wi-Fi"]), ("stuck", 0 if already_on else 1, True))
+            self.assertIn("Leave it as it is", prompts[-1])
+        # Nothing to do at all is a finished goal.
+        res, steps, _, _ = self._run_goal_with_switches(iter([by_place]), {"Wi-Fi": True}, **{**wifi_off, "goal_reached": lambda _image: True})
+        self.assertEqual((res["status"], steps), ("done", []))
+
+    def test_goal_may_turn_a_switch_back_that_ended_up_wrong(self):
+        on = {"Wi-Fi": True}
+        clicks = iter([{"op": "click", "x": 137, "y": 275}] * 2 + [{"op": "stuck"}] * 5)
+        self._run_goal_with_switches(clicks, on, must_flip=lambda _question: True, goal_reached=lambda _image: False)
+        self.assertTrue(on["Wi-Fi"])
+
+    def test_goal_does_not_type_the_same_text_over_and_over(self):
+        lines = []
+
+        def _editor(rt, step):
+            lines.append(step["text"])
+            img = np.zeros((400, 800, 3), dtype=np.uint8)
+            img[: 30 * len(lines)] = 200
+            rt.capture.inject_frame(img)
+
+        res, _, _, _ = self._run_goal(lambda _image: {"op": "type", "text": "Buy milk"}, _editor, screen=(400, 800), max_steps=12)
+        self.assertEqual((res["status"], len(lines)), ("stuck", 2))
+
+    def test_a_click_that_hits_the_next_row_is_meant_for_the_named_switch(self):
+        from fast_cu.controls import Control, meant
+
+        popup, history, far = (Control("check box", n, (100, y, 20, 20), False) for n, y in (("Show popup", 100), ("Show in history", 130), ("Play sound", 400)))
+        shown = [popup, history, far]
+        self.assertEqual(meant(shown, history, 'Turn on "Show popup"'), popup)
+        self.assertEqual(meant(shown, far, 'Turn on "Show popup"'), far)
+        self.assertEqual(meant(shown, history, "Turn on Show popup and Show in history"), history)
+
+    def test_goal_says_that_a_file_is_only_selected(self):
+        from unittest.mock import patch
+
+        from fast_cu.controls import Control
+
+        for changed_rows, selected in ((20, True), (300, False)):  # 300: its page has opened
+            def _program(rt, _step, rows=changed_rows):
+                img = np.zeros((400, 800, 3), dtype=np.uint8)
+                img[100 : 100 + rows, 100:300] = 200
+                rt.capture.inject_frame(img)
+
+            replies = iter([{"op": "click", "x": 187, "y": 275}, {"op": "stuck"}])
+            with patch.object(FastCuRuntime, "visible_controls", return_value=[Control("list item", "Photos", (100, 100, 200, 20))]):
+                _, _, prompts, _ = self._run_goal(lambda _image, r=replies: next(r), _program, screen=(400, 800))
+            self.assertEqual("key enter opens it" in prompts[1], selected)
+
+    def test_goal_clicks_the_word_in_an_open_list(self):
+        from unittest.mock import patch
+
+        from fast_cu.controls import Control
+        from fast_cu.grounding import OcrMatch
+
+        blue = OcrMatch("Blue", 1.0, 110, 160, 40, 20, 90.0)
+        with patch.object(FastCuRuntime, "visible_controls", return_value=[Control("menu", "Red", (100, 100, 80, 90))]), \
+             patch("fast_cu.agent_loop.grounding.find_text_in_image", return_value=[blue]):
+            replies = iter([{"op": "click_text", "text": "Blue"}, {"op": "stuck"}])
+            _, steps, _, _ = self._run_goal(lambda _image: next(replies), screen=(400, 800))
+        self.assertEqual((steps[0]["x"], steps[0]["y"]), (130, 170))
+
+    def test_a_click_on_a_label_is_meant_for_its_field(self):
+        from fast_cu.controls import Control, field_beside
+
+        place, save = Control("entry", "", (100, 100, 200, 24)), Control("button", "Save", (100, 140, 60, 24))
+        self.assertEqual(field_beside([place, save], 40, 110), place)
+        self.assertIsNone(field_beside([place, save], 40, 150))  # a button is not named by the text beside it
+        self.assertIsNone(field_beside([place, save], 40, 60))
+
+    def test_a_click_goes_to_a_close_control_only_if_it_is_clear_which(self):
+        from fast_cu.controls import Control, at
+
+        a, b = Control("button", "A", (100, 100, 50, 20)), Control("button", "B", (100, 126, 50, 20))
+        row = Control("list item", "Row", (0, 90, 400, 40))
+        self.assertEqual(at([a, b], 120, 92), a)
+        self.assertIsNone(at([a, b], 120, 123))  # between the two
+        self.assertIsNone(at([a, b], 120, 70))
+        self.assertEqual(at([row, a], 110, 110), a)
 
     def test_goal_understands_a_number_as_a_name(self):
         from fast_cu.agent_loop import parse_agent_action
