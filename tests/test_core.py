@@ -2570,7 +2570,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
                 return {"choices": [{"message": {"content": review}}]}, 1.0
             prompts.append(text)
             action = model(rt.capture.get_latest().image)
-            return {"choices": [{"message": {"content": json.dumps(action)}}]}, 1.0
+            return {"choices": [{"message": {"content": action if isinstance(action, str) else json.dumps(action)}}]}, 1.0
 
         t0 = time.monotonic()
         with patch.object(rt.safety, "check", return_value=None), patch.object(rt, "execute_step", side_effect=_execute):
@@ -2962,6 +2962,193 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
 
         self.assertEqual(parse_agent_action("click 2025"), {"op": "click_text", "text": "2025"})
         self.assertEqual(parse_agent_action("click 20 25")["op"], "click")
+
+    def _run_goal_on_folder(self, model, goal, on_click):
+        """A program with one folder. on_click(step) gives the height of what a step changes on the screen, 0 for nothing."""
+        from unittest.mock import patch
+
+        from fast_cu.controls import Control
+
+        state = {"open": False, "selected": False}
+
+        def _program(rt, step):
+            state["selected"] = state["selected"] or step["op"] == "click"
+            rows = on_click(step)
+            state["open"] = state["open"] or rows > 100
+            if rows:
+                img = np.zeros((400, 800, 3), dtype=np.uint8)
+                img[100 : 100 + rows, 100:300] = 200
+                rt.capture.inject_frame(img)
+
+        def _shown(_rt):
+            return [] if state["open"] else [Control("list item", "Fotos", (100, 100, 200, 20), selected=state["selected"])]
+
+        with patch.object(FastCuRuntime, "visible_controls", _shown):
+            return self._run_goal(model, _program, screen=(400, 800), goal=goal)
+
+    def test_goal_opens_a_folder_that_a_click_only_selects(self):
+        click = {"op": "click", "x": 187, "y": 275}
+        for selecting in (20, 0):  # 0: it was selected before, so nothing changes
+            replies = iter([click] + [{"op": "stuck"}] * 5)
+            _, steps, _, _ = self._run_goal_on_folder(lambda _image, r=replies: next(r), "Open the folder Fotos", lambda step, n=selecting: n if step["op"] == "click" else 300)
+            self.assertEqual([s.get("combo", s["op"]) for s in steps], ["click", "enter"])
+
+    def test_goal_presses_enter_only_where_it_is_needed(self):
+        for goal, rows in (("Open the folder Fotos", 300), ("Delete the folder Fotos", 20)):
+            replies = iter([{"op": "click", "x": 187, "y": 275}] + [{"op": "stuck"}] * 5)
+            _, steps, _, _ = self._run_goal_on_folder(lambda _image, r=replies: next(r), goal, lambda _step, n=rows: n)
+            self.assertEqual([s["op"] for s in steps], ["click"])
+
+    def test_goal_presses_no_enter_if_the_page_beside_the_list_has_opened(self):
+        import threading
+        from unittest.mock import patch
+
+        from fast_cu.controls import Control
+
+        def _program(rt, step):  # the entry is marked at once, its page follows, and the list stays
+            for delay_s, width in ((0, 300), (0.15, 700)):
+                img = np.zeros((400, 800, 3), dtype=np.uint8)
+                img[100 : 120 if width == 300 else 350, 100:width] = 200
+                threading.Timer(delay_s, rt.capture.inject_frame, [img]).start()
+
+        with patch.object(FastCuRuntime, "visible_controls", return_value=[Control("list item", "Sounds", (100, 100, 200, 20), selected=True)]):
+            replies = iter([{"op": "click", "x": 187, "y": 275}] + [{"op": "stuck"}] * 5)
+            _, steps, _, _ = self._run_goal(lambda _image: next(replies), _program, screen=(400, 800), goal="Open the page Sounds")
+        self.assertEqual([s["op"] for s in steps], ["click"])
+
+    def test_goal_opens_a_folder_whose_selection_shows_in_a_panel_too(self):
+        replies = iter([{"op": "click", "x": 187, "y": 275}] + [{"op": "stuck"}] * 5)
+        _, steps, _, _ = self._run_goal_on_folder(lambda _image: next(replies), "Open the folder Fotos", lambda step: 60 if step["op"] == "click" else 300)
+        self.assertEqual([s.get("combo", s["op"]) for s in steps], ["click", "enter"])  # 60 rows are 3.75 % of the picture
+
+    def test_goal_types_the_new_name_without_its_ending(self):
+        from unittest.mock import patch
+
+        from fast_cu.controls import Control
+
+        names = ["brief.txt", "other.txt"]
+
+        def _program(rt, step):
+            if step["op"] == "type":
+                names[0] = step["text"] + ".txt"
+            rt.capture.inject_frame(np.full((400, 800, 3), 0 if step["op"] == "type" else 60, dtype=np.uint8) if step["op"] != "click" else _selected)
+
+        _selected = np.zeros((400, 800, 3), dtype=np.uint8)
+        _selected[100:120, 100:300] = 200
+        with patch.object(FastCuRuntime, "visible_controls", lambda _rt: [Control("list item", n, (100, 100 + 40 * k, 200, 20)) for k, n in enumerate(names)]):
+            replies = iter([{"op": "click", "x": 187, "y": 275}])
+            res, steps, _, _ = self._run_goal(lambda _image: next(replies), _program, screen=(400, 800), goal="Rename the file brief.txt to letter.txt")
+        self.assertEqual([s.get("text", s.get("combo", s["op"])) for s in steps], ["click", "f2", "letter"])
+        self.assertEqual((res["status"], names), ("done", ["letter.txt", "other.txt"]))
+
+    def test_goal_prepares_renaming(self):
+        replies = iter([{"op": "click", "x": 187, "y": 275}] + [{"op": "stuck"}] * 5)
+        _, steps, prompts, _ = self._run_goal_on_folder(lambda _image: next(replies), "Rename the folder Fotos to Bilder", lambda step: 20 if step["op"] == "click" else 30)
+        self.assertEqual([s.get("combo", s["op"]) for s in steps], ["click", "f2"])
+        self.assertIn("Type the new name", prompts[1])
+
+    def test_goal_is_reached_when_the_title_names_the_folder(self):
+        from unittest.mock import patch
+
+        for selects, wanted in ((True, ["click", "enter"]), (False, ["click"])):
+            window = {"caption": "test"}
+
+            def _react(step, only_selects=selects, win=window):
+                if only_selects and step["op"] == "click":
+                    return 20
+                win["caption"] = "Fotos"
+                return 300
+
+            replies = iter([{"op": "click", "x": 187, "y": 275}])
+            with patch.object(FastCuRuntime, "_active_window", lambda _rt, win=window: dict(win)):
+                res, steps, _, _ = self._run_goal_on_folder(lambda _image, r=replies: next(r), "Open the folder Fotos", _react)
+            self.assertEqual((res["status"], [s.get("combo", s["op"]) for s in steps]), ("done", wanted))
+
+    def test_goal_stops_at_the_text_it_waits_for(self):
+        from unittest.mock import patch
+
+        def _program(rt, step):
+            rt.capture.inject_frame(np.full((400, 800, 3), 60 if step["op"] == "scroll" else 200, dtype=np.uint8))
+
+        def _words(picture, *_a, **_kw):
+            return [("56", 0, 0, 9, 9, 90.0)] if picture[0, 0, 0] == 200 else [("560", 0, 0, 9, 9, 90.0)]
+
+        goal = "Calculate 7 × 8 until the result 56 is shown"
+        for last, status in (({"op": "key", "combo": "enter"}, "done"), ({"op": "type", "text": "56"}, "stuck")):  # typed, it proves nothing
+            replies = iter([{"op": "scroll", "direction": "down"}, last] + [{"op": "stuck"}] * 5)
+            with patch("fast_cu.agent_loop._read_words", side_effect=_words):
+                res, steps, _, _ = self._run_goal(lambda _image, r=replies: next(r), _program, screen=(400, 800), goal=goal)
+            self.assertEqual((res["status"], len(steps)), (status, 2))
+
+    def test_what_a_goal_waits_for_and_renames(self):
+        from fast_cu.controls import awaited_text, new_name
+
+        for goal, text in (
+            ("Calculate 7 × 8, until the result 56 is shown", "56"), ("Wait until the display shows 56.", "56"), ('Wait until "Done" appears', "Done"),
+            ("Scroll until 5 items are shown", ""), ("Press next until 56 is shown and click OK", ""), ("Show 56", ""),
+        ):
+            self.assertEqual(awaited_text(goal), text, goal)
+        for goal, name in (("Rename the file plan.txt to todo.txt", "todo.txt"), ('Benenne "plan.txt" in "todo.txt" um', "todo.txt"), ("Open plan.txt", "")):
+            self.assertEqual(new_name(goal, "plan.txt"), name, goal)
+
+    def test_goal_presses_a_corrected_key_only_once(self):
+        from unittest.mock import patch
+
+        from fast_cu.controls import Control
+
+        keys = [Control("button", n, (300 + 90 * k, 100, 80, 50)) for k, n in enumerate(("Dividieren", "Multiplizieren"))]
+        divide, times = {"op": "click", "x": 425, "y": 312}, {"op": "click", "x": 537, "y": 312}
+        replies = iter([times, divide] + [{"op": "stuck"}] * 5)
+
+        def _program(rt, _step):
+            rt.capture.inject_frame(np.full((400, 800, 3), 60, dtype=np.uint8))
+
+        with patch.object(FastCuRuntime, "visible_controls", return_value=keys):
+            _, steps, prompts, _ = self._run_goal(lambda _image: next(replies), _program, screen=(400, 800), goal="Calculate 7 × 8")
+        self.assertEqual([(s["x"], s["y"]) for s in steps], [(430, 125)])
+        self.assertIn("is pressed already", prompts[2])
+
+    def test_what_counts_as_just_opening(self):
+        from fast_cu.controls import asks_to_open
+
+        for goal in ("Open the folder Fotos", 'Öffne den Ordner "Fotos"', "go to Fotos"):
+            self.assertTrue(asks_to_open(goal, "Fotos"), goal)
+        for goal in ("Rename Fotos", "Open the context menu of Fotos", "Open Dolphin and delete Fotos", "Open Fotos with Gwenview", "Open Fotos2"):
+            self.assertFalse(asks_to_open(goal, "Fotos"), goal)
+
+    def test_goal_presses_only_enter_if_the_text_is_there_already(self):
+        def _field(rt, step):
+            img = np.zeros((400, 800, 3), dtype=np.uint8)
+            img[: 60 if step["op"] == "type" else 200] = 200
+            rt.capture.inject_frame(img)
+
+        replies = iter([{"op": "type", "text": "todo"}, {"op": "type", "text": "todo", "submit": True}] + [{"op": "stuck"}] * 5)
+        _, steps, _, _ = self._run_goal(lambda _image: next(replies), _field, screen=(400, 800))
+        self.assertEqual([(s["op"], s.get("text", s.get("combo"))) for s in steps], [("type", "todo"), ("key", "enter")])
+
+    def test_goal_clicks_a_key_by_its_digit(self):
+        from unittest.mock import patch
+
+        from fast_cu.controls import Control
+
+        replies = iter(["click 8\nclick 8"] + [{"op": "stuck"}] * 5)
+        with patch.object(FastCuRuntime, "visible_controls", return_value=[Control("button", "Acht", (300, 100, 80, 50))]):
+            _, steps, _, _ = self._run_goal(lambda _image: next(replies), screen=(400, 800))
+        self.assertEqual((steps[0]["x"], steps[0]["y"]), (340, 125))
+
+    def test_calculator_keys_are_known_by_their_sign(self):
+        from fast_cu.atspi_tree import AtSpiCache, TreeNode
+        from fast_cu.controls import Control, meant, named
+
+        names = ["Sieben", "Acht", "Dividieren", "Multiplizieren", "Subtrahieren", "+/−", "Ist gleich"]
+        seven, eight, divide, times, minus, _, equals = keys = [Control("button", n, (90 * k, 0, 80, 50)) for k, n in enumerate(names)]
+        for text, key in (("8", eight), ("×", times), ("x", times), ("Mal", times), ("−", minus), ("=", equals), ("Sieben", seven), ("Neun", None)):
+            self.assertEqual(named(keys, text), key, text)
+        nodes = [TreeNode(key=n, index=k, role="button", name=n, text="", states=[], actions=[]) for k, n in enumerate(names)]
+        self.assertEqual([n.name for n in AtSpiCache().find_semantic("-", nodes=nodes)][:1], ["Subtrahieren"])
+        self.assertEqual(meant(keys, divide, "Calculate 7 × 8"), times)
+        self.assertEqual(meant(keys, divide, "Calculate 7 × 8 / 2"), divide)
+        self.assertEqual(meant(keys, divide, "Calculate 8 / 2"), divide)
 
     def test_goal_notices_that_typing_only_marked_a_button(self):
         def _program(rt, step):

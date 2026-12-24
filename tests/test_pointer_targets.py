@@ -9,6 +9,7 @@ import sys
 import tempfile
 import types
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -183,6 +184,53 @@ class TestVisibleControls(_PointerTest):
         self.assertEqual([(c.name, c.box) for c in found], [("OK", (1463, 100, 100, 30))])
 
 
+class TestClickByName(_PointerTest):
+    def pressed(self, op: str, text: str, *frames, others=(), app_id="kate") -> list[str]:
+        """The elements a click on `text` presses in a program with these windows."""
+        app = _Element("application", "Kate", children=frames)
+        coords = SimpleNamespace(CoordType=SimpleNamespace(WINDOW="window", SCREEN="screen"), StateType=_States(), get_desktop=lambda _i: _Element("desktop", "", children=[*others, app]))
+        window = _win(app_id, 0, 0, 800, 900, 1, pid=42, active=True, surface=[0, 0])
+        names: list[str] = []
+        with patch.object(self.rt.atspi, "_ensure_atspi", return_value=coords), \
+             patch.object(self.rt.atspi, "invoke_action", side_effect=lambda node, **_kw: names.append(node.key) or {"ok": True}), \
+             patch("fast_cu.deps.active_window_kwin", return_value=window), patch("fast_cu.deps.window_table_kwin", return_value=([window], 0.0)), \
+             patch("fast_cu.deps.find_text_in_image", return_value=[]):
+            if op == "click_text":
+                self.rt.handle_tool("cu_click_text", {"text": text, "require_window": "kate"})
+            else:
+                self.rt.handle_tool("cu_batch", {"steps": [{"op": op, "text": text}], "require_window": "kate"})
+        return names
+
+    def test_nothing_is_pressed_that_the_user_cannot_see(self):
+        def frame(*children, **kw):
+            return _Element("frame", "Notes", children=children, **kw)
+
+        closed_menu = _Element("menu", "File", showing=False, children=[_Element("menu item", "Save As...", showing=False)])
+        ok = _Element("push button", "OK")
+        for op in ("click_text", "smart_click"):
+            with self.subTest(op=op):
+                self.assertEqual(self.pressed(op, "Save", frame(closed_menu, active=True)), [])
+                self.assertEqual(self.pressed(op, "OK", frame(ok), frame(ok, active=True)), ["0.1.0:push button:OK"])
+                self.assertEqual(self.pressed(op, "OK", frame(ok), frame(active=True)), [])
+
+    def test_the_program_is_found_by_its_process(self):
+        frame = _Element("frame", "Notes", children=[_Element("push button", "OK")], active=True)
+        again = _Element("application", "Kate", pid=7, children=[_Element("frame", "Other", children=[_Element("push button", "OK")])])
+        for op in ("click_text", "smart_click"):
+            with self.subTest(op=op):  # the window says org.kde.kate, accessibility says Kate, and Kate runs twice
+                self.assertEqual(self.pressed(op, "OK", frame, others=[again], app_id="org.kde.kate"), ["1.0.0:push button:OK"])
+
+    def test_an_action_that_is_no_click_is_not_taken_for_one(self):
+        def node(*names):
+            did = []
+            actions = SimpleNamespace(get_n_actions=lambda: len(names), get_action_name=lambda i: names[i], do_action=lambda i: did.append(names[i]) or True)
+            return SimpleNamespace(raw_obj=SimpleNamespace(get_action_iface=lambda: actions)), did
+
+        for names, done in ((("SetFocus",), []), (("Increase", "Press"), ["Press"])):
+            element, did = node(*names)
+            self.assertEqual((self.rt.atspi.invoke_action(element, only_preferred=True)["ok"], did), (bool(done), done))
+
+
 class TestSharedControlsSetting(_PointerTest):
     def test_programs_are_asked_to_share_only_if_the_user_wants_it(self):
         with patch.object(self.rt, "_active_window", return_value={}), patch("fast_cu.runtime.share_controls", side_effect=OSError) as share:
@@ -317,6 +365,35 @@ class TestServe(unittest.TestCase):
         first, second = (json.loads(line) for line in out.getvalue().splitlines())
         self.assertEqual((first["id"], first["error"]["code"]), (1, -32602))
         self.assertEqual((second["id"], second["result"]), (2, {}))
+
+
+class TestModelServer(unittest.TestCase):
+    def test_the_last_user_stops_it_and_only_its_own(self):
+        from fast_cu import model_server
+
+        with tempfile.TemporaryDirectory() as folder:
+            launcher = Path(folder) / "launcher"
+            launcher.write_text("#!/bin/sh\nexec sleep 60\n")
+            launcher.chmod(0o700)
+            env = {"XDG_RUNTIME_DIR": folder, "FAST_CU_VLM_BACKEND": "llama", "FAST_CU_NO_AUTO_LLAMA": "0", "FAST_CU_VLM_URL": "http://127.0.0.1:1/v1"}
+            with patch.dict(os.environ, env), patch.object(model_server, "_LAUNCHER", launcher):
+                first, second, third = (model_server.ModelServer() for _ in range(3))
+                self.addCleanup(first.stop)
+                self.addCleanup(second.stop)
+                first.start()
+                second.start()
+                pid = second._running()
+                self.assertEqual((pid, second._child), (first._child.pid, None))
+                first.stop()
+                self.assertEqual(second._running(), pid)
+                second.stop()
+                first._child.wait(timeout=5)
+                with patch.object(model_server, "_listening", return_value=True):  # somebody else's
+                    third.start()
+                self.assertIsNone(third._child)
+                with patch("os.kill") as kill:
+                    third.stop()
+                kill.assert_not_called()
 
 
 if __name__ == "__main__":

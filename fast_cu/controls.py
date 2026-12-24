@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Iterable, Optional
 
@@ -14,6 +15,19 @@ _NEXT_ROW = 60
 _ONE_LINE = 60  # higher controls hold several things, such as an open list
 _LABEL_REACH = 150  # from the middle of a label to its field
 _MAX_LISTED = 12
+_BESIDE_KEY = 130  # from the middle of one calculator key to the next
+_OPERATORS = "+-×÷"
+# Calculators show a sign on the key but call it by a word, in the language of the desktop.
+_SPOKEN = {
+    "0": "null zero", "1": "eins one", "2": "zwei two", "3": "drei three", "4": "vier four", "5": "fünf five", "6": "sechs six",
+    "7": "sieben seven", "8": "acht eight", "9": "neun nine",
+    "+": "addieren add plus addition", "-": "subtrahieren subtract minus subtraktion subtraction",
+    "×": "multiplizieren multiply mal times multiplikation multiplication", "÷": "dividieren divide geteilt division", "=": "ist gleich|equals|equal|gleich",
+}
+_SIGN_OF = {word: sign for sign, words in _SPOKEN.items() for word in (words.split("|") if "|" in words else words.split())}
+_SAME_SIGN = {"−": "-", "–": "-", "*": "×", "x": "×", "·": "×", "⋅": "×", "/": "÷", ":": "÷"}
+_OPEN = r"(?:open|enter|go\s+(?:in)?to|öffnen?|gehe?\s+(?:in|zu))"
+_NOT_JUST_OPEN = r"(?:menu|men[üu]\w*|propert\w*|eigenschaft\w*|and|und|then|dann|with|mit|dialog|new|neu\w*)"
 
 
 @dataclass(frozen=True)
@@ -22,6 +36,7 @@ class Control:
     name: str
     box: tuple[int, int, int, int]  # x, y, w, h in the captured picture
     on: Optional[bool] = None  # None if it has no on/off state
+    selected: bool = False
 
     @property
     def is_field(self) -> bool:
@@ -55,7 +70,7 @@ def from_nodes(nodes: Iterable) -> list[Control]:
         if n.bounds is None or "showing" not in n.states or not (n.role in _CLICKABLE or editable) or n.role == "text" and not editable:
             continue
         on = bool({"checked", "pressed"} & set(n.states)) if n.role in _SWITCHES else None
-        found[Control(n.role, " ".join(n.name.split())[:60], tuple(n.bounds), on)] = None
+        found[Control(n.role, " ".join(n.name.split())[:60], tuple(n.bounds), on, "selected" in n.states)] = None
     return list(found)
 
 
@@ -79,7 +94,29 @@ def named(controls: list[Control], name: str) -> Optional[Control]:
     """The control with this name, None if there is none or more than one."""
     wanted = " ".join(name.split()).casefold()
     found = [c for c in controls if wanted and c.name.casefold() == wanted]
+    if not found and (key := sign(wanted)):
+        found = [c for c in controls if is_key(c.role, c.name, key)]
     return found[0] if len(found) == 1 else None
+
+
+def sign(text: str) -> str:
+    """The digit or sign that a text such as "8", "Acht" or "times" stands for, "" for other texts."""
+    text = " ".join(text.split()).casefold()
+    text = _SAME_SIGN.get(text, text)
+    return text if text in _SPOKEN else _SIGN_OF.get(text, "")
+
+
+def is_key(role: str, name: str, key: str) -> bool:
+    """True for the calculator key with this digit or sign."""
+    return "button" in role and sign(name) == key
+
+
+def asks_to_open(goal: str, name: str) -> bool:
+    """True if the goal is plainly to open this file or folder, not to do something else with it."""
+    if len(name) < 2:
+        return False
+    found = re.search(rf"\b{_OPEN}\b([^.,;:]*?)(?<!\w){re.escape(name)}(?!\w)(?:[\"'”“»«]*\s+(\w+))?", goal, re.IGNORECASE)
+    return found is not None and not any(re.search(rf"\b{_NOT_JUST_OPEN}\b", part or "", re.IGNORECASE) for part in found.groups())
 
 
 def field_beside(controls: list[Control], x: int, y: int) -> Optional[Control]:
@@ -93,8 +130,38 @@ def contains(control: Control, x: int, y: int) -> bool:
     return _distance(control, x, y) == 0
 
 
+def only_opens(goal: str, name: str) -> bool:
+    """True if opening this file or folder is the whole goal."""
+    whole = rf"\W*(?:please\s+|bitte\s+)?{_OPEN}\b[^.,;:]*?(?<!\w){re.escape(name)}\W*"
+    return asks_to_open(goal, name) and re.fullmatch(whole, goal, re.IGNORECASE) is not None
+
+
+def new_name(goal: str, name: str) -> str:
+    """The name that the goal wants this file to get, "" if it is not about renaming it."""
+    if len(name) < 2:
+        return ""
+    found = re.search(rf"\b(?:rename|benenne?|umbenennen)\b[^.,;:]*?(?<!\w){re.escape(name)}(?!\w)[\"'”“»«]*\s+(?:to|into|as|in|zu|nach)\s+[\"'“”„»«]*([^\s\"'“”»«]+)", goal, re.IGNORECASE)
+    return found.group(1).rstrip(".,;:!") if found else ""
+
+
+def awaited_text(goal: str) -> str:
+    """The number or quoted text whose appearance ends the goal, as in "until the result 56 is shown", "" if there is none."""
+    tail = re.search(r"\b(?:until|bis)\b(.*)$", goal, re.IGNORECASE | re.DOTALL)
+    if tail is None or re.search(r"\b(?:and|then|or|und|dann|oder)\b", re.sub(r'"[^"]*"', "", tail.group(1)), re.IGNORECASE):
+        return ""
+    text = r'(?:"([^"]+)"|(?<![\w.,])(\d+(?:[.,]\d+)*))'
+    shown = r"(?:(?:is|are)\s+)?(?:shown|displayed|visible|appears?|shows\s+up|erscheint|angezeigt|steht|zu\s+sehen)"
+    found = re.search(rf"{text}\s+{shown}\b", tail.group(1), re.IGNORECASE) or re.search(rf"\b(?:shows|displays|reads|says|zeigt)\s+{text}\W*$", tail.group(1), re.IGNORECASE)
+    return next((g for g in found.groups() if g), "") if found else ""
+
+
 def meant(controls: list[Control], hit: Control, goal: str) -> Control:
-    """The switch the goal names, if the click hit the one next to it: small models sometimes aim one row too low."""
+    """The switch or sign the goal names, if the click hit the one next to it: small models sometimes aim one row too low."""
+    if (key := sign(hit.name)) and key in _OPERATORS and "button" in hit.role:
+        signs = {s for word in re.findall(r"(?<=\d)\s*([^\w\s]|x)\s*(?=\d)|([^\W\d]+)", goal) for w in word if w and (s := sign(w)) and s in _OPERATORS}
+        wanted = [c for c in controls if len(signs) == 1 and is_key(c.role, c.name, *signs)]
+        near = len(wanted) == 1 and key not in signs and max(abs(a - b) for a, b in zip(hit.center, wanted[0].center)) <= _BESIDE_KEY
+        return wanted[0] if near else hit
     if not hit.flips:
         return hit
     text = goal.casefold()
