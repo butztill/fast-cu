@@ -12,10 +12,14 @@ import math
 import threading
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from typing import Any
+
+import numpy as np
 
 from . import deps
 from .batch_helpers import window_hit
+from .capture import CachedFrame
 from .vision import same_pixels
 
 CONDITION_KEYS = ("text", "gone", "vlm", "changed", "color", "window")
@@ -28,11 +32,33 @@ _PATIENT_GAP_S = 0.15  # rules that may run for hours look at most this often, a
 _CHANGED_GAP_S = 1.0  # a rule on `changed` that fires repeatedly reports at most this often
 
 
+@dataclass
+class _Watcher:
+    window: str
+    when: dict
+    then: list | None
+    until: float
+    left: float  # how often it may still fire
+    base: CachedFrame | None  # what `changed` compares with
+    patient: bool  # runs for long, so it looks less often
+    added: float = field(default_factory=time.time)
+    armed: bool = True  # False while the same occurrence is still there
+    seen: np.ndarray | None = None  # pixels of the last check
+    win_id: Any = None  # the window it stays with
+    rect: list[int] | None = None
+    next: float = 0.0  # no check before
+    seq: int = -1
+    disturbed: float = 0.0  # when its window was last hidden or inactive
+    settled: float = 0.0
+    still: tuple[float, float, np.ndarray] | None = None  # (disturbed at, unchanged since, pixels)
+    state: str = "starting"
+
+
 class Watchers:
     def __init__(self, rt: Any, active_window: Any) -> None:
         self._rt = rt
         self._active_window = active_window
-        self._items: dict[str, dict] = {}
+        self._items: dict[str, _Watcher] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.events: list[dict] = []
@@ -62,26 +88,8 @@ class Watchers:
             fires = max(1, min(10, fires))
         elif fires <= 0:
             fires = math.inf
-        self._items[name] = {
-            "window": window.strip(),
-            "when": when,
-            "then": then,
-            "until": time.monotonic() + ttl,
-            "added": time.time(),
-            "left": fires,
-            "armed": True,
-            "base": frame,
-            "seen": None,
-            "win_id": None,
-            "rect": None,
-            "next": 0.0,
-            "seq": -1,
-            "disturbed": 0.0,
-            "settled": 0.0,
-            "still": None,
-            "patient": ttl > 600,
-            "state": "starting",
-        }
+        now = time.monotonic()
+        self._items[name] = _Watcher(window.strip(), when, then, until=now + ttl, left=fires, base=frame, patient=ttl > 600)
         self._publish()
         if self._thread is None or not self._thread.is_alive():
             self._stop.clear()
@@ -90,7 +98,7 @@ class Watchers:
         return {"ok": True, "watching": name, "ttl_s": _finite(ttl), "max_fires": _finite(fires), "background": not then}
 
     def remove(self, name: str = "", acting_only: bool = False) -> dict:
-        removed = [n for n, w in list(self._items.items()) if (not name or n == name) and (w["then"] or not acting_only)]
+        removed = [n for n, w in list(self._items.items()) if (not name or n == name) and (w.then or not acting_only)]
         for n in removed:
             self._items.pop(n, None)
         self._publish()
@@ -101,10 +109,10 @@ class Watchers:
         return [
             {
                 "name": n,
-                "require_window": w["window"],
-                "fires_left": _finite(w["left"]),
-                "ttl_s": _finite(round(w["until"] - now) if w["until"] < math.inf else math.inf),
-                "state": w["state"],
+                "require_window": w.window,
+                "fires_left": _finite(w.left),
+                "ttl_s": _finite(round(w.until - now) if w.until < math.inf else math.inf),
+                "state": w.state,
             }
             for n, w in list(self._items.items())
         ]
@@ -169,7 +177,7 @@ class Watchers:
 
     def tick(self) -> None:
         if (stopped := self._rt.safety.rules_stopped_at()) > 0:
-            for name in [n for n, w in list(self._items.items()) if w["added"] < stopped]:
+            for name in [n for n, w in list(self._items.items()) if w.added < stopped]:
                 self._end(name, ok=False, stopped_by_user=True)
         for name, w in list(self._items.items()):
             try:
@@ -182,16 +190,16 @@ class Watchers:
         self._publish()
         self._event(name, **event)
 
-    def _find_window(self, w: dict, table: Sequence[dict]) -> dict | None:
+    def _find_window(self, w: _Watcher, table: Sequence[dict]) -> dict | None:
         """The window a background watcher looks at. It stays with one window: two may match, and their order changes."""
-        hits = [t for t in table if t.get("target", True) and window_hit(w["window"], t)]
-        win = next((t for t in hits if t["id"] == w["win_id"]), None)
+        hits = [t for t in table if t.get("target", True) and window_hit(w.window, t)]
+        win = next((t for t in hits if t["id"] == w.win_id), None)
         if win is None and hits:
             win = max(hits, key=lambda t: (bool(t["active"]), bool(t["shown"]), t["stack"]))
-            w["win_id"], w["seen"], w["base"] = win["id"], None, None
+            w.win_id, w.seen, w.base = win["id"], None, None
         return win
 
-    def _background_view(self, w: dict, table: Sequence[dict], frame: Any) -> tuple[dict | None, str]:
+    def _background_view(self, w: _Watcher, table: Sequence[dict], frame: Any) -> tuple[dict | None, str]:
         """The condition placed on its window, or (None, why it cannot be read now)."""
         rt = self._rt
         win = self._find_window(w, table)
@@ -208,9 +216,9 @@ class Watchers:
         rect = rect_of(win)
         if rect is None:
             return None, "window outside the captured screen"
-        if rect != w["rect"]:  # moved or resized: the old picture is no comparison for `changed`
-            w["rect"], w["seen"], w["base"] = rect, None, None
-        when = _place(w["when"], rect)
+        if rect != w.rect:  # moved or resized: the old picture is no comparison for `changed`
+            w.rect, w.seen, w.base = rect, None, None
+        when = _place(w.when, rect)
         if not win["active"]:
             x, y, width, height = when["roi"]
             for other in table:
@@ -226,103 +234,125 @@ class Watchers:
         return when, "watching" if win["active"] else "watching in the background"
 
     @staticmethod
-    def _settled(w: dict, since: float, now: Any, started: float) -> bool:
+    def _settled(w: _Watcher, since: float, now: Any, started: float) -> bool:
         """False while the picture may still be animating after the window came into view or moved at `since`."""
-        if w["settled"] < since and started - since < _STILL_MAX_S:
-            still = w["still"]
+        if w.settled < since and started - since < _STILL_MAX_S:
+            still = w.still
             if still is None or still[0] != since or not same_pixels(still[2], now):
-                w["still"] = (since, started, now)
+                w.still = (since, started, now)
                 return False
             if started - still[1] < _STILL_S:
                 return False
-        w["settled"], w["still"] = max(w["settled"], since), None
+        w.settled, w.still = max(w.settled, since), None
         return True
 
-    def _check(self, name: str, w: dict) -> None:
-        rt = self._rt
+    def _check(self, name: str, w: _Watcher) -> None:
         started = time.monotonic()
-        if started > w["until"]:
+        if started > w.until:
             return self._end(name, ok=True, expired=True)
-        if rt.safety.is_paused():
-            w["state"] = "paused"
+        if (frame := self._frame_for(w, started)) is None:
             return
-        if started < w["next"]:
+        layout = None if w.then else deps.window_table_kwin()
+        if layout is not None and started - layout[1] < _LAYOUT_SETTLE_S:
             return
-        if w["then"] and rt.safety.user_busy():
-            w["state"] = "waiting for the user"
+        when = self._condition_now(w, layout, frame)
+        if when is None:
+            w.disturbed = started
             return
-        frame = rt.capture.get_latest()
-        if frame is None:
-            w["state"] = "no live screen"
-            rt._maybe_autostart_stream()  # the stream ended; retried at most every 15 s
+        if w.base is not None and (w.base.width, w.base.height) != (frame.width, frame.height):
+            w.base = None
+        since = max(w.disturbed, layout[1] if layout is not None else 0.0)
+        if not self._has_news(w, when, frame, since, started):
             return
-        layout = None if w["then"] else deps.window_table_kwin()
-        if layout is not None:
-            if started - layout[1] < _LAYOUT_SETTLE_S:
-                return
-            when, w["state"] = self._background_view(w, layout[0], frame)
-            if when is None:
-                w["disturbed"] = started
-                return
-        else:
-            if not window_hit(w["window"], self._active_window()):
-                w["state"] = "waiting for its window to be active"
-                w["disturbed"] = started
-                return
-            w["state"] = "watching"
-            when = rt._in_window(w["when"])
-        if w["base"] is None or (w["base"].width, w["base"].height) != (frame.width, frame.height):
-            w["base"] = None
-        since = max(w["disturbed"], layout[1] if layout is not None else 0.0)
-        if w["settled"] >= since and frame.seq == w["seq"] and w["seen"] is not None and when.get("window") is None:
-            return  # no new picture since the last check
-        now = frame.native_crop(when.get("roi"))  # converting to RGB costs more than comparing
-        if not self._settled(w, since, now, started):
-            return
-        if w["base"] is None:
-            w["base"] = frame
-        w["seq"] = frame.seq
-        if w["patient"]:
-            w["next"] = started + _PATIENT_GAP_S
-        if w["seen"] is not None and when.get("window") is None and same_pixels(w["seen"], now):
-            return  # same pixels: nothing new to read
-        w["seen"] = now
-        met = rt._expect_met(when, w["base"], frame)[0]
-        if w["patient"]:  # may run for hours: spend at most a quarter of the time reading
-            w["next"] = max(w["next"], time.monotonic() + 3.0 * (time.monotonic() - started))
+        met = self._rt._expect_met(when, w.base, frame)[0]
+        if w.patient:  # may run for hours: spend at most a quarter of the time reading
+            w.next = max(w.next, time.monotonic() + 3.0 * (time.monotonic() - started))
         if not met:
-            w["armed"] = True
-            return
-        if not w["armed"]:
-            return  # still the same occurrence
-        if layout is not None and w["state"] != "watching":
-            time.sleep(0.15)  # a window that just slid in front may be in the picture before KWin tells us
+            w.armed = True
+        elif w.armed and self._is_certain(w, layout, started):  # else it is still the same occurrence
+            self._fire(name, w, when, frame)
+
+    def _frame_for(self, w: _Watcher, now: float) -> CachedFrame | None:
+        """The picture to look at, None if this is no moment to look."""
+        if self._rt.safety.is_paused():
+            w.state = "paused"
+            return None
+        if now < w.next:
+            return None
+        if w.then and self._rt.safety.user_busy():
+            w.state = "waiting for the user"
+            return None
+        frame = self._rt.capture.get_latest()
+        if frame is None:
+            w.state = "no live screen"
+            self._rt._maybe_autostart_stream()  # the stream ended; retried at most every 15 s
+        return frame
+
+    def _condition_now(self, w: _Watcher, layout: tuple[Sequence[dict], float] | None, frame: CachedFrame) -> dict | None:
+        """The condition placed on its window as it is now, None if it cannot be read there."""
+        if layout is not None:
+            when, w.state = self._background_view(w, layout[0], frame)
+            return when
+        if not window_hit(w.window, self._active_window()):
+            w.state = "waiting for its window to be active"
+            return None
+        w.state = "watching"
+        return self._rt._in_window(w.when)
+
+    def _has_news(self, w: _Watcher, when: dict, frame: CachedFrame, since: float, now: float) -> bool:
+        """Whether there is something to read that was not there at the last check."""
+        seen = w.seen if when.get("window") is None else None  # the title can change without the picture
+        if w.settled >= since and frame.seq == w.seq and seen is not None:
+            return False  # no new picture since the last check
+        pixels = frame.native_crop(when.get("roi"))  # converting to RGB costs more than comparing
+        if not self._settled(w, since, pixels, now):
+            return False
+        if w.base is None:
+            w.base = frame
+        w.seq = frame.seq
+        if w.patient:
+            w.next = now + _PATIENT_GAP_S
+        if seen is not None and same_pixels(seen, pixels):
+            return False
+        w.seen = pixels
+        return True
+
+    @staticmethod
+    def _is_certain(w: _Watcher, layout: tuple[Sequence[dict], float] | None, now: float) -> bool:
+        """False if something else may be in the picture: a window that just slid in front, or the lock screen."""
+        if layout is not None and w.state != "watching":
+            time.sleep(0.15)  # it may be in the picture before KWin tells us
             again = deps.window_table_kwin()
             if again is None or again[1] != layout[1]:
-                w["seen"] = None
-                return
+                w.seen = None
+                return False
         if deps.screen_locked():
-            w["state"], w["seen"], w["disturbed"] = "screen locked", None, started
-            return
-        w["left"] -= 1
-        res: dict = {"ok": True}
-        if w["then"]:
-            busy, rt._busy = rt._busy, True  # so moving the physical mouse still takes over
-            rt.safety.write_status("watch", name, busy=True)
-            try:
-                with rt.recorder:  # a reaction, not part of the task at hand
-                    res = rt.handle_tool("cu_batch", {"steps": w["then"], "require_window": w["window"], "wait_settled": False})[0]
-            finally:
-                rt._busy = busy
-                rt.safety.write_status("watch", name, busy=busy)
-        w["base"] = frame
-        w["armed"] = bool(when.get("changed"))  # every change is a new occurrence; anything else has to go away first
-        if w["armed"]:
-            w["next"] = time.monotonic() + _CHANGED_GAP_S
+            w.state, w.seen, w.disturbed = "screen locked", None, now
+            return False
+        return True
+
+    def _fire(self, name: str, w: _Watcher, when: dict, frame: CachedFrame) -> None:
+        w.left -= 1
+        res = self._react(name, w) if w.then else {"ok": True}
+        w.base = frame
+        w.armed = bool(when.get("changed"))  # every change is a new occurrence; anything else has to go away first
+        if w.armed:
+            w.next = time.monotonic() + _CHANGED_GAP_S
         self._event(name, fired=True, ok=bool(res.get("ok")), **({"error": res["error"]} if res.get("error") else {}))
-        if w["left"] <= 0 or not res.get("ok"):
+        if w.left <= 0 or not res.get("ok"):
             self._items.pop(name, None)
             self._publish()
+
+    def _react(self, name: str, w: _Watcher) -> dict:
+        rt = self._rt
+        busy, rt._busy = rt._busy, True  # so moving the physical mouse still takes over
+        rt.safety.write_status("watch", name, busy=True)
+        try:
+            with rt.recorder:  # a reaction, not part of the task at hand
+                return rt.handle_tool("cu_batch", {"steps": w.then, "require_window": w.window, "wait_settled": False})[0]
+        finally:
+            rt._busy = busy
+            rt.safety.write_status("watch", name, busy=busy)
 
 
 def _finite(v: float) -> float | None:

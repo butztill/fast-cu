@@ -131,7 +131,7 @@ class TestWaitAndWatch(unittest.TestCase):
     def _look(self, rt, shade):
         rt.capture.inject_frame(np.full((100, 100, 3), shade, dtype=np.uint8))
         for w in rt.watchers._items.values():
-            w["next"] = 0.0  # no waiting between checks in tests
+            w.next = 0.0  # no waiting between checks in tests
         rt.watchers.tick()
 
     def test_reporting_rule_watches_in_the_background(self):
@@ -250,7 +250,7 @@ class TestWaitAndWatch(unittest.TestCase):
             self._look(rt, 1)
             win["shown"], rt.layout_at = True, time.monotonic() - 3.5  # a window that never stands still is not held back for ever
             if not then:
-                rt.watchers._items["w"]["disturbed"] = 0.0
+                rt.watchers._items["w"].disturbed = 0.0
                 self._look(rt, 220)
                 self.assertEqual(len(rt.watchers.events), 2)
 
@@ -259,13 +259,13 @@ class TestWaitAndWatch(unittest.TestCase):
         self._desktop(rt, {"app_id": "konsole"})
         rt.handle_tool("cu_watch", {"name": "w", "require_window": "konsole", "when": {"text": "x"}, "ttl_s": 0})
         rt.capture.inject_raw_frame(np.zeros((100, 100, 4), dtype=np.uint8))
-        rt.watchers._items["w"]["base"] = None
+        rt.watchers._items["w"].base = None
         rt.watchers.tick()
-        rt.watchers._items["w"]["next"] = 0.0
+        rt.watchers._items["w"].next = 0.0
         with patch("fast_cu.watch.same_pixels", side_effect=AssertionError("compared again")):
             rt.watchers.tick()
         rt.capture.inject_raw_frame(np.zeros((100, 100, 4), dtype=np.uint8))  # something redrew, same picture here
-        rt.watchers._items["w"]["next"] = 0.0
+        rt.watchers._items["w"].next = 0.0
         rt.watchers.tick()
         self.assertIsNone(rt.capture.get_latest()._image)  # the whole desktop was not converted
 

@@ -199,6 +199,20 @@ class TestElementPositions(_PointerTest):
             nodes = self.rt.atspi.snapshot()
         return next(n.bounds for n in nodes if n.name == "Open")
 
+    def test_a_dialog_is_not_left_out_for_the_big_window_behind_it(self):
+        rows = [_Element("button", f"Row {i}") for i in range(20)]
+        big = _Element("frame", "Library", children=rows)
+        dialog = _Element("dialog", "Delete?", children=[_Element("button", "Cancel")], active=True)
+        atspi = SimpleNamespace(
+            CoordType=SimpleNamespace(WINDOW="window"),
+            StateType=_States(),
+            get_desktop=lambda _i: _Element("desktop", "", children=[_Element("application", "app", children=[big, dialog])]),
+        )
+        with patch.object(self.rt.atspi, "_ensure_atspi", return_value=atspi):
+            names = [n.name for n in self.rt.atspi.snapshot(max_nodes=10)]
+            self.assertEqual(names[:3], ["Delete?", "Cancel", "Library"])
+            self.assertEqual([n.name for n in self.rt.atspi.snapshot(visible_only=True)], ["Delete?", "Cancel"])
+
     def test_position_is_the_window_plus_the_place_in_it(self):
         self.assertEqual(self.bounds(), (1463, 100, 100, 30))
         self.assertEqual(self.bounds(("gtk", "3.24.43")), (1463, 100, 100, 30))
