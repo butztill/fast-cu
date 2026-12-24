@@ -2570,7 +2570,7 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
                 return {"choices": [{"message": {"content": review}}]}, 1.0
             prompts.append(text)
             action = model(rt.capture.get_latest().image)
-            return {"choices": [{"message": {"content": json.dumps(action)}}]}, 1.0
+            return {"choices": [{"message": {"content": action if isinstance(action, str) else json.dumps(action)}}]}, 1.0
 
         t0 = time.monotonic()
         with patch.object(rt.safety, "check", return_value=None), patch.object(rt, "execute_step", side_effect=_execute):
@@ -2962,6 +2962,84 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
 
         self.assertEqual(parse_agent_action("click 2025"), {"op": "click_text", "text": "2025"})
         self.assertEqual(parse_agent_action("click 20 25")["op"], "click")
+
+    def _run_goal_on_folder(self, model, goal, on_click):
+        """A program with one folder. on_click(step) gives the height of what a step changes on the screen, 0 for nothing."""
+        from unittest.mock import patch
+
+        from fast_cu.controls import Control
+
+        state = {"open": False, "selected": False}
+
+        def _program(rt, step):
+            state["selected"] = state["selected"] or step["op"] == "click"
+            rows = on_click(step)
+            state["open"] = state["open"] or rows > 100
+            if rows:
+                img = np.zeros((400, 800, 3), dtype=np.uint8)
+                img[100 : 100 + rows, 100:300] = 200
+                rt.capture.inject_frame(img)
+
+        def _shown(_rt):
+            return [] if state["open"] else [Control("list item", "Fotos", (100, 100, 200, 20), selected=state["selected"])]
+
+        with patch.object(FastCuRuntime, "visible_controls", _shown):
+            return self._run_goal(model, _program, screen=(400, 800), goal=goal)
+
+    def test_goal_opens_a_folder_that_a_click_only_selects(self):
+        click = {"op": "click", "x": 187, "y": 275}
+        for selecting in (20, 0):  # 0: it was selected before, so nothing changes
+            replies = iter([click] + [{"op": "stuck"}] * 5)
+            _, steps, _, _ = self._run_goal_on_folder(lambda _image, r=replies: next(r), "Open the folder Fotos", lambda step, n=selecting: n if step["op"] == "click" else 300)
+            self.assertEqual([s.get("combo", s["op"]) for s in steps], ["click", "enter"])
+
+    def test_goal_presses_enter_only_where_it_is_needed(self):
+        for goal, rows in (("Open the folder Fotos", 300), ("Rename the folder Fotos to Bilder", 20)):
+            replies = iter([{"op": "click", "x": 187, "y": 275}] + [{"op": "stuck"}] * 5)
+            _, steps, _, _ = self._run_goal_on_folder(lambda _image, r=replies: next(r), goal, lambda _step, n=rows: n)
+            self.assertEqual([s["op"] for s in steps], ["click"])
+
+    def test_what_counts_as_just_opening(self):
+        from fast_cu.controls import asks_to_open
+
+        for goal in ("Open the folder Fotos", 'Öffne den Ordner "Fotos"', "go to Fotos"):
+            self.assertTrue(asks_to_open(goal, "Fotos"), goal)
+        for goal in ("Rename Fotos", "Open the context menu of Fotos", "Open Dolphin and delete Fotos", "Open Fotos with Gwenview", "Open Fotos2"):
+            self.assertFalse(asks_to_open(goal, "Fotos"), goal)
+
+    def test_goal_presses_only_enter_if_the_text_is_there_already(self):
+        def _field(rt, step):
+            img = np.zeros((400, 800, 3), dtype=np.uint8)
+            img[: 60 if step["op"] == "type" else 200] = 200
+            rt.capture.inject_frame(img)
+
+        replies = iter([{"op": "type", "text": "todo"}, {"op": "type", "text": "todo", "submit": True}] + [{"op": "stuck"}] * 5)
+        _, steps, _, _ = self._run_goal(lambda _image: next(replies), _field, screen=(400, 800))
+        self.assertEqual([(s["op"], s.get("text", s.get("combo"))) for s in steps], [("type", "todo"), ("key", "enter")])
+
+    def test_goal_clicks_a_key_by_its_digit(self):
+        from unittest.mock import patch
+
+        from fast_cu.controls import Control
+
+        replies = iter(["click 8\nclick 8"] + [{"op": "stuck"}] * 5)
+        with patch.object(FastCuRuntime, "visible_controls", return_value=[Control("button", "Acht", (300, 100, 80, 50))]):
+            _, steps, _, _ = self._run_goal(lambda _image: next(replies), screen=(400, 800))
+        self.assertEqual((steps[0]["x"], steps[0]["y"]), (340, 125))
+
+    def test_calculator_keys_are_known_by_their_sign(self):
+        from fast_cu.atspi_tree import AtSpiCache, TreeNode
+        from fast_cu.controls import Control, meant, named
+
+        names = ["Sieben", "Acht", "Dividieren", "Multiplizieren", "Subtrahieren", "+/−", "Ist gleich"]
+        seven, eight, divide, times, minus, _, equals = keys = [Control("button", n, (90 * k, 0, 80, 50)) for k, n in enumerate(names)]
+        for text, key in (("8", eight), ("×", times), ("x", times), ("Mal", times), ("−", minus), ("=", equals), ("Sieben", seven), ("Neun", None)):
+            self.assertEqual(named(keys, text), key, text)
+        nodes = [TreeNode(key=n, index=k, role="button", name=n, text="", states=[], actions=[]) for k, n in enumerate(names)]
+        self.assertEqual([n.name for n in AtSpiCache().find_semantic("-", nodes=nodes)][:1], ["Subtrahieren"])
+        self.assertEqual(meant(keys, divide, "Calculate 7 × 8"), times)
+        self.assertEqual(meant(keys, divide, "Calculate 7 × 8 / 2"), divide)
+        self.assertEqual(meant(keys, divide, "Calculate 8 / 2"), divide)
 
     def test_goal_notices_that_typing_only_marked_a_button(self):
         def _program(rt, step):

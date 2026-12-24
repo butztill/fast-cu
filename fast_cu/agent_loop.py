@@ -34,6 +34,7 @@ _ALLOWED_OPS = {
     "stuck",
 }
 
+_OPENS_S = 0.3  # how long to see whether a single click opens something
 _REACT_S = 1.5  # how long a program may take to show the effect of an action before the action counts as failed
 _WAIT_S = 2.0  # one "wait" ends at the first change, or after this
 _WAIT_MIN_S = 0.3  # a spinner or blinking cursor must not use up all steps within a second
@@ -569,6 +570,8 @@ def run_local_goal(
     acted_place: Optional[tuple[int, int]] = None  # the same place, for as long as this is the last action
     acted_at: Optional[float] = None
     acted_name = ""
+    opened: set[str] = set()  # files and folders that enter was pressed on
+    just_typed = ""  # text of the last action, if it typed without enter
     react_until = 0.0  # until then the last action may still show its effect
     unanswered: Optional[np.ndarray] = None  # picture before the last action, while that action shows no effect
 
@@ -599,6 +602,13 @@ def run_local_goal(
                 found = []
             seen_controls = (picture, found, again)
         return seen_controls[1]
+
+    def _shown_now(control: controls.Control) -> Optional[controls.Control]:
+        """The same control as the program shows it at this moment, None if it is gone."""
+        try:
+            return controls.same(list(rt.visible_controls()), control)
+        except Exception:
+            return None
 
     def _what(act: dict[str, Any], label: str = "", beside: str = "") -> str:
         """The action for the history. Without coordinates: small models click them again instead of looking for the next control."""
@@ -780,6 +790,23 @@ def run_local_goal(
             if clicked_at is not None and previous is not None:
                 effect = _click_effect(previous, work, *clicked_at)
             changed_since_check = previous is not None and not effect and _differs(previous, work)
+            if pressed_control is not None and pressed_control.is_entry and previous is not None and controls.asks_to_open(goal_text, pressed_control.name):
+                # The desktop opens files with a double click, so this click just selected it. Small models then keep clicking.
+                now = _shown_now(pressed_control)  # read again, because an entry can be selected without a visible change
+                if now is not None and now.name not in opened and (_is_small_change(previous, work) if changed_since_check else now.selected):
+                    opened.add(now.name)
+                    seen_seq = int(getattr(fr, "seq", -1))
+                    if _wait_for_change(rt, work, seen_seq, eff_roi, _OPENS_S, _stopped) and _shown_now(now) is None or _stopped():
+                        continue  # it opened after all
+                    res = rt.execute_step({"op": "key", "combo": "enter"})
+                    acted_at, acted_name, acted_place, clicked_at = time.monotonic(), f'key enter on "{now.name}"', None, None
+                    react_until = acted_at + (_REACT_S if res.get("ok") else 0.0)
+                    changed = _wait_for_change(rt, work, seen_seq, eff_roi, max(0.05, float(settle_timeout_ms) / 1000.0), _stopped)
+                    history.append(f"{acted_name} " + (("opens it" if res.get("ok") else f"FAILED: {str(res.get('error') or 'refused')[:120]}")))
+                    trace.append({"step": i, "action": {"op": "key", "combo": "enter"}, "opens": now.name, "ok": bool(res.get("ok")), "changed": changed})
+                    previous, pressed_control, last_sig, repeat_count = work, None, None, 0
+                    unanswered = None if changed else work
+                    continue
             if ocr_mode != "0" and changed_since_check:
                 changes = _text_change(previous, work)
                 history.extend(changes)
@@ -787,6 +814,7 @@ def run_local_goal(
             if changed_since_check:
                 if typed and _only_moved_focus(previous, work):
                     history.append(f"{acted_name} did not reach an input field")
+                    just_typed = ""
                     extra_warning = _NOT_TYPED
                     done_before = done_before[:-1] if done_before and done_before[-1][0] == previous_sig else done_before
                 typed = False
@@ -886,8 +914,8 @@ def run_local_goal(
                 }
 
             action = parse_agent_action(raw)
-            if action is None and (bare := re.fullmatch(r"click\s+(.+)", raw.strip(), re.IGNORECASE)) and controls.named(_controls(work), bare.group(1)):
-                action = {"op": "click_text", "text": bare.group(1)}  # a real control, only without quotes
+            if action is None and (bare := re.match(r"click\s+(.+)", raw.strip(), re.IGNORECASE)) and controls.named(_controls(work), bare.group(1).strip()):
+                action = {"op": "click_text", "text": bare.group(1).strip()}  # a real control, only without quotes
             if action is None:
                 trace.append({"step": i, "vlm_ms": vlm_ms, "raw": raw[:120], "error": "invalid command"})
                 history.append(f"invalid reply: {raw[:60]}")
@@ -974,6 +1002,8 @@ def run_local_goal(
                     }
                 continue
             idle_waits = 0
+            if op == "type" and action.get("submit") and just_typed and action.get("text") == just_typed:
+                action, op = {"op": "key", "combo": "enter"}, "key"  # the text is there already, only enter is missing
 
             sig = _action_sig(action)
             if unanswered is not None and sig == last_sig:
@@ -1127,6 +1157,7 @@ def run_local_goal(
             acted_name = what
             pressed_control = control if res.get("ok") else None
             typed = op == "type" and bool(res.get("ok"))
+            just_typed = str(action.get("text", "")) if typed and not action.get("submit") else ""
             acted_place = clicked_at = (step_dict["x"] - ox, step_dict["y"] - oy) if step_dict.get("op") == "click" and res.get("ok") else None
             need_words = op == "click_text" and not res.get("ok")
             # Brief reactive wait for a changed frame before the next VLM call

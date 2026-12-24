@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+from . import controls
 from .grounding import contains_text, numbers_present
 from .vision import Mark
 
@@ -220,7 +221,9 @@ class AtSpiCache:
         pool = nodes if nodes is not None else self._last_nodes
         t = text.casefold().strip() if text else ""
         r = role.casefold().strip() if role else ""
+        key = controls.sign(t)
         exact: list[TreeNode] = []
+        keys: list[TreeNode] = []  # of a calculator, which calls 8 "Eight"
         partial: list[TreeNode] = []
         for n in pool:
             if r and r not in n.role.casefold():
@@ -231,9 +234,11 @@ class AtSpiCache:
                 partial.append(n)
             elif t == hay_name or t == hay_text:
                 exact.append(n)
+            elif key and controls.is_key(n.role.casefold(), n.name, key):
+                keys.append(n)
             elif any(contains_text(t, hay) and numbers_present(t, hay) for hay in (hay_name, hay_text)):
                 partial.append(n)
-        return exact + partial
+        return exact + keys + partial
 
     def is_any_busy(self) -> bool:
         for n in self._last_nodes:
