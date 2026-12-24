@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -33,6 +34,22 @@ from fast_cu.vision import (
     render_coord_grid,
     same_pixels,
 )
+
+
+class TestLanguage(unittest.TestCase):
+    def test_environment_sets_the_language(self):
+        with (
+            patch.object(grounding, "_DEFAULT_LANG", None),
+            patch.object(grounding, "_FALLBACK_LANG", None),
+            patch.dict(os.environ, {"FAST_CU_OCR_LANG": "deu"}),
+        ):
+            self.assertEqual(grounding.detect_default_lang(), "deu")
+
+    def test_finding_text_uses_the_default_language(self):
+        with patch("fast_cu.grounding._run_tesseract_cached", return_value=[("Einstellungen", 10, 10, 50, 12, 90.0)]) as ocr:
+            hits = grounding.find_text_in_image(np.zeros((40, 80, 3), dtype=np.uint8), "Einstellungen")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(ocr.call_args.kwargs["lang"], "auto")
 
 
 class TestGrounding(unittest.TestCase):

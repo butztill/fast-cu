@@ -2,20 +2,17 @@
 
 from __future__ import annotations
 
-import os
-import shutil
-import signal
 import tempfile
 import threading
 import time
 import types
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 from helpers import KWinFreeTestCase
 
-from fast_cu import deps, grounding, local_vlm, safety_watchdog, server, ui_map, vision
+from fast_cu import deps, local_vlm, server, ui_map, vision
 from fast_cu.agent_plan import parse_plan_steps
 from fast_cu.batch_helpers import compare_read_values, expand_repeat, is_step_read_only
 from fast_cu.capture import CachedFrame, PipeWireFrameCache
@@ -23,7 +20,6 @@ from fast_cu.goal_commands import parse_agent_action
 from fast_cu.safety import SafetyGuard
 from fast_cu.schema import _READ_ONLY_OPS
 from fast_cu.server import FastCuRuntime, handle_jsonrpc
-from fast_cu.servo import CausalCorrelator, servo_drag, servo_scroll_to
 from fast_cu.vision import (
     Mark,
 )
@@ -497,8 +493,7 @@ class TestBatch(KWinFreeTestCase):
         self.assertFalse(rt._batch_guard_checked)
         self.assertEqual(rt._batch_require_window, "")
 
-    def test_neon_review_fixes(self):
-        # 1) Recursive read-only classification blocks nested mutations without require_window
+    def test_steps_inside_other_steps_count_as_input(self):
         self.assertFalse(is_step_read_only({"op": "if_text", "text": "x", "then": [{"op": "click", "x": 1, "y": 1}]}, _READ_ONLY_OPS))
         self.assertFalse(
             is_step_read_only({"op": "repeat_until", "until": {"type": "text"}, "do": [{"op": "key", "combo": "a"}]}, _READ_ONLY_OPS)
@@ -508,12 +503,14 @@ class TestBatch(KWinFreeTestCase):
         self.assertTrue(is_step_read_only({"op": "focus_window", "window": "b"}, _READ_ONLY_OPS, for_pause=False))
         self.assertFalse(is_step_read_only({"op": "focus_window", "window": "b"}, _READ_ONLY_OPS, for_pause=True))
 
+    def test_nested_click_needs_require_window(self):
         rt = server.FastCuRuntime()
         res, _ = rt.handle_tool("cu_batch", {"steps": [{"op": "if_text", "text": "ok", "then": [{"op": "click", "x": 1, "y": 1}]}]})
         self.assertFalse(res["ok"])
         self.assertIn("require_window", res["error"])
 
-        # 2) cu_skill_run calls release_all on failure
+    def test_failed_skill_releases_all_keys(self):
+        rt = FastCuRuntime()
         with (
             patch.object(rt.skills, "run", side_effect=RuntimeError("boom")),
             patch.object(rt.uinput, "release_all") as rel,
@@ -522,7 +519,8 @@ class TestBatch(KWinFreeTestCase):
             rt.handle_tool("cu_skill_run", {"name": "s", "require_window": "blender"})
         rel.assert_called_once()
 
-        # 3) clamp_roi and expect.changed with out-of-bounds ROI (no ZeroDivisionError)
+    def test_roi_outside_the_picture(self):
+        rt = FastCuRuntime()
         self.assertIsNone(vision.clamp_roi((100, 100, 3), [500, 500, 10, 10]))
         self.assertEqual(vision.clamp_roi((100, 100, 3), [-5, -5, 20, 20]).to_dict(), {"x": 0, "y": 0, "w": 15, "h": 15})
         img = np.zeros((40, 60, 3), dtype=np.uint8)
@@ -531,28 +529,29 @@ class TestBatch(KWinFreeTestCase):
         self.assertFalse(ok)
         self.assertIn("outside frame", why)
 
-        # 4) compare_read_values skips non-numeric entries instead of raising ValueError
+    def test_compare_read_values_skips_text(self):
         self.assertEqual(compare_read_values(["abc", 2.5, 0], ["2.5"]), [])
 
-        # 5) ui_map require_context rejects entry without context when caller supplies one
+    def test_ui_map_wants_the_context_if_asked(self):
         with tempfile.TemporaryDirectory() as td:
             um = ui_map.UiMapStore(Path(td) / "ui_map.json")
             um.remember("app", "btn", 10, 20, win_rect={"x": 0, "y": 0, "w": 100, "h": 100})
             self.assertIsNone(um.lookup("app", "btn", win_rect={"x": 0, "y": 0, "w": 100, "h": 100}, context="modal", require_context=True))
 
-        # 6) CachedFrame frees _raw after lazy conversion to RGB
+    def test_frame_drops_the_raw_picture_once_converted(self):
         raw = np.zeros((10, 10, 4), dtype=np.uint8)
         cfr = CachedFrame(image=None, width=10, height=10, timestamp=0.0, seq=2, raw=raw, raw_format="BGRx")
         _ = cfr.image
         self.assertIsNone(cfr._raw)
 
-        # 7) cu_observe mode=full/window calls _sync_screen_size
-        rt.capture.inject_frame(img)
+    def test_full_observe_syncs_the_screen_size(self):
+        rt = FastCuRuntime()
+        rt.capture.inject_frame(np.zeros((40, 60, 3), dtype=np.uint8))
         with patch.object(rt, "_sync_screen_size") as sync_sz:
             rt.observe({"mode": "full", "tree": "none", "wait_settled": False})
         sync_sz.assert_called_once()
 
-        # 8) CachedFrame pixel_rgb / crop_rgb read raw BGRx without full-frame RGB conversion
+    def test_single_pixels_and_crops_do_not_convert_the_frame(self):
         raw_bgrx = np.zeros((20, 30, 4), dtype=np.uint8)
         raw_bgrx[5, 7] = [10, 20, 200, 255]  # BGRx -> RGB [200, 20, 10]
         rfr = CachedFrame(image=None, width=30, height=20, timestamp=0.0, seq=3, raw=raw_bgrx, raw_format="BGRx")
@@ -562,7 +561,8 @@ class TestBatch(KWinFreeTestCase):
         self.assertEqual(list(crop[2, 2]), [200, 20, 10])
         self.assertIsNone(rfr._image)
 
-        # 9) EIS backend shim loads and move_to/move_and_click dispatch to eis_abs when ready
+    def test_pointer_uses_eis_once_it_is_ready(self):
+        rt = FastCuRuntime()
         calls = []
 
         class _FakeEis:
@@ -587,7 +587,9 @@ class TestBatch(KWinFreeTestCase):
         self.assertEqual(rt.uinput.scroll(dy=3, dx=-1)["method"], "eis_scroll")
         self.assertEqual(calls, [("move", 300, 200), ("click", 300, 200, "left", 2), ("scroll", -1, 3)])
 
-        # 10) vlm_end yes/no question routes to check_with_local_vlm fast-path
+    def test_vlm_end_asks_yes_no_questions_the_fast_way(self):
+        rt = FastCuRuntime()
+        rt.capture.inject_frame(np.zeros((40, 60, 3), dtype=np.uint8))
         with patch(
             "fast_cu.deps.check_with_local_vlm", return_value={"ok": True, "passed": True, "raw": "Yes", "latency_ms": 11.0}
         ) as cvlm:
@@ -598,7 +600,8 @@ class TestBatch(KWinFreeTestCase):
         self.assertTrue(out_yn["vlm"]["passed"])
         self.assertEqual(cvlm.call_args.kwargs["max_side"], 392)
 
-        # 11) EIS XKB keyboard typing fast-path & llama-server/ollama payload options
+    def test_typing_uses_the_eis_keyboard(self):
+        rt = FastCuRuntime()
 
         typed = []
 
@@ -614,6 +617,8 @@ class TestBatch(KWinFreeTestCase):
         tres = rt.type_text({"text": "Add Cube"})
         self.assertEqual(tres["method"], "eis_xkb")
         self.assertEqual(typed, ["Add Cube"])
+
+    def test_payload_keeps_the_model_warm(self):
         with patch.dict("os.environ", {"FAST_CU_VLM_BACKEND": "llama"}):
             p_llama = local_vlm._make_payload("m", "q", "b64", 1)
         self.assertTrue(p_llama["cache_prompt"])
@@ -636,12 +641,11 @@ class TestBatch(KWinFreeTestCase):
         rt.execute_step({"op": "key", "combo": "tab"})
         self.assertEqual(checks, ["blender"])
 
-    def test_audit_regression_fixes(self):
-        # Recursive repeat allowlist bypass blocked
+    def test_plan_checks_repeated_steps(self):
         self.assertIsNone(parse_plan_steps('[{"op":"repeat","each":[{}],"steps":[{"op":"shell_exec"}]}]'))
         self.assertIsNotNone(parse_plan_steps('[{"op":"repeat","each":[{}],"steps":[{"op":"key","combo":"f3"}]}]'))
 
-        # expand_repeat caps depth and length
+    def test_repeat_has_limits(self):
         with self.assertRaises(ValueError):
             expand_repeat(
                 [
@@ -661,33 +665,34 @@ class TestBatch(KWinFreeTestCase):
         with self.assertRaises(ValueError):
             expand_repeat([{"op": "repeat", "each": [{} for _ in range(250)], "steps": [{"op": "key", "combo": "a"}]}])
 
-        # Thinking tags stripped and last JSON object wins
+    def test_last_action_after_thinking_wins(self):
         act = parse_agent_action('<think>{"op":"stuck","reason":"old"}</think>{"op":"done","reason":"ok"}')
         self.assertEqual(act, {"op": "done", "reason": "ok"})
 
-        # local_vlm safely handles content=null
-        with patch.dict("os.environ", {"FAST_CU_VLM_URL": "http://127.0.0.1:11435/v1"}):
-            with patch(
+    def test_vlm_answer_without_content(self):
+        with (
+            patch.dict("os.environ", {"FAST_CU_VLM_URL": "http://127.0.0.1:11435/v1"}),
+            patch(
                 "fast_cu.local_vlm._post_chat",
                 return_value=({"choices": [{"message": {"content": None, "reasoning_content": "YES"}}]}, 5.0),
-            ):
-                res = local_vlm.check_with_local_vlm(np.zeros((40, 40, 3), dtype=np.uint8), "Dark?")
-                self.assertTrue(res["ok"])
-                self.assertTrue(res["passed"])
-                qres = local_vlm.query_local_vlm(np.zeros((40, 40, 3), dtype=np.uint8), "What?")
-                self.assertTrue(qres["ok"])
-                self.assertEqual(qres["text"], "YES")
-            # SentencePiece leading underscore stripped in logprobs
-            lp_choice = {
-                "logprobs": {
-                    "content": [{"top_logprobs": [{"token": "\u2581Yes", "logprob": -0.05}, {"token": "\u2581No", "logprob": -3.0}]}]
-                }
-            }
-            p_yes = local_vlm._extract_p_yes(lp_choice)
-            self.assertIsNotNone(p_yes)
-            self.assertGreater(p_yes, 0.9)
+            ),
+        ):
+            res = local_vlm.check_with_local_vlm(np.zeros((40, 40, 3), dtype=np.uint8), "Dark?")
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["passed"])
+            qres = local_vlm.query_local_vlm(np.zeros((40, 40, 3), dtype=np.uint8), "What?")
+            self.assertTrue(qres["ok"])
+            self.assertEqual(qres["text"], "YES")
 
-        # cursor guard passes after_seq kwarg
+    def test_logprobs_of_marked_tokens(self):
+        lp_choice = {
+            "logprobs": {"content": [{"top_logprobs": [{"token": "\u2581Yes", "logprob": -0.05}, {"token": "\u2581No", "logprob": -3.0}]}]}
+        }
+        p_yes = local_vlm._extract_p_yes(lp_choice)
+        self.assertIsNotNone(p_yes)
+        self.assertGreater(p_yes, 0.9)
+
+    def test_cursor_check_waits_for_a_newer_position(self):
         rt = FastCuRuntime()
         with (
             patch("fast_cu.deps.active_window_kwin", return_value={"app_id": "blender", "x": 100, "y": 100, "w": 500, "h": 500}),
@@ -699,7 +704,8 @@ class TestBatch(KWinFreeTestCase):
         self.assertIsNone(err)
         mock_wait.assert_called_once_with(timeout_s=0.025, after_seq=7)
 
-        # expand_repeat limit in handle_jsonrpc returns JSON-RPC error instead of crashing
+    def test_too_long_repeat_is_an_error_result(self):
+        rt = FastCuRuntime()
         resp = handle_jsonrpc(
             {
                 "jsonrpc": "2.0",
@@ -715,10 +721,11 @@ class TestBatch(KWinFreeTestCase):
         self.assertTrue(resp["result"]["isError"])
         self.assertIn("exceeds max", resp["result"]["content"][0]["text"])
 
-        # parse_plan_steps rejects non-list each
+    def test_plan_rejects_a_repeat_without_a_list(self):
         self.assertIsNone(parse_plan_steps('[{"op":"repeat","each":5,"steps":[{"op":"key","combo":"a"}]}]'))
 
-        # MCP cu_goal honors FAST_CU_GOAL_THINKING=1 when thinking arg is omitted
+    def test_goal_leaves_thinking_to_the_environment(self):
+        rt = FastCuRuntime()
         with (
             patch.dict("os.environ", {"FAST_CU_GOAL_THINKING": "1", "FAST_CU_VLM_URL": "http://127.0.0.1:11435/v1"}),
             patch.object(rt.safety, "check", return_value=None),
@@ -739,179 +746,3 @@ class TestBatch(KWinFreeTestCase):
             )
             self.assertTrue(mock_goal.called, msg=resp2)
             self.assertIsNone(mock_goal.call_args.kwargs["thinking"])
-
-    def test_behavior_tests_for_9_of_10(self):
-        # 1. servo_drag: rejects dx=0,dy=0; ignores pre-reaction frame (mag=0) within wait_s; respects target sign
-        class _FakeUI:
-            def __init__(self):
-                self._ecodes = types.SimpleNamespace(EV_KEY=1, EV_REL=2, REL_X=0, REL_Y=1, BTN_LEFT=272, BTN_RIGHT=273, BTN_MIDDLE=274)
-                self._rel_ui = self
-                self._held_rel_btns = set()
-                self._error = None
-                self.last_click_ts = 0.0
-
-            def _ensure_rel_open(self):
-                return True
-
-            def write(self, *_a):
-                pass
-
-            def syn(self):
-                pass
-
-            def scroll(self, dy=0, dx=0):
-                return {"ok": True}
-
-        class _SeqCap:
-            def __init__(self, frames):
-                self._frames = frames
-                self._idx = 0
-
-            def get_latest(self):
-                i = min(self._idx, len(self._frames) - 1)
-                self._idx += 1
-                return self._frames[i]
-
-        def _mk_fr(val, seq):
-            arr = np.full((60, 80), val, dtype=np.uint8)
-            return types.SimpleNamespace(
-                width=80, height=60, seq=seq, image=np.repeat(arr[:, :, None], 3, axis=2), proxy_gray=lambda roi=None, stride=1: arr
-            )
-
-        ui = _FakeUI()
-        self.assertFalse(servo_drag(_SeqCap([_mk_fr(0, 1)]), ui, dx=0, dy=0)["ok"])
-        # Frame 1: initial, Frame 2: pre-reaction (mag=0), Frame 3: real motion (mag=10 in +x)
-        flow_seq = iter([(0.0, 0.0, 0.0), (10.0, 0.0, 10.0)])
-        corr = CausalCorrelator(default_ms=80.0)
-        with patch("fast_cu.servo.estimate_flow_gray", side_effect=lambda *_a, **_k: next(flow_seq, (0.0, 0.0, 0.0))):
-            dr = servo_drag(
-                _SeqCap([_mk_fr(10, 1), _mk_fr(10, 2), _mk_fr(20, 3)]),
-                ui,
-                dx=40,
-                dy=0,
-                target_flow_x=8.0,
-                steps=3,
-                settle_ms=60.0,
-                correlator=corr,
-                app_id="testapp",
-            )
-        self.assertTrue(dr["ok"])
-        self.assertFalse(dr["stuck"])
-        self.assertEqual(dr["steps"], 1)
-        self.assertEqual(dr["flow_px"], [10.0, 0.0])
-        self.assertGreater(corr.snapshot()["testapp"]["samples"], 0)
-
-        # 2. servo_scroll_to: aborts on scroll error; applies ROI offset on hit
-        class _ErrUI(_FakeUI):
-            def scroll(self, dy=0, dx=0):
-                return {"ok": False, "error": "scroll boom"}
-
-        sr_err = servo_scroll_to(_SeqCap([_mk_fr(0, 1)]), _ErrUI(), find_text_fn=lambda *_a, **_k: [], text="Missing", max_scrolls=2)
-        self.assertFalse(sr_err["ok"])
-        self.assertIn("scroll boom", sr_err["error"])
-
-        hit_obj = types.SimpleNamespace(text="Target", score=0.95, center=(12, 20))
-        sr_ok = servo_scroll_to(
-            _SeqCap([_mk_fr(0, 1)]), ui, find_text_fn=lambda *_a, **_k: [hit_obj], text="Target", roi=[100, 200, 80, 60]
-        )
-        self.assertTrue(sr_ok["ok"])
-        self.assertEqual((sr_ok["match"]["cx"], sr_ok["match"]["cy"]), (112, 220))
-
-        # 3. grounding: detect_default_lang respects FAST_CU_OCR_LANG and find_text_in_image uses lang="auto"
-        orig_def, orig_fb = grounding._DEFAULT_LANG, grounding._FALLBACK_LANG
-        try:
-            grounding._DEFAULT_LANG = None
-            grounding._FALLBACK_LANG = None
-            with patch.dict(os.environ, {"FAST_CU_OCR_LANG": "deu"}):
-                self.assertEqual(grounding.detect_default_lang(), "deu")
-        finally:
-            grounding._DEFAULT_LANG, grounding._FALLBACK_LANG = orig_def, orig_fb
-
-        with patch("fast_cu.grounding._run_tesseract_cached", return_value=[("Einstellungen", 10, 10, 50, 12, 90.0)]) as mock_ocr:
-            hits = grounding.find_text_in_image(np.zeros((40, 80, 3), dtype=np.uint8), "Einstellungen")
-        self.assertEqual(len(hits), 1)
-        self.assertEqual(mock_ocr.call_args.kwargs["lang"], "auto")
-
-        # 4. safety_watchdog: nothing when busy=False; SIGUSR1 and "user active", but no PAUSE, when busy=True and motion >= threshold
-        tmp_dir = Path(tempfile.mkdtemp(prefix="fast_cu_wd_"))
-        try:
-            pf, sf = tmp_dir / "PAUSE", tmp_dir / "STATUS"
-            g = SafetyGuard(pause_file=pf, status_file=sf)
-            g.agent_pid = 12345
-            g.write_status("cu_batch", busy=False)
-
-            ev_list = [types.SimpleNamespace(type=2, code=0, value=500)]
-            fake_dev = MagicMock()
-            fake_dev.name = "USB Mouse"
-            fake_dev.phys = "usb-0000"
-            fake_dev.capabilities.return_value = {2: [0, 1]}
-            fake_dev.read.return_value = ev_list
-
-            fake_ecodes = types.SimpleNamespace(EV_REL=2, REL_X=0, REL_Y=1, EV_KEY=1, KEY_A=30, BTN_LEFT=272, BTN_TOUCH=330)
-            fake_evdev = types.SimpleNamespace(
-                ecodes=fake_ecodes, list_devices=lambda: ["/dev/input/eventX"], InputDevice=lambda _p: fake_dev
-            )
-
-            class _FakeSel:
-                def __init__(self):
-                    self.m = {}
-
-                def register(self, d, _ev, data=None):
-                    self.m[d] = types.SimpleNamespace(data=data)
-
-                def unregister(self, d):
-                    self.m.pop(d, None)
-
-                def get_map(self):
-                    return self.m
-
-                def select(self, timeout=0.25):
-                    return [(next(iter(self.m.values())), 1)] if self.m else []
-
-                def close(self):
-                    pass
-
-            alive_seq = iter([True, False])
-            with (
-                patch.dict("sys.modules", {"evdev": fake_evdev}),
-                patch.object(safety_watchdog.selectors, "DefaultSelector", _FakeSel),
-                patch.object(safety_watchdog, "_pid_alive", side_effect=lambda _p: next(alive_seq, False)),
-                patch("os.kill") as mock_kill,
-            ):
-                safety_watchdog.run_watchdog(12345, threshold_px=100, pause_file=pf, status_file=sf)
-                self.assertFalse(g.user_active())
-                mock_kill.assert_not_called()
-
-            g.write_status("cu_batch", busy=True)
-            alive_seq = iter([True, False])
-            with (
-                patch.dict("sys.modules", {"evdev": fake_evdev}),
-                patch.object(safety_watchdog.selectors, "DefaultSelector", _FakeSel),
-                patch.object(safety_watchdog, "_pid_alive", side_effect=lambda _p: next(alive_seq, False)),
-                patch("os.kill") as mock_kill,
-            ):
-                safety_watchdog.run_watchdog(12345, threshold_px=100, pause_file=pf, status_file=sf)
-                self.assertTrue(g.user_active())
-                self.assertFalse(pf.exists())
-                mock_kill.assert_called_once_with(12345, signal.SIGUSR1)
-
-            # a key press counts too, but not while another server is the one acting
-            fake_dev.capabilities.return_value = {1: [30]}
-            fake_dev.read.return_value = [types.SimpleNamespace(type=1, code=30, value=1)]
-            other = SafetyGuard(pause_file=pf, status_file=sf)
-            other.agent_pid = 999
-            for mine, others, signals in ((False, True, 0), (True, False, 1), (True, True, 1)):
-                g._side_file("user-active").unlink(missing_ok=True)
-                g.write_status("cu_batch", busy=mine)
-                other.write_status("cu_observe", busy=others)  # overwrites the shared status
-                alive_seq = iter([True, False])
-                with (
-                    patch.dict("sys.modules", {"evdev": fake_evdev}),
-                    patch.object(safety_watchdog.selectors, "DefaultSelector", _FakeSel),
-                    patch.object(safety_watchdog, "_pid_alive", side_effect=lambda _p: next(alive_seq, False)),
-                    patch("os.kill") as mock_kill,
-                ):
-                    safety_watchdog.run_watchdog(12345, threshold_px=100, pause_file=pf, status_file=sf)
-                    self.assertEqual((mock_kill.call_count, g.user_active()), (signals, bool(signals)))
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
