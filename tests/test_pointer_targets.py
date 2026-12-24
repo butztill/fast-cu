@@ -304,10 +304,10 @@ class TestSharedControlsSetting(_PointerTest):
     def test_programs_are_asked_to_share_only_if_the_user_wants_it(self):
         with (
             patch.object(self.rt, "_active_window", return_value={}),
-            patch("fast_cu.runtime.share_controls", side_effect=OSError) as share,
+            patch("fast_cu.runtime_base.share_controls", side_effect=OSError) as share,
         ):
             for wanted, calls in ((False, 0), (True, 1), (True, 1)):
-                with patch("fast_cu.runtime.settings.load", return_value=settings.Settings(controls=wanted)):
+                with patch("fast_cu.runtime_base.settings.load", return_value=settings.Settings(controls=wanted)):
                     self.assertEqual(self.rt.visible_controls(), [])
                 self.assertEqual(share.call_count, calls)
 

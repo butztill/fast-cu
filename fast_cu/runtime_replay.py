@@ -14,6 +14,7 @@ from . import deps, grounding, landmark, look
 from .batch_helpers import window_hit
 from .policy import Denied
 from .recorder import CHANGED, NOTE, Entry, _portable_condition, brief, changed_pixels, unpack
+from .runtime_base import RuntimeBase
 
 _REACT_S = 6.0  # for a window to open, a page to load, a button to appear
 _RAISE_AFTER_S = 1.0  # a window that the last step opened comes by itself
@@ -27,8 +28,8 @@ _CONDITIONS = {"text", "gone", "window", "vlm", "color"}
 _SAVE_AGAIN = " When the task is done, cu_skill_save with the same name and without steps stores the repaired version."
 
 
-class ReplayMixin:
-    """Part of FastCuRuntime; relies on the state set up in runtime.py."""
+class ReplayMixin(RuntimeBase):
+    """Part of FastCuRuntime."""
 
     # --- saving ---
 

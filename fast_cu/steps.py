@@ -44,7 +44,7 @@ def _op_click(rt: Any, step: dict, deps: Any) -> dict:
 
 
 def _op_mouse_hold(rt: Any, step: dict, deps: Any) -> dict:
-    guard_win = str(step.get("require_window") or getattr(rt, "_batch_require_window", "") or "").strip()
+    guard_win = str(step.get("require_window") or rt._batch_require_window or "").strip()
     if (cerr := rt._check_cursor_in_window(guard_win)) is not None:
         return cerr
     rt._sync_screen_size()
@@ -106,7 +106,7 @@ def _op_move(rt: Any, step: dict, deps: Any) -> dict:
 def _op_scroll(rt: Any, step: dict, deps: Any) -> dict:
     pt = rt._resolve_point(step)
     if pt is None:
-        guard_win = str(step.get("require_window") or getattr(rt, "_batch_require_window", "") or "").strip()
+        guard_win = str(step.get("require_window") or rt._batch_require_window or "").strip()
         if (cerr := rt._check_cursor_in_window(guard_win)) is not None:
             return cerr
     rt._sync_screen_size()
@@ -133,7 +133,7 @@ def _op_scroll(rt: Any, step: dict, deps: Any) -> dict:
 
 def _op_drag_relative(rt: Any, step: dict, deps: Any) -> dict:
     if step.get("start_x") is None or step.get("start_y") is None:
-        guard_win = str(step.get("require_window") or getattr(rt, "_batch_require_window", "") or "").strip()
+        guard_win = str(step.get("require_window") or rt._batch_require_window or "").strip()
         if (cerr := rt._check_cursor_in_window(guard_win)) is not None:
             return cerr
     rt._sync_screen_size()
@@ -151,7 +151,7 @@ def _op_drag_relative(rt: Any, step: dict, deps: Any) -> dict:
 
 def _op_stroke(rt: Any, step: dict, deps: Any) -> dict:
     rt._sync_screen_size()
-    prof = str(getattr(rt, "_batch_profile", "balanced") or "balanced").lower()
+    prof = rt._batch_profile
     def_step_delay = 0.8 if prof == "fast" else (2.5 if prof == "safe" else 1.5)
     def_end_dwell = 16.0 if prof == "fast" else (25.0 if prof == "safe" else 15.0)
     def_post_release = 18.0 if prof == "fast" else (60.0 if prof == "safe" else 40.0)
@@ -183,7 +183,7 @@ def _op_read_text(rt: Any, step: dict, deps: Any) -> dict:
         return _no_frame()
     roi = step.get("roi")
     if bool(step.get("dirty_only", False)) and roi is None:
-        prev = getattr(rt, "_prev_action_frame", None)
+        prev = rt._prev_action_frame
         if prev is not None:
             drect = deps.compute_dirty_rect(prev.image, cached.image) or deps.changed_rect(prev.image, cached.image)
             if drect is None:
@@ -476,7 +476,7 @@ def _op_wait_any(rt: Any, step: dict, deps: Any) -> dict:
         for i, case in enumerate(cases):
             if same and not case.get("window"):
                 continue  # unchanged pixels cannot change the answer; the active window can
-            guarded = bool(getattr(rt, "_batch_require_window", ""))
+            guarded = rt._batch_require_window
             if not rt._expect_met(rt._in_window(case) if guarded else case, base, frame)[0]:
                 continue
             res: dict[str, Any] = {"ok": True, "matched": case.get("name", i), "ms": round((time.monotonic() - t0) * 1000.0, 1)}
@@ -661,7 +661,7 @@ def _op_wait_for_dirty(rt: Any, step: dict, deps: Any) -> dict:
         thresh = float(step["threshold"])
     elif "min_diff_ratio" in step:
         thresh = float(step["min_diff_ratio"])
-    elif (time.monotonic() - float(getattr(rt, "_last_focus_ts", 0.0) or 0.0)) < 0.8:
+    elif (time.monotonic() - rt._last_focus_ts) < 0.8:
         # Ignore tiny taskbar/highlight ripples immediately after focus_window.
         thresh = 0.04
     else:
@@ -688,7 +688,7 @@ def _op_wait_for_dirty(rt: Any, step: dict, deps: Any) -> dict:
 
 
 def _op_repeat_until(rt: Any, step: dict, deps: Any) -> dict:
-    if bool(getattr(rt, "_in_repeat_until", False)):
+    if rt._in_repeat_until:
         return {"ok": False, "error": "nested repeat_until is not allowed"}
     until = step.get("until")
     body = step.get("do") or []
@@ -768,7 +768,7 @@ def _op_repeat_until(rt: Any, step: dict, deps: Any) -> dict:
 
 
 def _op_vlm_query(rt: Any, step: dict, deps: Any) -> dict:
-    cached = getattr(rt, "_vlm_batch_frame", None) or rt.capture.get_latest()
+    cached = rt._vlm_batch_frame or rt.capture.get_latest()
     if cached is None:
         return _no_frame()
     rt._vlm_batch_frame = cached
@@ -786,7 +786,7 @@ def _op_vlm_query(rt: Any, step: dict, deps: Any) -> dict:
 
 
 def _op_vlm_check(rt: Any, step: dict, deps: Any) -> dict:
-    cached = getattr(rt, "_vlm_batch_frame", None) or rt.capture.get_latest()
+    cached = rt._vlm_batch_frame or rt.capture.get_latest()
     if cached is None:
         return _no_frame()
     rt._vlm_batch_frame = cached
@@ -810,7 +810,7 @@ def _op_vlm_compare(rt: Any, step: dict, deps: Any) -> dict:
     cached = rt.capture.get_latest()
     if cached is None:
         return _no_frame()
-    prev = getattr(rt, "_prev_action_frame", None)
+    prev = rt._prev_action_frame
     if prev is None and hasattr(rt.capture, "get_recent_frames"):
         recent = rt.capture.get_recent_frames(0)
         if len(recent) >= 2:
@@ -891,7 +891,7 @@ def _op_focus_window(rt: Any, step: dict, deps: Any) -> dict:
             "ok": False,
             "error": 'focus_window needs window (or app_id/query/caption/title), e.g. {"op":"focus_window","window":"blender"}',
         }
-    req_win = str(getattr(rt, "_batch_require_window", "") or "").strip()
+    req_win = rt._batch_require_window
     is_title = target.lower().startswith("title:")
     match_target = target[6:].strip() if is_title else target
     if not match_target:
@@ -967,7 +967,7 @@ StepHandler = Callable[[Any, dict, Any], dict]
 
 
 def _op_servo_drag(rt: Any, step: dict, deps: Any) -> dict:
-    guard_win = str(step.get("require_window") or getattr(rt, "_batch_require_window", "") or "").strip()
+    guard_win = str(step.get("require_window") or rt._batch_require_window or "").strip()
     if (cerr := rt._check_cursor_in_window(guard_win)) is not None:
         return cerr
     rt._sync_screen_size()
@@ -987,7 +987,7 @@ def _op_servo_drag(rt: Any, step: dict, deps: Any) -> dict:
 
 
 def _op_servo_scroll_to(rt: Any, step: dict, deps: Any) -> dict:
-    guard_win = str(step.get("require_window") or getattr(rt, "_batch_require_window", "") or "").strip()
+    guard_win = str(step.get("require_window") or rt._batch_require_window or "").strip()
     if (cerr := rt._check_cursor_in_window(guard_win)) is not None:
         return cerr
     rt._sync_screen_size()

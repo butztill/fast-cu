@@ -10,13 +10,14 @@ import numpy as np
 from . import deps, kwin_bridge
 from .batch_helpers import window_hit
 from .grounding import SURE_SCORE
+from .runtime_base import RuntimeBase
 from .servo import servo_drag, servo_hold_until, servo_scroll_to
 
 _MENU_REACH = 200  # pixels
 
 
-class ClickMixin:
-    """Part of FastCuRuntime; relies on the state set up in runtime.py."""
+class ClickMixin(RuntimeBase):
+    """Part of FastCuRuntime."""
 
     def _click_at(self, cx: int, cy: int, button: str = "left", count: int = 1) -> dict:
         self._sync_screen_size()
@@ -472,7 +473,7 @@ class ClickMixin:
         elif "button" in args or hold_ms > 0:
             # Coordinate-free click/hold on _rel_ui (zero EV_ABS warping for 3D games).
             # Guard against clicking the taskbar / another monitor when pointer-lock is lost.
-            guard_win = require_window or str(getattr(self, "_batch_require_window", "") or "").strip()
+            guard_win = require_window or self._batch_require_window
             if (cerr := self._check_cursor_in_window(guard_win)) is not None:
                 return cerr, None
             res = _hold()

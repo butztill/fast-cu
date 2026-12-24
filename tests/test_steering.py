@@ -16,7 +16,6 @@ from unittest.mock import patch
 import numpy as np
 
 import fast_cu.rpc as rpc
-import fast_cu.runtime as runtime_mod
 from fast_cu.rpc import serve
 from fast_cu.safety import SafetyGuard
 from fast_cu.server import FastCuRuntime
@@ -30,7 +29,7 @@ class TestUserSteersWhileWorking(unittest.TestCase):
 
         tmp = Path(tempfile.mkdtemp(prefix="fast_cu_steer_"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        for p in (patch("fast_cu.settings.load", return_value=Settings(quiet_s=0.4)), patch.object(runtime_mod, "_USER_WAIT_S", 1.5)):
+        for p in (patch("fast_cu.settings.load", return_value=Settings(quiet_s=0.4)), patch("fast_cu.runtime_base._USER_WAIT_S", 1.5)):
             p.start()
             self.addCleanup(p.stop)
         self.rt = rt = FastCuRuntime()

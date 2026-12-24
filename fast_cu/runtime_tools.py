@@ -7,11 +7,12 @@ import os
 from . import deps
 from .batch_helpers import expand_repeat, is_step_read_only, window_hit
 from .policy import Denied
+from .runtime_base import RuntimeBase
 from .schema import _BATCH_COVERED, _GUARDED_TOOLS, _READ_ONLY_OPS
 
 
-class ToolMixin:
-    """Part of FastCuRuntime; relies on the state set up in runtime.py."""
+class ToolMixin(RuntimeBase):
+    """Part of FastCuRuntime."""
 
     def _active_matches(self, want: str, refocus: bool = True) -> tuple[bool, dict | None]:
         """Is the active window `want`? If not, raise `want` once and re-check at once (the host app may steal focus back)."""

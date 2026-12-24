@@ -10,12 +10,13 @@ from . import deps
 from .batch_helpers import expand_repeat, is_step_read_only, window_hit
 from .fast_start import check_batch_optimistic, compute_frame_sig, write_highlight
 from .policy import Denied
+from .runtime_base import RuntimeBase
 from .schema import _READ_ONLY_OPS
 from .timing import PROFILES, timing_for
 
 
-class BatchMixin:
-    """Part of FastCuRuntime; relies on the state set up in runtime.py."""
+class BatchMixin(RuntimeBase):
+    """Part of FastCuRuntime."""
 
     def _run_batch(self, args: dict) -> tuple[dict, dict | None]:
         steps = expand_repeat(args.get("steps", []))

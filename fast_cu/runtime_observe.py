@@ -7,11 +7,12 @@ from typing import Any
 
 from . import deps, local_vlm
 from .atspi_tree import compute_tree_diff, nodes_to_marks
+from .runtime_base import RuntimeBase
 from .vision import roi_edges
 
 
-class ObserveMixin:
-    """Part of FastCuRuntime; relies on the state set up in runtime.py."""
+class ObserveMixin(RuntimeBase):
+    """Part of FastCuRuntime."""
 
     def _maybe_autostart_stream(self) -> bool:
         """Auto-start PipeWire ScreenCast silently when a restore_token already exists."""
@@ -21,7 +22,7 @@ class ObserveMixin:
         if not st.get("has_restore_token"):
             return False
         now = time.monotonic()
-        if now - float(getattr(self, "_last_autostart_try", 0.0)) < 15.0:
+        if now - self._last_autostart_try < 15.0:
             return False
         self._last_autostart_try = now
         try:
@@ -157,7 +158,7 @@ class ObserveMixin:
                     "bytes": encoded["bytes"],
                 }
                 self._last_sent_frame = frame_img
-                if local_vlm.vlm_configured() and not getattr(self, "_vlm_tip_shown", False):
+                if local_vlm.vlm_configured() and not self._vlm_tip_shown:
                     payload["tip"] = "VLM available: vlm_end/vlm_check answer as text without image tokens."  # once per session
                     self._vlm_tip_shown = True
 

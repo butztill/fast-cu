@@ -1,10 +1,10 @@
 {
-  "timestamp": "2026-12-24T13:01:50",
+  "timestamp": "2026-12-19T04:37:37",
   "benchmarks": {
     "ocr_dark_ui": {
       "ok": true,
-      "som_ms": 237.1,
-      "locate_ms": 29.2,
+      "som_ms": 71.6,
+      "locate_ms": 26.4,
       "marks_count": 9,
       "noise_marks": 0,
       "label_recall": 1.0,
@@ -12,22 +12,22 @@
     },
     "ocr_dark_ui_11px_low": {
       "ok": true,
-      "ms": 41.1,
+      "ms": 19.5,
       "label_recall": 1.0,
       "marks_count": 8
     },
     "dirty_roi_compression": {
       "ok": true,
-      "full_bytes": 16026,
-      "dirty_bytes": 3515,
-      "byte_savings_pct": 78.1,
-      "full_ms": 3.7,
-      "dirty_ms": 4.3,
+      "full_bytes": 6458,
+      "dirty_bytes": 1727,
+      "byte_savings_pct": 73.3,
+      "full_ms": 8.6,
+      "dirty_ms": 3.6,
       "rx_ry_err_px": 0
     },
     "wait_until_settled": {
       "ok": true,
-      "elapsed_ms": 121.8,
+      "elapsed_ms": 122.5,
       "frames_seen": 9
     },
     "atspi_tree_diff": {
@@ -35,15 +35,15 @@
       "full_bytes": 19949,
       "diff_bytes": 211,
       "byte_savings_pct": 98.9,
-      "diff_ms": 0.25
+      "diff_ms": 0.09
     },
     "safety_mid_batch_abort": {
-      "ok": false,
-      "steps_before_abort": 0,
-      "elapsed_ms": 0.2
+      "ok": true,
+      "steps_before_abort": 3,
+      "elapsed_ms": 2.4
     }
   },
-  "total_ms": 483.6,
-  "passed": 5,
+  "total_ms": 288.5,
+  "passed": 6,
   "total": 6
 }

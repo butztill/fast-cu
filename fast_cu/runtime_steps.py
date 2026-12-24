@@ -9,12 +9,13 @@ import numpy as np
 
 from . import deps
 from .batch_helpers import window_hit
+from .runtime_base import RuntimeBase
 from .schema import _READ_ONLY_OPS
 from .steps import dispatch_step
 
 
-class StepMixin:
-    """Part of FastCuRuntime; relies on the state set up in runtime.py."""
+class StepMixin(RuntimeBase):
+    """Part of FastCuRuntime."""
 
     def _resolve_vlm_roi(self, step: dict, img: np.ndarray) -> list[int] | None:
         """Use explicit roi, else auto-crop active window (keeps dual-monitor frames sharp for 3B VLM)."""
@@ -211,7 +212,7 @@ class StepMixin:
     def _execute_step(self, step: dict) -> dict:
         """Optional `expect` waits for the resulting state, `effect` reports what changed on screen."""
         exp = step.get("expect") if isinstance(step.get("expect"), dict) else None
-        want_effect = bool(step.get("effect", False) or getattr(self, "_batch_effects", False))
+        want_effect = bool(step.get("effect", False) or self._batch_effects)
         if not exp and not want_effect:
             return self._execute_step_core(step)
         before = self.capture.get_latest()
@@ -292,8 +293,8 @@ class StepMixin:
             epoch_err = self._check_active_epoch(kind="step", detail=op)
             if epoch_err is not None:
                 return epoch_err
-            req_win = str(getattr(self, "_batch_require_window", "") or "").strip()
-            if req_win and op != "focus_window" and not bool(getattr(self, "_batch_guard_checked", False)):
+            req_win = self._batch_require_window
+            if req_win and op != "focus_window" and not self._batch_guard_checked:
                 ok_w, aw = self._active_matches(req_win)
                 if not ok_w:
                     return {

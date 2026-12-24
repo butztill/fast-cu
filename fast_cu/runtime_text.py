@@ -10,10 +10,11 @@ from typing import Any
 from . import deps, grounding
 from .batch_helpers import compare_read_values
 from .input_ctrl import NUMPAD_CHAR_MAP
+from .runtime_base import RuntimeBase
 
 
-class TextMixin:
-    """Part of FastCuRuntime; relies on the state set up in runtime.py."""
+class TextMixin(RuntimeBase):
+    """Part of FastCuRuntime."""
 
     def type_text(self, args: dict) -> dict:
         text = str(args.get("text", "")).replace("\r\n", "\n").replace("\r", "\n")
@@ -72,7 +73,7 @@ class TextMixin:
         use_numpad = method == "numpad" or (
             method == "auto" and bool(text) and len(text) <= 16 and all(ch in NUMPAD_CHAR_MAP for ch in text)
         )
-        prof = str(getattr(self, "_batch_profile", "balanced") or "balanced").lower()
+        prof = self._batch_profile
         fast_prof = prof == "fast"
         if use_numpad:
             # Toolkits (Blender/Qt/GTK) need ~120 ms after a click to enter edit mode in balanced mode;
@@ -224,10 +225,7 @@ class TextMixin:
                 step.get("occurrence"),
                 str(step.get("below", "")).strip().lower(),
             )
-            cache = getattr(self, "_label_cache", None)
-            if cache is None:
-                cache = {}
-                self._label_cache = cache
+            cache = self._label_cache
             entry = cache.get(label_cache_key)
             if (
                 entry is not None
@@ -351,7 +349,7 @@ class TextMixin:
                 time.sleep(0.005)
             if not changed and frame_after is not None:
                 if used_label_cache and label_cache_key is not None:
-                    getattr(self, "_label_cache", {}).pop(label_cache_key, None)
+                    self._label_cache.pop(label_cache_key, None)
                 out["no_visible_change"] = True
                 out["hint"] = "clicked field may be collapsed or missed; check panel state or use expect/check_values"
                 if step.get("fail_on_no_change"):
