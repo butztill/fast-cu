@@ -15,7 +15,7 @@ dependencies = ["numpy", "opencv-python-headless", "pillow", "evdev"]
 [project.optional-dependencies]
 fast = ["orjson"]
 test = ["pytest", "pytest-xdist"]
-dev = ["pytest", "pytest-xdist", "ruff", "mypy"]
+dev = ["pytest", "pytest-xdist", "ruff>=0.16,<0.17", "mypy>=2.3,<3"]  # other versions format and judge differently
 
 [project.scripts]
 fast-cu = "fast_cu.server:main"
@@ -43,6 +43,7 @@ select = [
     "I",  # sorted imports
     "B",  # likely bugs
     "C4", "SIM", "UP",  # simpler, current Python
+    "C90",  # functions with too many branches
     "RUF100",  # noqa comments that are no longer needed
 ]
 ignore = [
@@ -50,6 +51,9 @@ ignore = [
     "SIM105",  # try/except/pass is as clear as contextlib.suppress
     "SIM108",  # a ternary is not always easier to read
 ]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
 
 [tool.ruff.lint.per-file-ignores]
 "bench/*" = ["E402"]  # the repository is put on sys.path first

@@ -174,12 +174,36 @@ When a task is done, the agent calls `cu_skill_save` with a name. fast-cu rememb
   - *Not for the agent:* there is no tool for it, and fast-cu refuses the agent's clicks on its bar and ignores the shortcut within a second of a key from the agent. An agent with a shell of its own could still start it, just as it could record with any other program; the overlay shows it.
 - **MCP tools:** `cu_pause` (and `cu_resume` when explicitly enabled).
 
-## Tests & Benchmarks
+## Development
 
 ```bash
-# Unit & behavior tests (fully isolated; never touches desktop, uinput, or real PAUSE file)
-python3 -m pytest -q tests
+pip install -e ".[dev]"
+ruff format . && ruff check .     # code format and linter; functions with more than 15 branches are refused
+mypy                              # types
+python3 -m pytest -q -n auto      # tests: never touch the desktop, uinput or the real PAUSE file
+```
 
+GitHub runs the same four for every pull request. `tests/test_portal.py` runs the real screen capture against a stand-in for the desktop portal; it is skipped without PyGObject and GStreamer. What only KWin can show (window order, focus, pointer speed) has to be tried on a Plasma session.
+
+| Files in `fast_cu/` | What they do |
+|---|---|
+| `server.py`, `rpc.py`, `schema.py` | start the server, speak MCP, describe the tools |
+| `runtime.py`, `runtime_*.py` | run the tools; each file is one part of `FastCuRuntime`, and `runtime_base.py` holds what they share |
+| `runtime_gate.py`, `policy.py`, `settings.py`, `safety.py`, `safety_watchdog.py` | decide whether an action may happen, and stop when the user takes over |
+| `steps.py`, `batch_helpers.py`, `watch.py`, `fast_start.py` | steps of a batch, rules that watch the screen, preparing the first step while the agent still thinks |
+| `deps.py`, `doctor.py` | reload changed files without a restart (tests replace desktop functions here), check the installation |
+| `agent_loop.py`, `goal_*.py`, `agent_plan.py`, `local_vlm.py`, `model_server.py` | `cu_goal` and `cu_plan` with a local model |
+| `capture.py`, `portal.py`, `vision.py`, `grounding.py`, `tess_ffi.py`, `look.py`, `icons.py` | get the picture of the screen, compare it, find text and icons in it |
+| `input_ctrl.py`, `eis_input.py`, `keymap.py`, `timing.py`, `servo.py` | mouse and keyboard |
+| `kwin_bridge.py`, `atspi_tree.py`, `accessibility.py`, `controls.py`, `hybrid.py` | windows, buttons and other help from the desktop |
+| `recorder.py`, `runtime_replay.py`, `replay_search.py`, `landmark.py`, `skills.py`, `ui_map.py` | save a finished task and repeat it |
+| `overlay.py`, `settings_window.py`, `voice.py` | the bar, the settings window and speech input |
+
+An optional thing that fails (a window that has just closed, a missing library) must not stop the work, but it must not vanish either: use `quietly("read the title")` or `ignored("read the title")` from `quiet.py`, which `FAST_CU_DEBUG=1` shows.
+
+### More checks
+
+```bash
 # Smoke-test MCP stdio server
 printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cu_status","arguments":{}}}\n' \
   | python3 -m fast_cu.server

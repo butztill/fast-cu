@@ -51,8 +51,8 @@ def _encode_aligned_cached(
 ) -> dict:
     """Resize to 28-px-aligned dimensions and reuse the cached JPEG if at most a few pixels changed."""
     h, w = work.shape[:2]
-    roi_key = (int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])) if roi and len(roi) == 4 else (0, 0, w, h)
-    key = (*roi_key, int(max_side), int(align))
+    left, top, width, height = roi if roi and len(roi) == 4 else (0, 0, w, h)
+    key = int(left), int(top), int(width), int(height), int(max_side), int(align)
 
     if use_cache:
         with _ENC_LOCK:

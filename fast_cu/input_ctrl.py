@@ -898,11 +898,15 @@ class UInputController:
             return 1.0, 1.0
         return self._logical_w / max(1, self._capture_w), self._logical_h / max(1, self._capture_h)
 
-    def _write_rel(self, dx: int, dy: int) -> None:
+    def _write_rel(self, dx: int, dy: int, delay_ms: float, wait: Callable[..., tuple[int, int] | None]) -> tuple[int, int] | None:
+        """Returns where the cursor is then, or None if it did not move."""
+        seq = self._get_cursor_seq() if callable(self._get_cursor_seq) else None
         e = self._ecodes
         self._rel_ui.write(e.EV_REL, e.REL_X, dx)
         self._rel_ui.write(e.EV_REL, e.REL_Y, dy)
         self._rel_ui.syn()
+        time.sleep(max(0.0, delay_ms) / 1000.0)
+        return wait(0.03, seq)
 
     def _drag_following_cursor(self, dx: int, dy: int, n: int, step_delay_ms: float, cancel_check: object | None) -> dict:
         """Move the held pointer by (dx, dy) and correct against the real cursor.
@@ -916,8 +920,9 @@ class UInputController:
             out = {"dx": dx - rest_x + sx, "dy": dy - rest_y + sy}
             return {**out, "cancelled": True} if cancelled else out
 
-        cur = self._get_cursor_pos() if callable(self._get_cursor_pos) and callable(self._wait_cursor_pos) else None
-        if cur is None:
+        wait = self._wait_cursor_pos
+        cur = self._get_cursor_pos() if callable(self._get_cursor_pos) and callable(wait) else None
+        if cur is None or wait is None:
             return raw(dx, dy, n)
         kx, ky = self._logical_per_capture_px()  # cursor positions are logical desktop pixels, dx/dy are capture pixels
         start, gain, sent, still = cur, 1.0, [0, 0], 0
@@ -941,11 +946,8 @@ class UInputController:
                 step = [_mouse_units(v, gain) for v in err]
             else:
                 step = [int(round(dx * part)) - sent[0], int(round(dy * part)) - sent[1]]
-            seq = self._get_cursor_seq() if callable(self._get_cursor_seq) else None
-            self._write_rel(*step)
+            pos = self._write_rel(*step, step_delay_ms, wait) or cur
             sent = [sent[0] + step[0], sent[1] + step[1]]
-            time.sleep(max(0.0, step_delay_ms) / 1000.0)
-            pos = self._wait_cursor_pos(0.03, seq) or cur
             moved = math.hypot(pos[0] - cur[0], pos[1] - cur[1])
             cur = pos
             if moved > 0:
@@ -966,13 +968,15 @@ class UInputController:
                             "warning": "the cursor stopped partway (screen edge, or the app locked the pointer); check the result",
                         }
                     break
-        got = travelled()
-        out: dict = {"dx": dx, "dy": dy, "moved": got}
-        if cancelled:
-            out["cancelled"] = True
-        elif max(abs(got[0] - dx), abs(got[1] - dy)) > 3:
-            out["warning"] = "the cursor did not end where the drag should; check the result"
-        return out
+        out = {"dx": dx, "dy": dy, "moved": travelled()}
+        return {**out, "cancelled": True} if cancelled else self._warn_if_off(out)
+
+    @staticmethod
+    def _warn_if_off(moved: dict) -> dict:
+        x, y = moved["moved"]
+        if max(abs(x - moved["dx"]), abs(y - moved["dy"])) > 3:
+            return {**moved, "warning": "the cursor did not end where the drag should; check the result"}
+        return moved
 
     @_gated("input")
     def type_numpad(
