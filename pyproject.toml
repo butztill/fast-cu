@@ -15,7 +15,7 @@ dependencies = ["numpy", "opencv-python-headless", "pillow", "evdev"]
 [project.optional-dependencies]
 fast = ["orjson"]
 test = ["pytest", "pytest-xdist"]
-dev = ["pytest", "pytest-xdist", "ruff>=0.16,<0.17", "mypy>=2.3,<3"]  # other versions format and judge differently
+dev = ["orjson", "pytest", "pytest-xdist", "ruff>=0.16,<0.17", "mypy>=2.3,<3"]  # other versions format and judge differently
 
 [project.scripts]
 fast-cu = "fast_cu.server:main"
