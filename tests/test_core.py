@@ -2999,6 +2999,31 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             _, steps, _, _ = self._run_goal_on_folder(lambda _image, r=replies: next(r), goal, lambda _step, n=rows: n)
             self.assertEqual([s["op"] for s in steps], ["click"])
 
+    def test_goal_opens_a_folder_whose_selection_shows_in_a_panel_too(self):
+        replies = iter([{"op": "click", "x": 187, "y": 275}] + [{"op": "stuck"}] * 5)
+        _, steps, _, _ = self._run_goal_on_folder(lambda _image: next(replies), "Open the folder Fotos", lambda step: 60 if step["op"] == "click" else 300)
+        self.assertEqual([s.get("combo", s["op"]) for s in steps], ["click", "enter"])  # 60 rows are 3.75 % of the picture
+
+    def test_goal_types_the_new_name_without_its_ending(self):
+        from unittest.mock import patch
+
+        from fast_cu.controls import Control
+
+        names = ["brief.txt", "other.txt"]
+
+        def _program(rt, step):
+            if step["op"] == "type":
+                names[0] = step["text"] + ".txt"
+            rt.capture.inject_frame(np.full((400, 800, 3), 0 if step["op"] == "type" else 60, dtype=np.uint8) if step["op"] != "click" else _selected)
+
+        _selected = np.zeros((400, 800, 3), dtype=np.uint8)
+        _selected[100:120, 100:300] = 200
+        with patch.object(FastCuRuntime, "visible_controls", lambda _rt: [Control("list item", n, (100, 100 + 40 * k, 200, 20)) for k, n in enumerate(names)]):
+            replies = iter([{"op": "click", "x": 187, "y": 275}])
+            res, steps, _, _ = self._run_goal(lambda _image: next(replies), _program, screen=(400, 800), goal="Rename the file brief.txt to letter.txt")
+        self.assertEqual([s.get("text", s.get("combo", s["op"])) for s in steps], ["click", "f2", "letter"])
+        self.assertEqual((res["status"], names), ("done", ["letter.txt", "other.txt"]))
+
     def test_goal_prepares_renaming(self):
         replies = iter([{"op": "click", "x": 187, "y": 275}] + [{"op": "stuck"}] * 5)
         _, steps, prompts, _ = self._run_goal_on_folder(lambda _image: next(replies), "Rename the folder Fotos to Bilder", lambda step: 20 if step["op"] == "click" else 30)
@@ -3055,8 +3080,8 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
         from fast_cu.controls import Control
 
         keys = [Control("button", n, (300 + 90 * k, 100, 80, 50)) for k, n in enumerate(("Dividieren", "Multiplizieren"))]
-        divide = {"op": "click", "x": 425, "y": 312}
-        replies = iter([divide, divide] + [{"op": "stuck"}] * 5)
+        divide, times = {"op": "click", "x": 425, "y": 312}, {"op": "click", "x": 537, "y": 312}
+        replies = iter([times, divide] + [{"op": "stuck"}] * 5)
 
         def _program(rt, _step):
             rt.capture.inject_frame(np.full((400, 800, 3), 60, dtype=np.uint8))
