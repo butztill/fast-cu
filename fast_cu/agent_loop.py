@@ -656,7 +656,7 @@ def run_local_goal(
             return True
         try:
             _controls(picture)  # reads the elements of the program
-            if any(_found(t) for n in rt.atspi.last_nodes if n.role in ("text", "label") for t in (n.name, n.text)):
+            if any(_found(t) for n in rt.atspi.last_nodes if n.role in ("text", "label", "panel") for t in (n.name, n.text)):
                 return True
             return any(_found(t) for t, *_ in _read_words(picture))
         except Exception:
@@ -861,8 +861,9 @@ def run_local_goal(
                         if controls.only_opens(goal_text, now.name):
                             return _finished(i, f'"{now.name}" is open: the window title names it', 0.0)
                         continue  # a single click opens it
-                    if not renaming and _shown_now(now) is None or _stopped():
-                        continue
+                    later, _, _ = local_vlm._crop_roi(rt.capture.get_latest().image, eff_roi)
+                    if not renaming and (_shown_now(now) is None or not _is_small_change(previous, later, _SELECT_CHANGE)) or _stopped():
+                        continue  # the same, in a program that keeps its list or its title
                     key = "f2" if renaming else "enter"
                     title = _title()
                     res = rt.execute_step({"op": "key", "combo": key})
@@ -1084,7 +1085,7 @@ def run_local_goal(
                 continue
             idle_waits = 0
             if op == "type" and action.get("submit") and just_typed and action.get("text") == just_typed:
-                action, op = {"op": "key", "combo": "enter"}, "key"  # the text is there already, only enter is missing
+                action, op = {"op": "key", "combo": "enter", "instead_of": "typing the same text again"}, "key"
 
             sig = _action_sig(action)
             if unanswered is not None and sig == last_sig:

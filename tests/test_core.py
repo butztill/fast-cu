@@ -2999,6 +2999,23 @@ class TestV100ClosedLoopAndAudit(unittest.TestCase):
             _, steps, _, _ = self._run_goal_on_folder(lambda _image, r=replies: next(r), goal, lambda _step, n=rows: n)
             self.assertEqual([s["op"] for s in steps], ["click"])
 
+    def test_goal_presses_no_enter_if_the_page_beside_the_list_has_opened(self):
+        import threading
+        from unittest.mock import patch
+
+        from fast_cu.controls import Control
+
+        def _program(rt, step):  # the entry is marked at once, its page follows, and the list stays
+            for delay_s, width in ((0, 300), (0.15, 700)):
+                img = np.zeros((400, 800, 3), dtype=np.uint8)
+                img[100 : 120 if width == 300 else 350, 100:width] = 200
+                threading.Timer(delay_s, rt.capture.inject_frame, [img]).start()
+
+        with patch.object(FastCuRuntime, "visible_controls", return_value=[Control("list item", "Sounds", (100, 100, 200, 20), selected=True)]):
+            replies = iter([{"op": "click", "x": 187, "y": 275}] + [{"op": "stuck"}] * 5)
+            _, steps, _, _ = self._run_goal(lambda _image: next(replies), _program, screen=(400, 800), goal="Open the page Sounds")
+        self.assertEqual([s["op"] for s in steps], ["click"])
+
     def test_goal_opens_a_folder_whose_selection_shows_in_a_panel_too(self):
         replies = iter([{"op": "click", "x": 187, "y": 275}] + [{"op": "stuck"}] * 5)
         _, steps, _, _ = self._run_goal_on_folder(lambda _image: next(replies), "Open the folder Fotos", lambda step: 60 if step["op"] == "click" else 300)
