@@ -1533,7 +1533,7 @@ class TestServerJsonRpc(unittest.TestCase):
         from fast_cu import __version__
         from fast_cu.ui_map import UiMapStore
 
-        self.assertEqual(__version__, "1.9.0")
+        self.assertEqual(__version__, "1.10.0")
         with tempfile.TemporaryDirectory() as td:
             store = UiMapStore(Path(td) / "ui_map.json")
             # Textured icon patch (checkerboard) -> stores tpl & verifies NCC
