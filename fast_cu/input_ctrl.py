@@ -161,6 +161,11 @@ def _locked(fn):
     return wrapper
 
 
+def _mouse_units(px: float, gain: float) -> int:
+    """What to send so that a cursor that moves `gain` pixels per unit goes `px`. At least 1 if there is a pixel to go."""
+    return int(round(px / gain)) or (int(math.copysign(1, px)) if abs(px) > 1.0 else 0)
+
+
 class _EisKbd:
     """Thin evdev-like adapter over an active EIS keyboard device."""
 
@@ -932,7 +937,7 @@ class UInputController:
                         break
                     time.sleep(max(0.0, step_delay_ms) / 1000.0)
                     continue
-                step = [int(round(v / gain)) or (int(math.copysign(1, v)) if abs(v) > 1.0 else 0) for v in err]
+                step = [_mouse_units(v, gain) for v in err]
             else:
                 step = [int(round(dx * part)) - sent[0], int(round(dy * part)) - sent[1]]
             seq = self._get_cursor_seq() if callable(self._get_cursor_seq) else None

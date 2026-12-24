@@ -700,69 +700,38 @@ def _op_repeat_until(rt: FastCuRuntime, step: dict) -> dict:
     max_steps = max(1, min(25, int(step.get("max_steps", 10))))
     interval_s = max(0.0, min(2000.0, float(step.get("interval_ms", 50)))) / 1000.0
     timeout_s = max(0.1, min(15.0, float(step.get("timeout_ms", 4000)) / 1000.0))
-    check_first = bool(step.get("check_first", True))
-    t0 = time.monotonic()
-    deadline = t0 + timeout_s
+    began = time.monotonic()
     prev_frame = f.image if (f := rt.capture.get_latest()) else None
     last_check: dict[str, Any] = {}
+
+    def result(iterations: int, **how: Any) -> dict:
+        elapsed_ms = round((time.monotonic() - began) * 1000.0, 1)
+        return {"ok": False, "matched": False, **how, "iterations": iterations, "elapsed_ms": elapsed_ms, "last_check": last_check}
+
     rt._in_repeat_until = True
-    iters_done = 0
+    rounds = 0
     try:
-        if check_first:
+        if step.get("check_first", True):
             last_check = rt._eval_predicate(until, prev_img=prev_frame)
             if last_check.get("matched"):
-                return {
-                    "ok": True,
-                    "matched": True,
-                    "iterations": 0,
-                    "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
-                    "last_check": last_check,
-                }
-        for it in range(1, max_steps + 1):
-            if time.monotonic() >= deadline:
-                break
-            iters_done = it
-            blocked = rt.safety.check()
-            if blocked is not None:
-                return {**blocked, "matched": False, "iterations": it - 1, "last_check": last_check}
-            if hasattr(rt, "_check_active_epoch"):
-                e_err = rt._check_active_epoch(kind="step", detail="repeat_until")
-                if e_err is not None:
-                    return {**e_err, "matched": False, "iterations": it - 1, "last_check": last_check}
+                return result(0, ok=True, matched=True)
+        while rounds < max_steps and time.monotonic() < began + timeout_s:
+            if (stop := rt.safety.check() or rt._check_active_epoch(kind="step", detail="repeat_until")) is not None:
+                return result(rounds, **{**stop, "matched": False})
+            rounds += 1
             for sub in body:
-                if hasattr(rt, "_check_active_epoch"):
-                    e_err = rt._check_active_epoch(kind="step", detail="repeat_until.body")
-                    if e_err is not None:
-                        return {**e_err, "matched": False, "iterations": it, "last_check": last_check}
-                sr = rt.execute_step(sub)
-                if not sr.get("ok", False):
-                    return {
-                        **sr,
-                        "matched": False,
-                        "iterations": it,
-                        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
-                        "last_check": last_check,
-                    }
+                if (stop := rt._check_active_epoch(kind="step", detail="repeat_until.body")) is not None:
+                    return result(rounds, **{**stop, "matched": False})
+                done = rt.execute_step(sub)
+                if not done.get("ok", False):
+                    return result(rounds, **{**done, "matched": False})
             if interval_s > 0:
                 time.sleep(interval_s)
             last_check = rt._eval_predicate(until, prev_img=prev_frame)
             prev_frame = f.image if (f := rt.capture.get_latest()) else prev_frame
             if last_check.get("matched"):
-                return {
-                    "ok": True,
-                    "matched": True,
-                    "iterations": it,
-                    "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
-                    "last_check": last_check,
-                }
-        return {
-            "ok": False,
-            "matched": False,
-            "iterations": iters_done,
-            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
-            "last_check": last_check,
-            "error": "repeat_until did not match before max_steps/timeout",
-        }
+                return result(rounds, ok=True, matched=True)
+        return result(rounds, error="repeat_until did not match before max_steps/timeout")
     finally:
         rt._in_repeat_until = False
 

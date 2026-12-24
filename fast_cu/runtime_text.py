@@ -171,13 +171,7 @@ class TextMixin(RuntimeBase):
             return {"ok": False, "error": 'set_fields needs "values": [..] (with x+y/rx+ry or "label") or "fields"'}
         label = str(step.get("label", "")).strip()
         frame = self.capture.get_latest()
-        cached_key = None
-        if label:
-            clicked, cached_key = self._click_label(step, label, frame)
-        elif (pt := self._resolve_point(step)) is not None:
-            clicked = self.execute_step({"op": "click", "x": pt[0], "y": pt[1], "count": self._clicks(step)})
-        else:
-            return {"ok": False, "error": 'set_fields needs "values": [..] and either x+y/rx+ry or "label"'}
+        clicked, cached_key = self._click_field(step, label, frame)
         if not clicked.get("ok"):
             return clicked
         place = (int(clicked["x"]), int(clicked["y"])) if "x" in clicked and "y" in clicked else None
@@ -265,6 +259,14 @@ class TextMixin(RuntimeBase):
             if (value := _option(key)) is not None:
                 one[key] = bool(value) if key in ("check_change", "fail_on_no_change") else value
         return one
+
+    def _click_field(self, step: dict, label: str, frame: CachedFrame | None) -> tuple[dict, tuple | None]:
+        """The result of the click, and the key of the remembered label if one was used."""
+        if label:
+            return self._click_label(step, label, frame)
+        if (point := self._resolve_point(step)) is not None:
+            return self.execute_step({"op": "click", "x": point[0], "y": point[1], "count": self._clicks(step)}), None
+        return {"ok": False, "error": 'set_fields needs "values": [..] and either x+y/rx+ry or "label"'}, None
 
     def _click_label(self, step: dict, label: str, frame: CachedFrame | None) -> tuple[dict, tuple | None]:
         """Click the field beside this label. Returns the click, and the cache key if the place was still known."""

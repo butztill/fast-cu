@@ -162,13 +162,7 @@ class GateMixin(RuntimeBase):
             raise Denied("a confirmation dialog of another fast-cu instance is open")
         spot = None
         if node is not None:
-            pid, name = self.atspi.owner(node)
-            table = deps.window_table_kwin()
-            theirs = [w for w in (table[0] if table else deps.list_windows_kwin()) if pid and w.get("pid") == pid and w.get("target", True)]
-            theirs = theirs or [{**({"app_id": name} if name else win), "pid": pid}]
-            for w in theirs:
-                self._refuse(w)
-            win = theirs[0]
+            win = self._refuse_owner(node, win)
         elif kind in ("click", "drag", "scroll"):
             spot = self.uinput._to_logical(x, y) if x is not None and y is not None else self.uinput.cursor()
             if spot is not None:
@@ -199,19 +193,32 @@ class GateMixin(RuntimeBase):
         if kind == "click":
             is_search = button == "left" and is_browser(app) and re.match(_SEARCH_LABEL, label, re.IGNORECASE)
             self._search_field = (app, time.monotonic()) if is_search else None
-        if risk:
-            if spot is None:
-                self._confirm(risk, app)
-                return
-            px, py = (x, y) if x is not None and y is not None else self.uinput.to_capture(*spot)
-            at = int(px), int(py)
-            asked_about = self._picture_of(*at)
+        if risk and spot is None:
             self._confirm(risk, app)
-            self._still_there(spot, dx, dy, app)
-            self._still_looks(at, asked_about)
-            if x is None and (tip := self.pointer_at()) is not None and max(abs(tip[0] - at[0]), abs(tip[1] - at[1])) > 2:
-                with self.recorder.unnoticed():  # the user's hand took it to the question
-                    self.uinput.move_to(*at)
+        elif risk and spot is not None:
+            self._confirm_at(risk, app, spot, x, y, dx, dy)
+
+    def _refuse_owner(self, node: Any, active: dict) -> dict:
+        """Check all windows of the program that the element belongs to. Returns the first."""
+        pid, name = self.atspi.owner(node)
+        table = deps.window_table_kwin()
+        theirs = [w for w in (table[0] if table else deps.list_windows_kwin()) if pid and w.get("pid") == pid and w.get("target", True)]
+        theirs = theirs or [{**({"app_id": name} if name else active), "pid": pid}]
+        for w in theirs:
+            self._refuse(w)
+        return theirs[0]
+
+    def _confirm_at(self, risk: str, app: str, spot: tuple[int, int], x: int | None, y: int | None, dx: int, dy: int) -> None:
+        """Ask the user, then make sure that the yes still fits: the same place, and it looks the same."""
+        px, py = (x, y) if x is not None and y is not None else self.uinput.to_capture(*spot)
+        at = int(px), int(py)
+        asked_about = self._picture_of(*at)
+        self._confirm(risk, app)
+        self._still_there(spot, dx, dy, app)
+        self._still_looks(at, asked_about)
+        if x is None and (tip := self.pointer_at()) is not None and max(abs(tip[0] - at[0]), abs(tip[1] - at[1])) > 2:
+            with self.recorder.unnoticed():  # the user's hand took it to the question
+                self.uinput.move_to(*at)
 
     def _refuse_at(self, spot: tuple[float, float], dx: int = 0, dy: int = 0) -> dict | None:
         """Refuse a pointer action that starts, or drops something, where the agent may not go. Returns the window at the start, if known."""

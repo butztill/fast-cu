@@ -19,6 +19,8 @@ import threading
 import time
 from pathlib import Path
 
+from .quiet import ignored, quietly
+
 # Per process: a shared name let every other fast-cu process (diagnostics, tests) unload the server's watcher from KWin.
 _WATCH_SCRIPT_NAME = f"fast_cu_focus_watch_{os.getpid()}"
 _ACTIVE_LOCK = threading.Lock()
@@ -59,6 +61,90 @@ function describe(w, o) {
     o.h = Math.round(g.height);
     return o;
 }
+"""
+
+# Runs after `var SENDER = ..., PATH = ...;` and _JS_APP.
+_JS_WATCH = """
+function __fastcuReport(w) {
+    if (!w) {
+        callDBus(SENDER, PATH, "dev.fastcu.WindowSink", "ReportActive", "null");
+        return;
+    }
+    callDBus(SENDER, PATH, "dev.fastcu.WindowSink", "ReportActive", JSON.stringify(describe(w, {
+        active: true,
+        normal: !!w.normalWindow,
+        minimized: !!w.minimized
+    })));
+}
+function __fastcuCursor() {
+    var p = workspace.cursorPos;
+    callDBus(SENDER, PATH, "dev.fastcu.WindowSink", "ReportCursor", Math.round(p.x), Math.round(p.y));
+}
+function __fastcuTrack(w) {
+    // Re-report when the active window moves, resizes or retitles: its geometry at activation time goes stale.
+    if (!w) return;
+    if (!w.__fastcuTracked) {
+        w.__fastcuTracked = true;
+        var again = function() { if (workspace.activeWindow === w) __fastcuReport(w); };
+        if (w.frameGeometryChanged) w.frameGeometryChanged.connect(again);
+        if (w.captionChanged) w.captionChanged.connect(again);
+    }
+}
+workspace.windowActivated.connect(function(w) { __fastcuTrack(w); __fastcuReport(w); });
+__fastcuTrack(workspace.activeWindow);
+if (workspace.cursorPosChanged) {
+    workspace.cursorPosChanged.connect(__fastcuCursor);
+}
+__fastcuReport(workspace.activeWindow);
+__fastcuCursor();
+"""
+
+# The same, for window_table_kwin().
+_JS_TABLE = """
+function send(o) { callDBus(SENDER, PATH, "dev.fastcu.WindowSink", "ReportWindow", JSON.stringify(o)); }
+function onCurrent(list, current) {
+    // an empty list means "on all desktops" (or activities)
+    if (!list || list.length === 0) return true;
+    for (var i = 0; i < list.length; i++) {
+        if (list[i] === current || (list[i] && current && list[i].id !== undefined && list[i].id === current.id)) return true;
+    }
+    return false;
+}
+function report(w) {
+    var b = w.bufferGeometry;
+    send(describe(w, {
+        surface: b ? [b.x, b.y] : null,
+        id: String(w.internalId),
+        active: !!w.active,
+        shown: !w.minimized && !w.hidden && onCurrent(w.desktops, workspace.currentDesktop) && onCurrent(w.activities, workspace.currentActivity),
+        target: !!(w.normalWindow || w.dialog),
+        panel: !!w.dock,
+        stack: w.stackingOrder
+    }));
+}
+var tracked = {};
+function track(w) {
+    if (!w || w.deleted) return;
+    if (!(w.normalWindow || w.dialog || w.utility || w.popupWindow || w.appletPopup || w.notification || w.criticalNotification || w.dock)) return;
+    var id = String(w.internalId);
+    tracked[id] = w;
+    var again = function() { if (tracked[id]) report(w); };
+    ["frameGeometryChanged", "stackingOrderChanged", "minimizedChanged", "hiddenChanged", "activeChanged",
+     "captionChanged", "desktopsChanged", "activitiesChanged", "transientChanged"].forEach(function(s) { if (w[s]) w[s].connect(again); });
+    report(w);
+}
+function reportAll() { for (var id in tracked) report(tracked[id]); }
+workspace.windowAdded.connect(track);
+workspace.windowRemoved.connect(function(w) {
+    var id = String(w.internalId);
+    if (!tracked[id]) return;
+    delete tracked[id];
+    send({id: id, removed: true});
+});
+workspace.currentDesktopChanged.connect(reportAll);
+if (workspace.currentActivityChanged) workspace.currentActivityChanged.connect(reportAll);
+workspace.windowList().forEach(track);
+send({ready: true});
 """
 
 _SINK_XML = """
@@ -114,22 +200,17 @@ def _get_bus_and_iface():
     return _BUS, _SINK_IFACE, Gio, _GLib
 
 
+def _call_kwin(path: str, method: str, args: tuple[str, ...] = (), timeout_ms: int = 800) -> tuple:
+    """`method` with its interface, such as "org.kde.kwin.Scripting.loadScript"."""
+    bus, _iface, Gio, GLib = _get_bus_and_iface()
+    interface, name = method.rsplit(".", 1)
+    params = GLib.Variant(f"({'s' * len(args)})", args) if args else None
+    return bus.call_sync("org.kde.KWin", path, interface, name, params, None, Gio.DBusCallFlags.NONE, timeout_ms, None).unpack()
+
+
 def _unload_script(name: str, timeout_ms: int = 800) -> None:
-    try:
-        bus, _iface, Gio, GLib = _get_bus_and_iface()
-        bus.call_sync(
-            "org.kde.KWin",
-            "/Scripting",
-            "org.kde.kwin.Scripting",
-            "unloadScript",
-            GLib.Variant("(s)", (name,)),
-            None,
-            Gio.DBusCallFlags.NONE,
-            timeout_ms,
-            None,
-        )
-    except Exception:
-        pass
+    with quietly("unload a KWin script"):
+        _call_kwin("/Scripting", "org.kde.kwin.Scripting.unloadScript", (name,), timeout_ms)
 
 
 def _load_and_run_js(
@@ -145,63 +226,40 @@ def _load_and_run_js(
 
     script_id: str | None = None
     try:
-        bus, _iface, Gio, GLib = _get_bus_and_iface()
-        res = bus.call_sync(
-            "org.kde.KWin",
-            "/Scripting",
-            "org.kde.kwin.Scripting",
-            "loadScript",
-            GLib.Variant("(ss)", (script_path, script_name)),
-            None,
-            Gio.DBusCallFlags.NONE,
-            int(timeout_s * 1000),
-            None,
-        )
-        script_id = str(res.unpack()[0])
-        bus.call_sync(
-            "org.kde.KWin",
-            f"/Scripting/Script{script_id}",
-            "org.kde.kwin.Script",
-            "run",
-            None,
-            None,
-            Gio.DBusCallFlags.NONE,
-            int(timeout_s * 1000),
-            None,
-        )
-        return script_id, script_path
-    except Exception:
-        qdbus = _qdbus_bin()
-        if qdbus:
-            try:
-                r_load = subprocess.run(
-                    [qdbus, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.loadScript", script_path, script_name],
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_s,
-                    check=False,
-                )
-                if r_load.returncode == 0:
-                    script_id = r_load.stdout.strip()
-                    subprocess.run(
-                        [qdbus, "org.kde.KWin", f"/Scripting/Script{script_id}", "org.kde.kwin.Script.run"],
-                        capture_output=True,
-                        text=True,
-                        timeout=timeout_s,
-                        check=False,
-                    )
-                    return script_id, script_path
-            except Exception:
-                pass
-        return None, None
+        try:
+            timeout_ms = int(timeout_s * 1000)
+            script_id = str(_call_kwin("/Scripting", "org.kde.kwin.Scripting.loadScript", (script_path, script_name), timeout_ms)[0])
+            _call_kwin(f"/Scripting/Script{script_id}", "org.kde.kwin.Script.run", timeout_ms=timeout_ms)
+        except Exception:
+            ignored("run a KWin script over D-Bus")
+            if script_id is not None:
+                _unload_script(script_name)  # or KWin refuses to load it again
+            script_id = _run_with_qdbus(script_path, script_name, timeout_s)
+        return (script_id, script_path) if script_id is not None else (None, None)
     finally:
         if unload_after and script_id:
             _unload_script(script_name)
         if unload_after or script_id is None:
-            try:
+            with quietly("delete the script file", OSError):
                 Path(script_path).unlink(missing_ok=True)
-            except Exception:
-                pass
+
+
+def _run_with_qdbus(script_path: str, script_name: str, timeout_s: float) -> str | None:
+    """The same with KDE's own program, for systems without PyGObject. Returns the id of the script."""
+    qdbus = _qdbus_bin()
+    if not qdbus:
+        return None
+
+    def call(path: str, *what: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([qdbus, "org.kde.KWin", path, *what], capture_output=True, text=True, timeout=timeout_s, check=False)
+
+    with quietly("run a KWin script with qdbus"):
+        loaded = call("/Scripting", "org.kde.kwin.Scripting.loadScript", script_path, script_name)
+        if loaded.returncode == 0:
+            script_id = loaded.stdout.strip()
+            call(f"/Scripting/Script{script_id}", "org.kde.kwin.Script.run")
+            return script_id
+    return None
 
 
 def _run_kwin_js(js_body: str, timeout_s: float = 1.5) -> str | None:
@@ -218,117 +276,70 @@ def _cleanup_watcher() -> None:
 
 def _ensure_focus_watcher() -> bool:
     """Start the persistent event-driven KWin 6 activeWindow watcher once."""
-    global _WATCH_STARTED, _WATCH_READY, _WATCH_FAILED
-    if _WATCH_READY:
-        return True
-    if _WATCH_FAILED:
-        return False
+    global _WATCH_FAILED
+    if _WATCH_READY or _WATCH_FAILED:
+        return _WATCH_READY
     with _WATCH_LOCK:
-        if _WATCH_READY:
-            return True
-        if _WATCH_FAILED:
-            return False
+        if _WATCH_READY or _WATCH_FAILED:
+            return _WATCH_READY
         if _WATCH_STARTED:
             # A watcher is already starting (first report not in yet): wait for it instead of launching a second one.
             _ACTIVE_EVENT.wait(timeout=1.5)
-            return _WATCH_READY
-        if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
-            _WATCH_FAILED = True
-            return False
-        try:
-            bus, iface_info, _Gio, GLib = _get_bus_and_iface()
-        except Exception:
-            _WATCH_FAILED = True
-            return False
-
-        sender = bus.get_unique_name()
-        obj_path = f"/dev/fastcu/focus_{os.getpid()}_{time.time_ns()}"  # unique across hot-reloads (the counter restarts)
-        loop = GLib.MainLoop()
-
-        def _on_method(_conn, _sender, _path, _iface, method, params, invocation):
-            global _ACTIVE_WIN, _CURSOR_POS, _CURSOR_SEQ, _WATCH_READY
-            if method == "ReportActive":
-                raw = params.unpack()[0]
-                parsed = None
-                if raw and raw != "null":
-                    try:
-                        parsed = json.loads(raw)
-                    except Exception:
-                        parsed = None
-                with _ACTIVE_LOCK:
-                    _ACTIVE_WIN = parsed
-                    _WATCH_READY = True
-                _ACTIVE_EVENT.set()
-            elif method == "ReportCursor":
-                cx, cy = params.unpack()
-                with _CURSOR_COND:
-                    _CURSOR_POS = (int(cx), int(cy))
-                    _CURSOR_SEQ += 1
-                    _CURSOR_COND.notify_all()
-            invocation.return_value(None)
-
-        bus.register_object(obj_path, iface_info, _on_method, None, None)
-
-        def _thread_main():
-            loop.run()
-
-        t = threading.Thread(target=_thread_main, name="fast-cu-kwin-watch", daemon=True)
-        t.start()
-        _WATCH_STARTED = True
-        atexit.register(_cleanup_watcher)
-
-        # Clean up any stale watcher left from a previous hot-reload
-        _unload_script(_WATCH_SCRIPT_NAME)
-
-        js = (
-            _JS_APP
-            + f"""
-function __fastcuReport(w) {{
-    if (!w) {{
-        callDBus("{sender}", "{obj_path}", "dev.fastcu.WindowSink", "ReportActive", "null");
-        return;
-    }}
-    callDBus("{sender}", "{obj_path}", "dev.fastcu.WindowSink", "ReportActive", JSON.stringify(describe(w, {{
-        active: true,
-        normal: !!w.normalWindow,
-        minimized: !!w.minimized
-    }})));
-}}
-function __fastcuCursor() {{
-    var p = workspace.cursorPos;
-    callDBus("{sender}", "{obj_path}", "dev.fastcu.WindowSink", "ReportCursor", Math.round(p.x), Math.round(p.y));
-}}
-function __fastcuTrack(w) {{
-    // Re-report when the active window moves, resizes or retitles: its geometry at activation time goes stale.
-    if (!w) return;
-    if (!w.__fastcuTracked) {{
-        w.__fastcuTracked = true;
-        var again = function() {{ if (workspace.activeWindow === w) __fastcuReport(w); }};
-        if (w.frameGeometryChanged) w.frameGeometryChanged.connect(again);
-        if (w.captionChanged) w.captionChanged.connect(again);
-    }}
-}}
-workspace.windowActivated.connect(function(w) {{ __fastcuTrack(w); __fastcuReport(w); }});
-__fastcuTrack(workspace.activeWindow);
-if (workspace.cursorPosChanged) {{
-    workspace.cursorPosChanged.connect(__fastcuCursor);
-}}
-__fastcuReport(workspace.activeWindow);
-__fastcuCursor();
-"""
-        )
-        _ACTIVE_EVENT.clear()
-        sid, script_path = _load_and_run_js(js, _WATCH_SCRIPT_NAME, timeout_s=1.2, unload_after=False)
-        if script_path:
-            try:
-                Path(script_path).unlink(missing_ok=True)
-            except Exception:
-                pass
-        if sid is None:
-            _WATCH_FAILED = True
-            return False
-        _ACTIVE_EVENT.wait(timeout=0.5)
+        else:
+            _WATCH_FAILED = not _start_focus_watcher()
         return _WATCH_READY
+
+
+def _start_focus_watcher() -> bool:
+    """False if KWin does not take the script. Otherwise its first report sets _WATCH_READY."""
+    global _WATCH_STARTED
+    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        return False
+    try:
+        bus, iface_info, _Gio, GLib = _get_bus_and_iface()
+    except Exception:
+        ignored("reach the session bus")
+        return False
+    obj_path = f"/dev/fastcu/focus_{os.getpid()}_{time.time_ns()}"  # unique across hot-reloads (the counter restarts)
+    bus.register_object(obj_path, iface_info, _on_watch_report, None, None)
+    threading.Thread(target=GLib.MainLoop().run, name="fast-cu-kwin-watch", daemon=True).start()
+    _WATCH_STARTED = True
+    atexit.register(_cleanup_watcher)
+    _unload_script(_WATCH_SCRIPT_NAME)  # a stale one left from a previous hot-reload
+    _ACTIVE_EVENT.clear()
+    if not _run_persistent(_JS_WATCH, _WATCH_SCRIPT_NAME, bus.get_unique_name(), obj_path):
+        return False
+    _ACTIVE_EVENT.wait(timeout=0.5)
+    return True
+
+
+def _run_persistent(js: str, script_name: str, sender: str, obj_path: str) -> bool:
+    """Run a script that stays in KWin and reports to `obj_path`."""
+    target = f"var SENDER = {json.dumps(sender)}, PATH = {json.dumps(obj_path)};\n"
+    script_id, script_path = _load_and_run_js(target + _JS_APP + js, script_name, timeout_s=1.2, unload_after=False)
+    if script_path:
+        with quietly("delete the script file", OSError):
+            Path(script_path).unlink(missing_ok=True)
+    return script_id is not None
+
+
+def _on_watch_report(_conn, _sender, _path, _iface, method, params, invocation) -> None:
+    global _ACTIVE_WIN, _CURSOR_POS, _CURSOR_SEQ, _WATCH_READY
+    if method == "ReportActive":
+        window = None
+        with quietly("read the report on the active window"):
+            window = json.loads(params.unpack()[0] or "null")
+        with _ACTIVE_LOCK:
+            _ACTIVE_WIN = window
+            _WATCH_READY = True
+        _ACTIVE_EVENT.set()
+    elif method == "ReportCursor":
+        x, y = params.unpack()
+        with _CURSOR_COND:
+            _CURSOR_POS = (int(x), int(y))
+            _CURSOR_SEQ += 1
+            _CURSOR_COND.notify_all()
+    invocation.return_value(None)
 
 
 _TABLE_SCRIPT_NAME = f"fast_cu_window_table_{os.getpid()}"
@@ -382,6 +393,7 @@ def _start_window_table() -> bool:
     try:
         bus, iface_info, _Gio, _GLib = _get_bus_and_iface()
     except Exception:
+        ignored("reach the session bus")
         return False
     sender, obj_path = bus.get_unique_name(), f"/dev/fastcu/table_{os.getpid()}_{time.time_ns()}"
 
@@ -391,60 +403,8 @@ def _start_window_table() -> bool:
         invocation.return_value(None)
 
     bus.register_object(obj_path, iface_info, _on_method, None, None)
-    js = (
-        _JS_APP
-        + f"""
-function send(o) {{ callDBus("{sender}", "{obj_path}", "dev.fastcu.WindowSink", "ReportWindow", JSON.stringify(o)); }}
-function onCurrent(list, current) {{
-    // an empty list means "on all desktops" (or activities)
-    if (!list || list.length === 0) return true;
-    for (var i = 0; i < list.length; i++) {{
-        if (list[i] === current || (list[i] && current && list[i].id !== undefined && list[i].id === current.id)) return true;
-    }}
-    return false;
-}}
-function report(w) {{
-    var b = w.bufferGeometry;
-    send(describe(w, {{
-        surface: b ? [b.x, b.y] : null,
-        id: String(w.internalId),
-        active: !!w.active,
-        shown: !w.minimized && !w.hidden && onCurrent(w.desktops, workspace.currentDesktop) && onCurrent(w.activities, workspace.currentActivity),
-        target: !!(w.normalWindow || w.dialog),
-        panel: !!w.dock,
-        stack: w.stackingOrder
-    }}));
-}}
-var tracked = {{}};
-function track(w) {{
-    if (!w || w.deleted) return;
-    if (!(w.normalWindow || w.dialog || w.utility || w.popupWindow || w.appletPopup || w.notification || w.criticalNotification || w.dock)) return;
-    var id = String(w.internalId);
-    tracked[id] = w;
-    var again = function() {{ if (tracked[id]) report(w); }};
-    ["frameGeometryChanged", "stackingOrderChanged", "minimizedChanged", "hiddenChanged", "activeChanged",
-     "captionChanged", "desktopsChanged", "activitiesChanged", "transientChanged"].forEach(function(s) {{ if (w[s]) w[s].connect(again); }});
-    report(w);
-}}
-function reportAll() {{ for (var id in tracked) report(tracked[id]); }}
-workspace.windowAdded.connect(track);
-workspace.windowRemoved.connect(function(w) {{
-    var id = String(w.internalId);
-    if (!tracked[id]) return;
-    delete tracked[id];
-    send({{id: id, removed: true}});
-}});
-workspace.currentDesktopChanged.connect(reportAll);
-if (workspace.currentActivityChanged) workspace.currentActivityChanged.connect(reportAll);
-workspace.windowList().forEach(track);
-send({{ready: true}});
-"""
-    )
     atexit.register(_unload_script, _TABLE_SCRIPT_NAME)
-    sid, script_path = _load_and_run_js(js, _TABLE_SCRIPT_NAME, timeout_s=1.2, unload_after=False)
-    if script_path:
-        Path(script_path).unlink(missing_ok=True)
-    if sid is not None and _TABLE_READY.wait(timeout=1.5):
+    if _run_persistent(_JS_TABLE, _TABLE_SCRIPT_NAME, sender, obj_path) and _TABLE_READY.wait(timeout=1.5):
         return True
     _unload_script(_TABLE_SCRIPT_NAME)
     return False

@@ -42,7 +42,7 @@ def _one_openmp_thread(lib) -> Iterator[None]:
         set_levels(before)
 
 
-class _TessEngine:
+class TessEngine:
     """Thread-safe persistent TessBaseAPI instance."""
 
     def __init__(self, lang: str = "deu") -> None:
@@ -173,7 +173,7 @@ class _TessEngine:
         return results
 
 
-_ENGINES: dict[str, _TessEngine] = {}
+_ENGINES: dict[str, TessEngine] = {}
 _ENGINE_LOCK = threading.Lock()
 
 
@@ -192,11 +192,11 @@ def _cleanup_engines() -> None:
 atexit.register(_cleanup_engines)
 
 
-def get_tess_engine(lang: str = "deu") -> _TessEngine | None:
+def get_tess_engine(lang: str = "deu") -> TessEngine | None:
     """Return a cached in-process libtesseract engine for `lang`, or None if unavailable."""
     with _ENGINE_LOCK:
         eng = _ENGINES.get(lang)
         if eng is None:
-            eng = _TessEngine(lang=lang)
+            eng = TessEngine(lang=lang)
             _ENGINES[lang] = eng
         return eng if eng.ready else None

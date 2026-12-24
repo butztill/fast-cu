@@ -18,6 +18,7 @@ import urllib.parse
 import cv2
 import numpy as np
 
+from .quiet import ignored, quietly
 from .vision import compute_frame_diff_ratio, count_changed_pixels, encode_jpeg_base64, roi_edges
 
 _COORD_RE = re.compile(r"\(?\s*(\d{1,4})\s*[,; ]\s*(\d{1,4})\s*\)?")
@@ -111,75 +112,67 @@ def _crop_roi(image: np.ndarray, roi: list[int] | None) -> tuple[np.ndarray, int
     return image[y0:y1, x0:x1], x0, y0
 
 
+class _Refused(RuntimeError):
+    """The server says the request itself is wrong, such as an unknown model. Asking again would not help."""
+
+
 def _post_chat(base_url: str, payload: dict, timeout_s: float = 8.0) -> tuple[dict, float]:
     """POST /chat/completions reusing a thread-safe HTTP keep-alive connection."""
     parsed = urllib.parse.urlparse(base_url)
     scheme = (parsed.scheme or "http").lower()
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or (443 if scheme == "https" else 80)
+    key = (scheme, parsed.hostname or "127.0.0.1", parsed.port or (443 if scheme == "https" else 80))
     path = f"{parsed.path.rstrip('/')}/chat/completions"
     body = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
-    key = (scheme, host, port)
 
     t0 = time.monotonic()
     with _CONN_LOCKS_GUARD:
-        lock = _CONN_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _CONN_LOCKS[key] = lock
+        lock = _CONN_LOCKS.setdefault(key, threading.Lock())
     with lock:
-        last_exc: Exception | None = None
-        for _attempt in range(2):
-            conn = _CONNS.get(key)
-            if conn is None:
-                cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-                conn = cls(host, port, timeout=timeout_s)
-                _CONNS[key] = conn
-            else:
-                conn.timeout = timeout_s
-                if getattr(conn, "sock", None) is not None:
-                    try:
-                        conn.sock.settimeout(timeout_s)
-                    except OSError:
-                        pass
+        try:
+            answer = _post(_connection(key, timeout_s), path, body)
+        except (_Refused, TimeoutError):  # the caller's time is used up
+            _drop_connection(key)
+            raise
+        except Exception:  # most likely the server has closed the connection meanwhile, or it is still loading
+            ignored("ask the local model at the first try")
+            _drop_connection(key)
             try:
-                conn.request("POST", path, body=body, headers=headers)
-                resp = conn.getresponse()
-                raw = resp.read().decode("utf-8")
-                if resp.status >= 400:
-                    err = RuntimeError(f"VLM HTTP {resp.status}: {raw[:200]}")
-                    if 400 <= resp.status < 500:
-                        # Client error (bad model/payload): retrying won't help.
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
-                        _CONNS.pop(key, None)
-                        raise err
-                    if resp.status == 503 and _attempt == 0:
-                        time.sleep(0.08)
-                    raise err
-                return json.loads(raw), round((time.monotonic() - t0) * 1000.0, 1)
-            except RuntimeError as exc:
-                if "VLM HTTP 4" in str(exc):
-                    raise
-                last_exc = exc
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                _CONNS.pop(key, None)
-            except Exception as exc:
-                last_exc = exc
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                _CONNS.pop(key, None)
-                if isinstance(exc, TimeoutError):
-                    break  # the caller's time is used up; the retry is for connections the server closed meanwhile
-        raise last_exc or RuntimeError("VLM request failed")
+                answer = _post(_connection(key, timeout_s), path, body)
+            except Exception:
+                _drop_connection(key)
+                raise
+    return answer, round((time.monotonic() - t0) * 1000.0, 1)
+
+
+def _connection(key: tuple[str, str, int], timeout_s: float) -> http.client.HTTPConnection:
+    scheme, host, port = key
+    conn = _CONNS.get(key)
+    if conn is None:
+        cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        conn = _CONNS[key] = cls(host, port, timeout=timeout_s)
+    conn.timeout = timeout_s
+    if conn.sock is not None:
+        with quietly("set the timeout of the connection", OSError):
+            conn.sock.settimeout(timeout_s)
+    return conn
+
+
+def _drop_connection(key: tuple[str, str, int]) -> None:
+    conn = _CONNS.pop(key, None)
+    if conn is not None:
+        with quietly("close the connection to the model"):
+            conn.close()
+
+
+def _post(conn: http.client.HTTPConnection, path: str, body: bytes) -> dict:
+    conn.request("POST", path, body=body, headers={"Content-Type": "application/json", "Connection": "keep-alive"})
+    response = conn.getresponse()
+    text = response.read().decode("utf-8")
+    if response.status >= 400:
+        if response.status == 503:
+            time.sleep(0.08)  # it is busy or still loading
+        raise (_Refused if response.status < 500 else RuntimeError)(f"VLM HTTP {response.status}: {text[:200]}")
+    return json.loads(text)
 
 
 def _make_payload(

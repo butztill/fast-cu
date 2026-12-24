@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .capture import CACHE_DIR
+from .quiet import quietly
 from .vision import roi_edges
 
 HIGHLIGHT_FILE = CACHE_DIR / "highlight_state.json"
@@ -389,6 +390,38 @@ class EpochController:
             }
 
 
+_MISS_BUT_NOT_STALE = {"no_entry", "ttl_expired", "app_mismatch"}
+
+
+def _why_outdated(
+    entry: dict[str, Any], epoch: int, app_id: str, win_rect: dict[str, Any] | None, frame_sig: str | None, max_age_s: float
+) -> str:
+    """Empty if the entry still fits."""
+    if int(entry.get("epoch", -1)) != int(epoch):
+        return "epoch_mismatch"
+    if (time.monotonic() - float(entry.get("ts", 0.0))) > max(0.05, float(max_age_s)):
+        return "ttl_expired"
+    want, got = app_id.strip().lower(), str(entry.get("app_id", "")).strip().lower()
+    if want and got and want not in got and got not in want:
+        return "app_mismatch"
+    if win_rect is not None and entry.get("win_rect") is not None and dict(entry["win_rect"]) != dict(win_rect):
+        return "win_rect_changed"
+    if frame_sig is not None and entry.get("frame_sig") is not None and str(entry["frame_sig"]) != str(frame_sig):
+        return "frame_sig_changed"
+    return ""
+
+
+def _warm_ocr_cache(frame: Any, win_rect: dict[str, Any] | None) -> int:
+    """Returns the number of words."""
+    from .grounding import _run_tesseract_cached
+
+    img, roi_key = frame.image, None
+    if win_rect and hasattr(frame, "crop_rgb"):
+        roi_key = (win_rect["x"], win_rect["y"])
+        img = frame.crop_rgb([win_rect["x"], win_rect["y"], win_rect["w"], win_rect["h"]])
+    return len(_run_tesseract_cached(img, lang="auto", min_conf=55.0, timeout_s=0.8, roi_key=roi_key))
+
+
 class PrefetchManager:
     """Strictly read-only background pre-grounding cache tagged with epoch IDs."""
 
@@ -413,76 +446,11 @@ class PrefetchManager:
         target_epoch = self._epoch.ensure_epoch(epoch)
 
         def _worker() -> dict[str, Any]:
-            t0 = time.monotonic()
-            if self._epoch.is_stale(target_epoch):
+            entry = self._prepare(rt, target_epoch, app_hint, warm_ocr, warm_atspi)
+            if entry is None:
                 self._epoch.record_prefetch_miss(stale=True)
                 return {"ok": False, "stale": True, "epoch": target_epoch}
-            try:
-                if hasattr(rt, "_sync_screen_size"):
-                    rt._sync_screen_size()
-                app_id, win_rect = rt._active_app_and_rect({})
-            except Exception:
-                app_id, win_rect = "global", None
-            if self._epoch.is_stale(target_epoch):
-                self._epoch.record_prefetch_miss(stale=True)
-                return {"ok": False, "stale": True, "epoch": target_epoch}
-
-            frame_seq = -1
-            frame_sig: str | None = None
-            ocr_labels = 0
-            atspi_nodes = 0
-            cached = None
-            try:
-                cached = rt.capture.get_latest()
-                if cached is not None:
-                    frame_seq = int(getattr(cached, "seq", -1))
-                    frame_sig = compute_frame_sig(cached, win_rect)
-            except Exception:
-                cached = None
-
-            readable = warm_atspi and getattr(getattr(rt, "atspi", None), "available", False)
-            if readable and not self._epoch.is_stale(target_epoch):
-                try:
-                    af = str(app_hint or app_id or "").rsplit(".", 1)[-1] or None
-                    nodes = rt.atspi.snapshot(app_filter=af, interactive_only=True)
-                    atspi_nodes = len(nodes)
-                except Exception:
-                    atspi_nodes = 0
-
-            if warm_ocr and cached is not None and not self._epoch.is_stale(target_epoch):
-                try:
-                    from .grounding import _run_tesseract_cached
-
-                    img = cached.image
-                    roi_key = None
-                    if win_rect and hasattr(cached, "crop_rgb"):
-                        roi_key = (win_rect["x"], win_rect["y"])
-                        roi = [win_rect["x"], win_rect["y"], win_rect["w"], win_rect["h"]]
-                        img = cached.crop_rgb(roi)
-                    boxes = _run_tesseract_cached(img, lang="auto", min_conf=55.0, timeout_s=0.8, roi_key=roi_key)
-                    ocr_labels = len(boxes)
-                except Exception:
-                    ocr_labels = 0
-
-            if self._epoch.is_stale(target_epoch):
-                self._epoch.record_prefetch_miss(stale=True)
-                return {"ok": False, "stale": True, "epoch": target_epoch}
-
-            entry = {
-                "ok": True,
-                "epoch": target_epoch,
-                "app_id": app_id,
-                "win_rect": win_rect,
-                "frame_seq": frame_seq,
-                "frame_sig": frame_sig,
-                "ocr_labels": ocr_labels,
-                "atspi_nodes": atspi_nodes,
-                "hint": str(hint or "")[:120],
-                "app_hint": str(app_hint or "")[:80],
-                "read_only": True,
-                "ts": time.monotonic(),
-                "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
-            }
+            entry |= {"hint": str(hint or "")[:120], "app_hint": str(app_hint or "")[:80]}
             with self._lock:
                 if not self._epoch.is_stale(target_epoch):
                     self._entry = entry
@@ -497,6 +465,48 @@ class PrefetchManager:
         th.start()
         return {"ok": True, "started": True, "epoch": target_epoch, "read_only": True}
 
+    def _prepare(self, rt: Any, epoch: int, app_hint: str, warm_ocr: bool, warm_atspi: bool) -> dict[str, Any] | None:
+        """Read the window once, so that the first step finds it in the caches. None if the epoch has ended meanwhile."""
+        began = time.monotonic()
+        if self._epoch.is_stale(epoch):
+            return None
+        app_id: str = "global"
+        win_rect: dict[str, Any] | None = None
+        with quietly("find the active window"):
+            if hasattr(rt, "_sync_screen_size"):
+                rt._sync_screen_size()
+            app_id, win_rect = rt._active_app_and_rect({})
+        if self._epoch.is_stale(epoch):
+            return None
+        frame, frame_seq, frame_sig = None, -1, None
+        with quietly("look at the screen"):
+            frame = rt.capture.get_latest()
+            if frame is not None:
+                frame_seq, frame_sig = int(getattr(frame, "seq", -1)), compute_frame_sig(frame, win_rect)
+        nodes = words = 0
+        if warm_atspi and getattr(getattr(rt, "atspi", None), "available", False):
+            with quietly("read the elements of the window"):
+                app = str(app_hint or app_id or "").rsplit(".", 1)[-1] or None
+                nodes = len(rt.atspi.snapshot(app_filter=app, interactive_only=True))
+        if warm_ocr and frame is not None and not self._epoch.is_stale(epoch):
+            with quietly("read the text of the window"):
+                words = _warm_ocr_cache(frame, win_rect)
+        if self._epoch.is_stale(epoch):
+            return None
+        return {
+            "ok": True,
+            "epoch": epoch,
+            "app_id": app_id,
+            "win_rect": win_rect,
+            "frame_seq": frame_seq,
+            "frame_sig": frame_sig,
+            "ocr_labels": words,
+            "atspi_nodes": nodes,
+            "read_only": True,
+            "ts": time.monotonic(),
+            "elapsed_ms": round((time.monotonic() - began) * 1000.0, 1),
+        }
+
     def peek(
         self,
         epoch: int,
@@ -508,42 +518,20 @@ class PrefetchManager:
         count_hit: bool = False,
     ) -> dict[str, Any] | None:
         """Return cached pre-grounding entry only if epoch, app, win_rect, frame_sig, and TTL all match."""
-        if self._epoch.is_stale(epoch):
-            if count_hit:
-                self._epoch.record_prefetch_miss(stale=True, reason="epoch_stale")
-            return None
         with self._lock:
             entry = self._entry
-        if entry is None:
-            if count_hit:
-                self._epoch.record_prefetch_miss(stale=False, reason="no_entry")
-            return None
-        if int(entry.get("epoch", -1)) != int(epoch):
-            if count_hit:
-                self._epoch.record_prefetch_miss(stale=True, reason="epoch_mismatch")
-            return None
-        if (time.monotonic() - float(entry.get("ts", 0.0))) > max(0.05, float(max_age_s)):
-            if count_hit:
-                self._epoch.record_prefetch_miss(stale=False, reason="ttl_expired")
-            return None
-        if app_id:
-            want = app_id.strip().lower()
-            got = str(entry.get("app_id", "")).strip().lower()
-            if want and got and want not in got and got not in want:
-                if count_hit:
-                    self._epoch.record_prefetch_miss(stale=False, reason="app_mismatch")
-                return None
-        if win_rect is not None and entry.get("win_rect") is not None and dict(entry["win_rect"]) != dict(win_rect):
-            if count_hit:
-                self._epoch.record_prefetch_miss(stale=True, reason="win_rect_changed")
-            return None
-        if frame_sig is not None and entry.get("frame_sig") is not None and str(entry["frame_sig"]) != str(frame_sig):
-            if count_hit:
-                self._epoch.record_prefetch_miss(stale=True, reason="frame_sig_changed")
-            return None
+        if self._epoch.is_stale(epoch):
+            reason = "epoch_stale"
+        elif entry is None:
+            reason = "no_entry"
+        else:
+            reason = _why_outdated(entry, epoch, app_id, win_rect, frame_sig, max_age_s)
         if count_hit:
-            self._epoch.record_prefetch_hit(reason="hit")
-        return dict(entry)
+            if reason:
+                self._epoch.record_prefetch_miss(stale=reason not in _MISS_BUT_NOT_STALE, reason=reason)
+            else:
+                self._epoch.record_prefetch_hit(reason="hit")
+        return None if reason or entry is None else dict(entry)
 
     def has_entry(self) -> bool:
         with self._lock:
