@@ -4,8 +4,9 @@
 
 - **Clicks by name press only what is visible**: with accessibility on, `click_text` and `smart_click` could press an entry of a closed menu ("Save As..." for "Save") or a button in another window of the same program. Something scrolled out of view must now be scrolled to first.
 - **Clicks by name find the real controls of more programs**: with accessibility on, `click_text` and `smart_click` now recognise a program by its process, because names such as `org.kde.dolphin` and `dolphin` did not match and the text was searched on the screen instead. Calculator keys are found by their sign, although accessibility calls them "Eight" or "Multiplizieren".
-- **`cu_goal` opens files and folders where one click only selects them**: if the goal is to open the clicked entry, it presses Enter. It also presses only Enter when a text is already typed and just that is missing.
-- **`cu_goal` clicks the right calculator keys**: `click 8` means the key with the 8, and a click just beside the only sign the goal names goes to that sign.
+- **`cu_goal` opens and renames files where one click only selects them**: if the goal is to open the clicked entry it presses Enter, and to rename it, F2. It stops as soon as the window title names what it was asked to open. When a text is typed and only Enter is missing, it no longer types the text again.
+- **`cu_goal` finds calculator keys**: `click 8` means the key with the 8, and a click just beside the only sign the goal names goes to that sign.
+- **`cu_goal` stops at the text the goal waits for**: for goals such as "until the result 56 is shown" it looks for that number or quoted text after each change.
 - **The local model keeps running for the other agents**: with several fast-cu servers, the one that had started `llama-server` stopped it when it closed. Now the last one does.
 
 ## 1.10.0 — Save a finished task and repeat it, and a more reliable `cu_goal`

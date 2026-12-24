@@ -130,6 +130,31 @@ def contains(control: Control, x: int, y: int) -> bool:
     return _distance(control, x, y) == 0
 
 
+def only_opens(goal: str, name: str) -> bool:
+    """True if opening this file or folder is the whole goal."""
+    whole = rf"\W*(?:please\s+|bitte\s+)?{_OPEN}\b[^.,;:]*?(?<!\w){re.escape(name)}\W*"
+    return asks_to_open(goal, name) and re.fullmatch(whole, goal, re.IGNORECASE) is not None
+
+
+def new_name(goal: str, name: str) -> str:
+    """The name that the goal wants this file to get, "" if it is not about renaming it."""
+    if len(name) < 2:
+        return ""
+    found = re.search(rf"\b(?:rename|benenne?|umbenennen)\b[^.,;:]*?(?<!\w){re.escape(name)}(?!\w)[\"'”“»«]*\s+(?:to|into|as|in|zu|nach)\s+[\"'“”„»«]*([^\s\"'“”»«]+)", goal, re.IGNORECASE)
+    return found.group(1).rstrip(".,;:!") if found else ""
+
+
+def awaited_text(goal: str) -> str:
+    """The number or quoted text whose appearance ends the goal, as in "until the result 56 is shown", "" if there is none."""
+    tail = re.search(r"\b(?:until|bis)\b(.*)$", goal, re.IGNORECASE | re.DOTALL)
+    if tail is None or re.search(r"\b(?:and|then|or|und|dann|oder)\b", re.sub(r'"[^"]*"', "", tail.group(1)), re.IGNORECASE):
+        return ""
+    text = r'(?:"([^"]+)"|(?<![\w.,])(\d+(?:[.,]\d+)*))'
+    shown = r"(?:(?:is|are)\s+)?(?:shown|displayed|visible|appears?|shows\s+up|erscheint|angezeigt|steht|zu\s+sehen)"
+    found = re.search(rf"{text}\s+{shown}\b", tail.group(1), re.IGNORECASE) or re.search(rf"\b(?:shows|displays|reads|says|zeigt)\s+{text}\W*$", tail.group(1), re.IGNORECASE)
+    return next((g for g in found.groups() if g), "") if found else ""
+
+
 def meant(controls: list[Control], hit: Control, goal: str) -> Control:
     """The switch or sign the goal names, if the click hit the one next to it: small models sometimes aim one row too low."""
     if (key := sign(hit.name)) and key in _OPERATORS and "button" in hit.role:

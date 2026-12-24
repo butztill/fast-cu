@@ -570,7 +570,11 @@ def run_local_goal(
     acted_place: Optional[tuple[int, int]] = None  # the same place, for as long as this is the last action
     acted_at: Optional[float] = None
     acted_name = ""
-    opened: set[str] = set()  # files and folders that enter was pressed on
+    opened: set[str] = set()  # files and folders that enter or f2 was pressed on
+    opening: Optional[tuple[str, str]] = None  # what the last click may have opened if that is the whole goal, and the window title before
+    awaited = controls.awaited_text(goal_text)
+    keys_pressed = ""  # signs of the calculator keys clicked so far
+    moved_to = ""  # the last click, if it went to another control than the one it hit
     just_typed = ""  # text of the last action, if it typed without enter
     react_until = 0.0  # until then the last action may still show its effect
     unanswered: Optional[np.ndarray] = None  # picture before the last action, while that action shows no effect
@@ -609,6 +613,32 @@ def run_local_goal(
             return controls.same(list(rt.visible_controls()), control)
         except Exception:
             return None
+
+    def _title() -> str:
+        try:
+            return str(rt._active_window().get("caption") or "")
+        except Exception:
+            return ""
+
+    def _title_names_it(entry: str, before: str) -> bool:
+        """True if the window title has started to name this file or folder. Titles change a moment after the picture."""
+        until = time.monotonic() + _OPENS_S
+        while not _stopped():
+            if (now := _title()) != before and re.search(rf"(?<!\w){re.escape(entry)}(?!\w)", now, re.IGNORECASE):
+                return True
+            if time.monotonic() > until:
+                break
+            time.sleep(0.02)
+        return False
+
+    def _shows_awaited(picture: np.ndarray) -> bool:
+        try:
+            lines = [t for t, *_ in _read_words(picture)]
+        except Exception:
+            return False
+        if awaited[0].isdigit():
+            return any(grounding.numbers_present(awaited, t) for t in lines)
+        return bool(grounding.find_text_in_image(picture, awaited))
 
     def _what(act: dict[str, Any], label: str = "", beside: str = "") -> str:
         """The action for the history. Without coordinates: small models click them again instead of looking for the next control."""
@@ -790,22 +820,41 @@ def run_local_goal(
             if clicked_at is not None and previous is not None:
                 effect = _click_effect(previous, work, *clicked_at)
             changed_since_check = previous is not None and not effect and _differs(previous, work)
-            if pressed_control is not None and pressed_control.is_entry and previous is not None and controls.asks_to_open(goal_text, pressed_control.name):
+            if awaited and previous is None and _shows_awaited(work):
+                awaited = ""  # it was there before, so it proves nothing
+            if awaited and changed_since_check and not keys_pressed.endswith(awaited) and _shows_awaited(work):
+                return _finished(i, f'"{awaited}" is shown now', 0.0)
+            if opening is not None and changed_since_check:
+                (name, title), opening = opening, None
+                if _title_names_it(name, title):
+                    return _finished(i, f'"{name}" is open: the window title names it', 0.0)
+            renaming = controls.new_name(goal_text, pressed_control.name) if pressed_control is not None else ""
+            if pressed_control is not None and pressed_control.is_entry and previous is not None and (renaming or controls.asks_to_open(goal_text, pressed_control.name)):
                 # The desktop opens files with a double click, so this click just selected it. Small models then keep clicking.
                 now = _shown_now(pressed_control)  # read again, because an entry can be selected without a visible change
                 if now is not None and now.name not in opened and (_is_small_change(previous, work) if changed_since_check else now.selected):
                     opened.add(now.name)
                     seen_seq = int(getattr(fr, "seq", -1))
-                    if _wait_for_change(rt, work, seen_seq, eff_roi, _OPENS_S, _stopped) and _shown_now(now) is None or _stopped():
-                        continue  # it opened after all
-                    res = rt.execute_step({"op": "key", "combo": "enter"})
-                    acted_at, acted_name, acted_place, clicked_at = time.monotonic(), f'key enter on "{now.name}"', None, None
+                    if not renaming and _wait_for_change(rt, work, seen_seq, eff_roi, _OPENS_S, _stopped):
+                        later, _, _ = local_vlm._crop_roi(rt.capture.get_latest().image, eff_roi)
+                        if _shown_now(now) is None or not _is_small_change(previous, later):
+                            continue  # it opened after all
+                    if _stopped():
+                        continue
+                    key = "f2" if renaming else "enter"
+                    title = _title()
+                    res = rt.execute_step({"op": "key", "combo": key})
+                    acted_at, acted_name, acted_place, clicked_at = time.monotonic(), f'key {key} on "{now.name}"', None, None
                     react_until = acted_at + (_REACT_S if res.get("ok") else 0.0)
                     changed = _wait_for_change(rt, work, seen_seq, eff_roi, max(0.05, float(settle_timeout_ms) / 1000.0), _stopped)
-                    history.append(f"{acted_name} " + (("opens it" if res.get("ok") else f"FAILED: {str(res.get('error') or 'refused')[:120]}")))
-                    trace.append({"step": i, "action": {"op": "key", "combo": "enter"}, "opens": now.name, "ok": bool(res.get("ok")), "changed": changed})
+                    history.append(f"{acted_name} " + (("lets you type the new name" if renaming else "opens it") if res.get("ok") else f"FAILED: {str(res.get('error') or 'refused')[:120]}"))
+                    trace.append({"step": i, "action": {"op": "key", "combo": key}, "entry": now.name, "ok": bool(res.get("ok")), "changed": changed})
                     previous, pressed_control, last_sig, repeat_count = work, None, None, 0
                     unanswered = None if changed else work
+                    if renaming and res.get("ok"):
+                        extra_warning = f'The name of "{now.name}" can be changed now. Type the new name, then key enter.'
+                    elif res.get("ok") and controls.only_opens(goal_text, now.name):
+                        opening = now.name, title
                     continue
             if ocr_mode != "0" and changed_since_check:
                 changes = _text_change(previous, work)
@@ -1017,10 +1066,18 @@ def run_local_goal(
             step_dict = _map_action_to_step(action, ox, oy, ww, wh)
             label = beside = ""
             control = None
+            moved_next = ""
             if op == "click":
                 shown, x, y = _controls(work), step_dict["x"], step_dict["y"]
                 if (control := controls.at(shown, x, y) or controls.field_beside(shown, x, y)) is not None:
-                    control = controls.meant(shown, control, goal_text)
+                    hit, control = control, controls.meant(shown, control, goal_text)
+                    if hit != control and moved_to == control.name and controls.sign(control.name) and previous_sig is not None:
+                        # The model aims at this place again, but the sign it means is pressed already.
+                        moved_to = ""
+                        trace.append({"step": i, "action": action, "held_back": True, "vlm_ms": vlm_ms})
+                        extra_warning = f'"{control.name}" is pressed already. Click the next key of the goal, or reply done.'
+                        continue
+                    moved_next = control.name if hit != control else ""
                     if not controls.contains(control, x, y):
                         step_dict["x"], step_dict["y"] = control.center  # just missed
                 if ocr_mode != "0":
@@ -1141,6 +1198,7 @@ def run_local_goal(
                 continue
             same_in_a_row = same_in_a_row + 1 if sig == previous_sig else 1
             previous_sig = sig
+            title = _title() if control is not None and control.is_entry else ""
             res = rt.execute_step(step_dict) if step_dict else {"ok": False, "error": "this text was not found in that row"}
             if res.get("paused"):
                 trace.append({"step": i, "action": action, "result": res, "vlm_ms": vlm_ms})
@@ -1156,6 +1214,12 @@ def run_local_goal(
             react_until = acted_at + (_REACT_S if res.get("ok") else 0.0)  # a refused or failed action has no effect to wait for
             acted_name = what
             pressed_control = control if res.get("ok") else None
+            moved_to = moved_next
+            opening = (control.name, title) if pressed_control is not None and control.is_entry and controls.only_opens(goal_text, control.name) else None
+            if op == "type" and awaited and awaited in str(action.get("text", "")):
+                awaited = ""  # typed, so seeing it proves nothing
+            if pressed_control is not None and "button" in control.role:
+                keys_pressed += controls.sign(control.name)
             typed = op == "type" and bool(res.get("ok"))
             just_typed = str(action.get("text", "")) if typed and not action.get("submit") else ""
             acted_place = clicked_at = (step_dict["x"] - ox, step_dict["y"] - oy) if step_dict.get("op") == "click" and res.get("ok") else None
