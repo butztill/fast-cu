@@ -14,9 +14,13 @@ from types import TracebackType
 log = logging.getLogger("fast_cu")
 
 
+def debugging() -> bool:
+    return os.environ.get("FAST_CU_DEBUG", "") not in ("", "0")
+
+
 def setup_logging() -> None:
     """For the programs of fast-cu, not for those that import it."""
-    if os.environ.get("FAST_CU_DEBUG", "") not in ("", "0"):
+    if debugging():
         logging.basicConfig(format="%(asctime)s %(name)s: %(message)s")
         log.setLevel(logging.DEBUG)
 

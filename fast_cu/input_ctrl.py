@@ -15,6 +15,7 @@ from collections.abc import Callable
 from typing import Any
 
 from . import keymap
+from .quiet import quietly
 from .timing import PROFILES, Timing
 
 UINPUT_MAX = 65535
@@ -886,6 +887,17 @@ class UInputController:
             return {"ok": False, "paused": True, **out, "method": "uinput_relmouse"}
         return {"ok": True, **out, "steps": n, "button": button, "method": "uinput_relmouse"}
 
+    def _logical_per_capture_px(self) -> tuple[float, float]:
+        if not self._layout_detected:
+            return 1.0, 1.0
+        return self._logical_w / max(1, self._capture_w), self._logical_h / max(1, self._capture_h)
+
+    def _write_rel(self, dx: int, dy: int) -> None:
+        e = self._ecodes
+        self._rel_ui.write(e.EV_REL, e.REL_X, dx)
+        self._rel_ui.write(e.EV_REL, e.REL_Y, dy)
+        self._rel_ui.syn()
+
     def _drag_following_cursor(self, dx: int, dy: int, n: int, step_delay_ms: float, cancel_check: object | None) -> dict:
         """Move the held pointer by (dx, dy) and correct against the real cursor.
 
@@ -901,10 +913,7 @@ class UInputController:
         cur = self._get_cursor_pos() if callable(self._get_cursor_pos) and callable(self._wait_cursor_pos) else None
         if cur is None:
             return raw(dx, dy, n)
-        # cursor positions are logical desktop pixels, dx/dy are capture pixels
-        kx = self._logical_w / max(1, self._capture_w) if self._layout_detected else 1.0
-        ky = self._logical_h / max(1, self._capture_h) if self._layout_detected else 1.0
-        e = self._ecodes
+        kx, ky = self._logical_per_capture_px()  # cursor positions are logical desktop pixels, dx/dy are capture pixels
         start, gain, sent, still = cur, 1.0, [0, 0], 0
         followed = cancelled = False
 
@@ -927,9 +936,7 @@ class UInputController:
             else:
                 step = [int(round(dx * part)) - sent[0], int(round(dy * part)) - sent[1]]
             seq = self._get_cursor_seq() if callable(self._get_cursor_seq) else None
-            self._rel_ui.write(e.EV_REL, e.REL_X, step[0])
-            self._rel_ui.write(e.EV_REL, e.REL_Y, step[1])
-            self._rel_ui.syn()
+            self._write_rel(*step)
             sent = [sent[0] + step[0], sent[1] + step[1]]
             time.sleep(max(0.0, step_delay_ms) / 1000.0)
             pos = self._wait_cursor_pos(0.03, seq) or cur
@@ -1210,12 +1217,7 @@ class UInputController:
         return {"ok": True, "combo": combo, "state": "up", "method": "eis" if is_eis else "uinput"}
 
     @_gated("key")
-    def hold_keys(
-        self,
-        combo: str,
-        duration_ms: int = 0,
-        cancel_check: object | None = None,
-    ) -> dict:
+    def hold_keys(self, combo: str, duration_ms: int = 0, cancel_check: object | None = None) -> dict:
         """Press a key chord, optionally holding for duration_ms (slice-polled for safety cancel)."""
         kbd = self._kbd()
         is_eis = isinstance(kbd, _EisKbd)
@@ -1227,79 +1229,66 @@ class UInputController:
             from evdev import ecodes
 
             self._ecodes = ecodes
-        e = self._ecodes
         codes, err = self._resolve_combo_codes(combo)
         if err or not codes:
             return {"ok": False, "error": err or "empty key combo"}
         hold_s = max(0.0, min(10000.0, float(duration_ms)) / 1000.0)
-        method = "eis" if is_eis else "uinput"
-        cancelled = False
         try:
-            if len(codes) > 1:
-                for c in codes[:-1]:
-                    kbd.write(e.EV_KEY, c, 1)
-                    self._held_ui_keys.add(c)
-                kbd.syn()
-                time.sleep(self.timing.chord_gap)
-                kbd.write(e.EV_KEY, codes[-1], 1)
-                self._held_ui_keys.add(codes[-1])
-                kbd.syn()
-                if hold_s <= 0:
-                    time.sleep(self.timing.chord_hold)
-            else:
-                c = codes[0]
-                kbd.write(e.EV_KEY, c, 1)
-                self._held_ui_keys.add(c)
-                kbd.syn()
-                if hold_s <= 0:
-                    time.sleep(self.timing.key_hold)
+            self._press_chord(kbd, codes)
             if hold_s > 0:
-                deadline = time.monotonic() + hold_s
-                while True:
-                    if callable(cancel_check) and cancel_check():
-                        cancelled = True
-                        break
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        break
-                    time.sleep(min(0.025, rem))
-        finally:
-            if len(codes) > 1:
-                try:
-                    kbd.write(e.EV_KEY, codes[-1], 0)
-                    kbd.syn()
-                except Exception:
-                    pass
-                self._held_ui_keys.discard(codes[-1])
-                time.sleep(self.timing.chord_release_gap)
-                for c in reversed(codes[:-1]):
-                    try:
-                        kbd.write(e.EV_KEY, c, 0)
-                    except Exception:
-                        pass
-                    self._held_ui_keys.discard(c)
-                try:
-                    kbd.syn()
-                except Exception:
-                    pass
-                time.sleep(self.timing.chord_post)
+                finished = self._sleep_unless(cancel_check, hold_s)
             else:
-                for c in reversed(codes):
-                    try:
-                        kbd.write(e.EV_KEY, c, 0)
-                    except Exception:
-                        pass
-                    self._held_ui_keys.discard(c)
-                try:
-                    kbd.syn()
-                except Exception:
-                    pass
-        if cancelled:
-            return {"ok": False, "paused": True, "cancelled": True, "combo": combo, "method": method}
-        out = {"ok": True, "combo": combo, "method": method}
+                finished = True
+                time.sleep(self.timing.chord_hold if len(codes) > 1 else self.timing.key_hold)
+        finally:
+            self._release_chord(kbd, codes)
+        out = {"ok": True, "combo": combo, "method": "eis" if is_eis else "uinput"}
+        if not finished:
+            return {**out, "ok": False, "paused": True, "cancelled": True}
         if duration_ms:
             out["hold_ms"] = int(duration_ms)
         return out
+
+    def _press_chord(self, kbd: Any, codes: list[int]) -> None:
+        """The modifiers first, and the last key after a moment, so that the app sees them together."""
+        *modifiers, last = codes
+        if modifiers:
+            for code in modifiers:
+                kbd.write(self._ecodes.EV_KEY, code, 1)
+                self._held_ui_keys.add(code)
+            kbd.syn()
+            time.sleep(self.timing.chord_gap)
+        kbd.write(self._ecodes.EV_KEY, last, 1)
+        self._held_ui_keys.add(last)
+        kbd.syn()
+
+    def _release_chord(self, kbd: Any, codes: list[int]) -> None:
+        """The other way round. Goes on after an error, so that no key stays down."""
+        *modifiers, last = codes
+        self._release_keys(kbd, [last])
+        if modifiers:
+            time.sleep(self.timing.chord_release_gap)
+            self._release_keys(kbd, modifiers[::-1])
+            time.sleep(self.timing.chord_post)
+
+    def _release_keys(self, kbd: Any, codes: list[int]) -> None:
+        for code in codes:
+            with quietly("release a key"):
+                kbd.write(self._ecodes.EV_KEY, code, 0)
+            self._held_ui_keys.discard(code)
+        with quietly("send the release of the keys"):
+            kbd.syn()
+
+    @staticmethod
+    def _sleep_unless(cancel_check: object | None, seconds: float) -> bool:
+        """False if it was cancelled."""
+        deadline = time.monotonic() + seconds
+        while not (callable(cancel_check) and cancel_check()):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return True
+            time.sleep(min(0.025, left))
+        return False
 
     def press_combo(self, combo: str) -> dict:
         """Press a key chord such as 'ctrl+alt+i' or 'alt+space'."""

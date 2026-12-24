@@ -165,6 +165,26 @@ class TestServeLoop(unittest.TestCase):
             self.assertIn("not run", res[2])
             self.assertIn(3, res)
 
+    def test_broken_requests_do_not_end_the_server(self):
+        broken = [
+            "not json",
+            "[1]",
+            '"text"',
+            '{"id": [1], "method": "ping"}',
+            '{"id": 2, "method": "tools/call", "params": [1]}',
+            '{"id": 3, "method": "tools/call", "params": {"name": ["cu_batch"]}}',
+            '{"id": 4, "method": "tools/call", "params": {"name": "cu_status", "arguments": [1]}}',
+            '{"method": "notifications/cancelled", "params": {"requestId": {}}}',
+            '{"id": 5, "method": ["ping"]}',
+            '{"id": 6, "method": "ping"}',
+        ]
+        out = io.StringIO()
+        server.serve(server.FastCuRuntime(), broken, out)
+        answers = {r["id"]: r for r in map(json.loads, out.getvalue().splitlines())}
+        self.assertEqual(sorted(answers, key=str), [2, 3, 4, 5, 6, None])
+        self.assertEqual(answers[2]["error"]["code"], -32602)
+        self.assertEqual(answers[6]["result"], {})
+
     def test_sleep_step_stops_on_cancel(self):
         rt = server.FastCuRuntime()
         rt.safety.check = lambda: None

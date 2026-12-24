@@ -96,6 +96,43 @@ def _norm_context(context: str | None) -> str:
     return " ".join(str(context or "").strip().lower().split())[:120]
 
 
+def _place_of(entry: dict, win_rect: dict | None, max_size_drift: float | None) -> tuple[int, int, str] | None:
+    """Where the element is now: x, y and how that was found. None if the window has another size than back then."""
+    if not ("rx" in entry and "ry" in entry and win_rect and int(win_rect.get("w", 0)) > 0 and int(win_rect.get("h", 0)) > 0):
+        return int(entry["x"]), int(entry["y"]), "abs"
+    width, height = int(win_rect["w"]), int(win_rect["h"])
+    old_width, old_height = int(entry.get("win_w", 0)), int(entry.get("win_h", 0))
+    if max_size_drift is not None and old_width > 0 and old_height > 0:
+        drift = max(abs(width - old_width) / old_width, abs(height - old_height) / old_height)
+        if drift > max_size_drift:
+            return None
+    x = int(round(int(win_rect["x"]) + float(entry["rx"]) * width))
+    y = int(round(int(win_rect["y"]) + float(entry["ry"]) * height))
+    return x, y, "window_rel"
+
+
+def _still_looks_right(
+    entry: dict, image: np.ndarray | None, x: int, y: int, max_rgb_diff: float | None, min_template_score: float | None
+) -> tuple[bool, float | None] | None:
+    """Compare the colour and the picture of the element with what was saved: (yes or no, score of the picture).
+
+    None if there was nothing to compare.
+    """
+    if image is None:
+        return None
+    result: tuple[bool, float | None] | None = None
+    if max_rgb_diff is not None and "rgb" in entry:
+        colour = _patch_rgb_sig(image, x, y)
+        if colour is None or _rgb_dist(colour, entry["rgb"]) > float(max_rgb_diff):
+            return False, None
+        result = True, None
+    if min_template_score is not None and "tpl" in entry and (saved := _decode_template(entry["tpl"])) is not None:
+        score = _template_score(image, x, y, saved)
+        if score is not None:
+            result = score >= float(min_template_score), round(score, 4)
+    return result
+
+
 class UiMapStore:
     """Thread-safe-enough JSON store mapping (app_id, key) -> relative window position."""
 
@@ -217,57 +254,28 @@ class UiMapStore:
         app = self._norm_app(app_id)
         k = self._norm_key(key)
         entry = self._data.get(app, {}).get(k)
-        if not entry:
+        if not entry or not (force or entry.get("status") == "stable"):
             return None
-        if not force and entry.get("status") != "stable":
+        place = _place_of(entry, win_rect, None if force else max_size_drift)
+        if place is None:
             return None
-        if "rx" in entry and "ry" in entry and win_rect and int(win_rect.get("w", 0)) > 0 and int(win_rect.get("h", 0)) > 0:
-            ww, wh = int(win_rect["w"]), int(win_rect["h"])
-            ew, eh = int(entry.get("win_w", 0)), int(entry.get("win_h", 0))
-            sizes_known = ew > 0 and eh > 0
-            if not force and sizes_known and max(abs(ww - ew) / ew, abs(wh - eh) / eh) > max_size_drift:
-                return None
-            cx = int(round(int(win_rect["x"]) + float(entry["rx"]) * ww))
-            cy = int(round(int(win_rect["y"]) + float(entry["ry"]) * wh))
-            coord_mode = "window_rel"
+        cx, cy, coord_mode = place
+        asked, known = _norm_context(context), entry.get("context")
+        if require_context and asked and asked != known:
+            return None
+        context_match = asked == known if asked and known else None
+
+        looks_right = _still_looks_right(entry, image, cx, cy, max_rgb_diff, min_template_score)
+        if looks_right is None:
+            verified, template_score = None, None
         else:
-            cx, cy = int(entry["x"]), int(entry["y"])
-            coord_mode = "abs"
-        verified = None
-        template_score = None
-        norm_ctx = _norm_context(context)
-        entry_ctx = entry.get("context")
-        context_match: bool | None = None
-        if require_context and norm_ctx:
-            if not entry_ctx or norm_ctx != entry_ctx:
-                return None
-            context_match = True
-        elif norm_ctx and entry_ctx:
-            context_match = norm_ctx == entry_ctx
-        if max_rgb_diff is not None and image is not None and "rgb" in entry:
-            cur_sig = _patch_rgb_sig(image, cx, cy)
-            if cur_sig is None or _rgb_dist(cur_sig, entry["rgb"]) > float(max_rgb_diff):
-                entry["misses"] = int(entry.get("misses", 0)) + 1
+            verified, template_score = looks_right
+            entry["misses"] = 0 if verified else int(entry.get("misses", 0)) + 1
+            if not verified:
                 if entry["misses"] >= 2:
                     self._data.get(app, {}).pop(k, None)
                 self._save()
                 return None
-            entry["misses"] = 0
-            verified = True
-        if min_template_score is not None and image is not None and "tpl" in entry:
-            ref_tpl = _decode_template(entry["tpl"])
-            if ref_tpl is not None:
-                sc = _template_score(image, cx, cy, ref_tpl)
-                if sc is not None:
-                    template_score = round(sc, 4)
-                    if sc < float(min_template_score):
-                        entry["misses"] = int(entry.get("misses", 0)) + 1
-                        if entry["misses"] >= 2:
-                            self._data.get(app, {}).pop(k, None)
-                        self._save()
-                        return None
-                    entry["misses"] = 0
-                    verified = True
         out = {
             "ok": True,
             "app_id": app,
