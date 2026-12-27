@@ -20,6 +20,7 @@ from .eis_input import EisPointer
 from .fast_start import EpochController, PrefetchManager
 from .icons import IconStore
 from .input_ctrl import UInputController
+from .pointing import Pointing
 from .policy import Policy
 from .quiet import ignored
 from .recorder import Recorder
@@ -57,6 +58,7 @@ class RuntimeBase:
         self._search_field: tuple[str, float] | None = None  # browser app_id, when its address/search field got focus
         self.call_lock = threading.Lock()  # one source of input at a time: a tool call or a watcher
         self.watchers = Watchers(self, lambda: deps.active_window_kwin())
+        self.pointing = Pointing(self)  # type: ignore[arg-type]  # the whole runtime, see runtime.py
         self.skills = SkillStore()
         self.recorder = Recorder(self)
         self.icons = IconStore()
@@ -70,7 +72,7 @@ class RuntimeBase:
         self._busy = False
         self._call_running = False  # a tool call that a note may stop
         self.delivered_notes: list[dict] = []
-        self.last_note: dict | None = None  # as sent to the agent
+        self.last_note: dict = {}  # user_note and pointed_at, as sent to the agent
         self.note_read_after = 0.0  # no input before this moment, see rpc._not_now
         self._last_sent_frame: np.ndarray | None = None
         self._last_obs_meta: dict[str, Any] = {"offset": (0, 0), "scale": 1.0}
@@ -253,15 +255,16 @@ class RuntimeBase:
         (x0, y0), (x1, y1) = self.uinput.to_capture(left, top), self.uinput.to_capture(left + box[2], top + box[3])
         return x0, y0, x1 - x0, y1 - y0
 
-    def visible_controls(self) -> list[controls.Control]:
-        """The visible buttons, boxes and fields of the active window, [] if its program does not tell them."""
+    def visible_controls(self, win: dict | None = None) -> list[controls.Control]:
+        """The visible buttons, boxes and fields of the active window, [] if its program does not tell them.
+        With `win`, of the program of that window."""
         if settings.load().controls and not self._controls_shared:
             self._controls_shared = True  # once is enough, also if it fails
             try:
                 share_controls(True)  # it does not outlive a logout
             except Exception:
                 ignored("switch the reading of controls on")
-        win = self._active_window()
+        win = win or self._active_window()
         app = str(win.get("app_id") or "")
         if not app or not self.atspi.available:
             return []

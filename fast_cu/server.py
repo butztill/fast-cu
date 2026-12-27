@@ -70,7 +70,7 @@ def _warm(runtime: FastCuRuntime) -> None:
 
 
 class _UserStop:
-    """Stops the running call when the user takes over (SIGUSR1, from the watchdog) or has a note."""
+    """Stops the running call when the user takes over (SIGUSR1, from the watchdog) or has a note, and notes where the user points."""
 
     def __init__(self, runtime: FastCuRuntime) -> None:
         self._runtime = runtime
@@ -91,6 +91,7 @@ class _UserStop:
         while not self._ended.is_set():
             took_over = self._took_over.wait(timeout=0.1)
             self._took_over.clear()
+            self._runtime.pointing.notice()
             if took_over:
                 self._runtime.stop_for_user("the user took over")
             elif self._runtime.user_wants_stop():

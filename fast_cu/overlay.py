@@ -24,6 +24,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gdk, GLib, Gtk, GtkLayerShell
 
+from . import quick_commands
 from .capture import CACHE_DIR
 from .quiet import ignored, setup_logging
 from .safety import GHOST_CURSOR_PX, SafetyGuard
@@ -34,6 +35,10 @@ POS_FILE = CACHE_DIR / "overlay_pos.json"
 NOTE_IDLE_S = 20.0  # an untouched empty note field closes by itself after this long, or it would hold the agent forever
 NOTE_IDLE_TEXT_S = 60.0  # with text in it; the text is kept
 VOICE_READ_S = 0.6  # recognised text cannot be sent sooner, so a second press cannot send what nobody has seen
+
+POINT_AFTER_S = 3.0  # after a click on "Zeigen", to move the mouse to the thing
+AGENT_AT_WORK_S = 15.0  # after its last sign of life, the agent is taken to be in the middle of a task
+PROGRAMS_S = 30.0  # the list of installed programs is read again after this long
 
 CSS = b"""
 window {
@@ -200,6 +205,20 @@ class FastCuLayerOverlay(Gtk.Window):
         self._note_btn.connect("clicked", lambda _w: self._cancel_note() if self._note_open else self._open_note())
         pill.pack_start(self._note_btn, False, False, 0)
 
+        self._point = 0.0  # when the user asked to point at something that the open note is about
+        self._point_asked = self._guard.point_requested_at()
+        self._point_due = 0.0  # when "Zeigen" takes the place under the pointer
+        self._point_btn = Gtk.Button(label="Zeigen")
+        self._point_btn.set_name("toggle-btn")
+        self._point_btn.set_can_focus(False)
+        self._point_btn.set_tooltip_text("Zeig mit der Maus auf etwas und frag den Agenten danach")
+        self._point_btn.connect("clicked", self._on_point)
+        pill.pack_start(self._point_btn, False, False, 0)
+        self._command: quick_commands.Command | None = None  # what Enter runs without the agent
+        self._agent_at_work = False  # when the note field was opened
+        self._programs: list[quick_commands.Program] = []
+        self._programs_at = 0.0
+
         self._voice = VoiceInput()
         self._voice_asked = self._guard.voice_requested_at()
         self._voice_text_at = 0.0  # when recognised text came into the field; 0: the field holds none
@@ -302,6 +321,8 @@ class FastCuLayerOverlay(Gtk.Window):
 
     def _open_note(self) -> None:
         """Show the text field. The agent holds still while it is open, or its keys would end up in it."""
+        st = self._guard.read_status()
+        self._agent_at_work = bool(st.get("busy")) or time.time() - float(st.get("ts") or 0) < AGENT_AT_WORK_S
         self._guard.hold()
         self._note_open = True
         self._note_last_key = time.monotonic()
@@ -315,6 +336,8 @@ class FastCuLayerOverlay(Gtk.Window):
 
     def _close_note(self) -> None:
         self._note_open = False
+        if not self._note_entry.get_text():
+            self._point = 0.0
         self._voice.cancel()
         self._show_voice_state()
         self._note_win.hide()
@@ -328,6 +351,7 @@ class FastCuLayerOverlay(Gtk.Window):
     def _clear_note(self) -> None:
         self._note_entry.set_text("")
         self._voice_text_at = 0.0
+        self._point = 0.0
 
     def _on_note_send(self, _entry) -> None:
         if self._voice.state != "idle":
@@ -336,7 +360,12 @@ class FastCuLayerOverlay(Gtk.Window):
             return
         if not self._note_entry.get_text().strip():
             return self._close_note()
-        sent = self._guard.send_note(self._note_entry.get_text(), spoken=self._voice_text_at > 0)
+        if self._command is not None:
+            return self._run_command(self._command)
+        self._send_note()
+
+    def _send_note(self) -> None:
+        sent = self._guard.send_note(self._note_entry.get_text(), spoken=self._voice_text_at > 0, point=self._point)
         if sent is None:  # keep the text, it can be sent once an agent is there
             self._note_msg = ("kein Agent verbunden", time.monotonic() + 4.0)
             return
@@ -346,12 +375,67 @@ class FastCuLayerOverlay(Gtk.Window):
 
     def _on_note_changed(self, _entry) -> None:
         self._note_last_key = time.monotonic()
+        self._find_command()
+
+    def _find_command(self) -> None:
+        """What the text asks for, if fast-cu can do it itself. A note about a place is always for the agent."""
+        self._command = None
+        if not self._point:
+            try:
+                self._command = quick_commands.understand(
+                    self._note_entry.get_text(), quick_commands.user_folders, self._installed_programs
+                )
+            except Exception:
+                ignored("look for a command in the note")
+
+    def _installed_programs(self) -> list[quick_commands.Program]:
+        if not self._programs or time.monotonic() - self._programs_at > PROGRAMS_S:
+            self._programs, self._programs_at = quick_commands.installed_programs(), time.monotonic()
+        return self._programs
+
+    def _run_command(self, command: quick_commands.Command) -> None:
+        # while the field still has the keyboard, so that the new window may come to the front
+        context = self.get_display().get_app_launch_context()
+        context.set_timestamp(Gtk.get_current_event_time())
+        self._cancel_note()
+        self._note_msg = (f"öffne {command.name}", time.monotonic() + 3.0)
+
+        def failed() -> None:
+            self._note_msg = (f"{command.name} ließ sich nicht öffnen", time.monotonic() + 5.0)
+
+        quick_commands.run(command, context, failed)
 
     def _on_note_key(self, _entry, event) -> bool:
         if event.keyval == Gdk.KEY_Escape:
             self._cancel_note()
             return True
+        if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and event.state & Gdk.ModifierType.CONTROL_MASK:
+            if self._voice.state == "idle" and self._note_entry.get_text().strip():  # for the agent, also if it is a command
+                self._send_note()
+            return True
         return False
+
+    def _on_point(self, _btn) -> None:
+        self._point_due = 0.0 if self._point_due else time.monotonic() + POINT_AFTER_S
+
+    def _refresh_point(self) -> None:
+        if self._point_due and time.monotonic() >= self._point_due:
+            self._point_due = 0.0
+            self._guard.request_point()
+        self._point_btn.set_label(f"Zeig hin … {int(self._point_due - time.monotonic()) + 1}" if self._point_due else "Zeigen")
+        asked = self._guard.point_requested_at()
+        if asked > self._point_asked:
+            self._point = self._point_asked = asked
+            self._find_command()
+            if not self._note_open:
+                self._open_note()
+
+    def _note_hint(self) -> str:
+        """What will happen with the open note."""
+        if self._point:
+            name = self._guard.pointed(self._point)
+            return "Frage zur gezeigten Stelle" if not name else f"zeigt auf: {name[:40]}"
+        return f"Enter öffnet {self._command.name} · Strg+Enter: an den Agenten" if self._command else ""
 
     def _on_voice(self, shortcut_at: float | None = None) -> None:
         """The button or the shortcut: speak, then done speaking, then send."""
@@ -389,10 +473,13 @@ class FastCuLayerOverlay(Gtk.Window):
             kind, text = result
             if kind == "text":
                 before = self._note_entry.get_text().rstrip()
+                self._voice_text_at = time.monotonic()
                 self._note_entry.set_text(f"{before} {text}".lstrip())
                 self._note_entry.set_position(-1)
-                self._voice_text_at = time.monotonic()
-                self._note_msg = ("prüfen, Enter sendet", time.monotonic() + 4.0)
+                if self._command is not None and not before and not self._agent_at_work:
+                    self._run_command(self._command)  # harmless, and nobody else can be meant
+                elif self._command is None:
+                    self._note_msg = ("prüfen, Enter sendet", time.monotonic() + 4.0)
             else:
                 self._note_msg = (text, time.monotonic() + 4.0)
         if self._voice.state != "idle":
@@ -456,6 +543,7 @@ class FastCuLayerOverlay(Gtk.Window):
 
     def _refresh(self) -> bool:
         self._refresh_rules()
+        self._refresh_point()
         self._refresh_voice()
         self._refresh_note()
         st = self._guard.read_status()
@@ -494,6 +582,8 @@ class FastCuLayerOverlay(Gtk.Window):
             self._label.set_text("fast-cu · erkenne Sprache …")
         elif time.monotonic() < self._note_msg[1]:
             self._label.set_text(f"fast-cu · {self._note_msg[0]}")
+        elif self._note_open and (hint := self._note_hint()):
+            self._label.set_text(hint)
         elif self._note_sent is not None:
             self._label.set_text(f"{self._label.get_text()} · Nachricht noch ungelesen")
         return True

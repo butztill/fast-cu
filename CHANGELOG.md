@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Point and ask**: put the mouse on something, press the shortcut for `./fast-cu-toggle point` (or click "Zeigen" and move there within 3 seconds) and write or say "what does this do?". The agent gets the message together with `pointed_at`: the window, the position, the text or button there, and a picture with a ring around the place.
+- **"Open Downloads" runs without the agent**: a message that only says to open one of your folders, an installed program or a web address runs at once, in German and English. The overlay shows it before you press Enter, and Ctrl+Enter sends the text to the agent instead. A spoken command runs without Enter if no agent has worked in the last 15 seconds.
 - **Answers at once when screen sharing is refused**: if the desktop refused the first question, `cu_start_stream` waited out the full 20 seconds and then spoke of a timeout. It now names the reason right away. The same goes for the input permission with `FAST_CU_INPUT=eis`, and a question that nobody answers is taken back instead of staying on the screen.
 - **Buttons of a dialog are found behind a big window**: with accessibility on, a program with more than 400 elements could use up the limit before its dialog was read. The active window and its dialogs now come first.
 - **Crashes fixed**: `cu_goal` when the screen stream ended while it opened a file, a background rule when KWin stopped answering, an action at a place outside the screen, a damaged picture in a saved task (now reported as such), and a request with an `id` or tool name of the wrong type, which ended the server's reader.

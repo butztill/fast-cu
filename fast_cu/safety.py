@@ -15,7 +15,7 @@ from pathlib import Path
 
 from . import settings
 from .capture import CACHE_DIR
-from .quiet import ignored
+from .quiet import ignored, quietly
 
 PAUSE_FILE = CACHE_DIR / "PAUSE"
 STATUS_FILE = CACHE_DIR / "STATUS.json"
@@ -194,8 +194,32 @@ class SafetyGuard:
         except OSError:
             return 0.0
 
-    def send_note(self, text: str, pid: int | None = None, spoken: bool = False) -> Path | None:
-        """Leave a note for the agent that used fast-cu last; None if no agent is running."""
+    # Pointing (pointing.py): the shortcut leaves a mark, and the server says what lies under the pointer.
+
+    def request_point(self) -> None:
+        self._touch("point")
+
+    def point_requested_at(self) -> float:
+        try:
+            return self._side_file("point").stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def write_pointed(self, asked: float, name: str) -> None:
+        with quietly("tell the bar what the user points at", OSError):
+            self._side_file("pointed.json").write_text(json.dumps({"asked": asked, "name": name}, ensure_ascii=False), encoding="utf-8")
+
+    def pointed(self, asked: float) -> str | None:
+        """What lies there, "" if it has no name, None if that is not known yet."""
+        try:
+            told = json.loads(self._side_file("pointed.json").read_text(encoding="utf-8"))
+            return str(told["name"]) if told["asked"] >= asked else None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def send_note(self, text: str, pid: int | None = None, spoken: bool = False, point: float = 0.0) -> Path | None:
+        """Leave a note for the agent that used fast-cu last; None if no agent is running.
+        `point` is when the user asked to point at something, 0 if the note is about nothing on the screen."""
         text = text.strip()[:_MAX_NOTE_CHARS]
         pid = pid or self.read_status().get("pid")
         try:
@@ -205,7 +229,7 @@ class SafetyGuard:
             f = self._side_file(f"note-{int(pid)}-{time.time_ns()}.json")
             tmp = f.with_suffix(".tmp")
             with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as out:
-                json.dump({"text": text, "ts": time.time(), "spoken": spoken}, out, ensure_ascii=False)
+                json.dump({"text": text, "ts": time.time(), "spoken": spoken, "point": point}, out, ensure_ascii=False)
             tmp.replace(f)
         except (OSError, ValueError):
             return None
@@ -225,6 +249,8 @@ class SafetyGuard:
                 notes.append({"text": str(note["text"]), "ago_s": round(max(0.0, time.time() - float(note["ts"])), 1)})
                 if note.get("spoken"):
                     notes[-1]["spoken"] = "from speech recognition: a word may be misheard, ask if it makes no sense"
+                if note.get("point"):
+                    notes[-1]["point"] = float(note["point"])  # rpc.py replaces it by what is there
             except (OSError, ValueError, KeyError, TypeError):
                 pass
             f.unlink(missing_ok=True)
