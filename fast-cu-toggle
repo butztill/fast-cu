@@ -5,6 +5,7 @@
 # `fast-cu-toggle stop-rules` ends all running cu_watch rules instead.
 # `fast-cu-toggle voice` starts speaking to the agent; again: done speaking; again: send (needs `python3 -m fast_cu.voice install`).
 # `fast-cu-toggle note` opens the text field for a message to the agent (bind it to a shortcut too).
+# `fast-cu-toggle point` does the same for a question about what the mouse points at.
 # `fast-cu-toggle settings` opens the settings: permissions per app and the waiting time.
 
 set -euo pipefail
@@ -19,6 +20,11 @@ fi
 
 if [[ "${1:-}" == "note" ]]; then
   touch "$HOME/.cache/fast-cu/STATUS-note-open"
+  exit 0
+fi
+
+if [[ "${1:-}" == "point" ]]; then
+  touch "$HOME/.cache/fast-cu/STATUS-point"
   exit 0
 fi
 
