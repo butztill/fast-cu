@@ -108,7 +108,9 @@ class TestPointing(unittest.TestCase):
             self._told(asked)
         self.assertIn("bar", self.rt.pointing.about(asked)[0]["error"])
         self.spot = (5000, 10)
-        about, picture = self.rt.pointing.about(self._point())
+        asked = self._point()
+        with self.rt.call_lock:  # as for every call; the early look runs under it too
+            about, picture = self.rt.pointing.about(asked)
         self.assertIn("not captured", about["note"])
         self.assertIsNone(picture)
 
